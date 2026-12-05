@@ -43,16 +43,16 @@ debug = "line-tables-only"
 debug = false
 
 [workspace.dependencies]
-glide-app = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-appmenu = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-config = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-desktop = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-geom = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-ipc = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-netbird = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
-glide-ui = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.0" }
+glide-app = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-appmenu = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-config = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-desktop = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-geom = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-ipc = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-netbird = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-ui = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
 smithay = { git = "https://github.com/Smithay/smithay", rev = "24647fc8d00131eb7f388efed26e35ea316b0018", default-features = false }
 smithay-drm-extras = { git = "https://github.com/Smithay/smithay", rev = "24647fc8d00131eb7f388efed26e35ea316b0018" }
 tracing = "0.1.37"

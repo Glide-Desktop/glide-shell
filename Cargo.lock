@@ -895,7 +895,7 @@ dependencies = [
 [[package]]
 name = "glide-app"
 version = "0.1.1"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "futures-channel",
  "glide-config",
@@ -915,7 +915,7 @@ dependencies = [
 [[package]]
 name = "glide-appmenu"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "anyhow",
  "tracing",
@@ -987,7 +987,7 @@ dependencies = [
 [[package]]
 name = "glide-config"
 version = "0.1.1"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "glide-ipc",
  "libc",
@@ -1016,7 +1016,7 @@ dependencies = [
 [[package]]
 name = "glide-desktop"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "glide-app",
  "glide-config",
@@ -1043,7 +1043,7 @@ dependencies = [
 [[package]]
 name = "glide-geom"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 
 [[package]]
 name = "glide-gestures"
@@ -1078,7 +1078,7 @@ dependencies = [
 [[package]]
 name = "glide-ipc"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "serde",
  "serde_json",
@@ -1150,7 +1150,7 @@ dependencies = [
 [[package]]
 name = "glide-netbird"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "glide-config",
  "hyper-util",
@@ -1197,7 +1197,7 @@ dependencies = [
 [[package]]
 name = "glide-paint"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "cosmic-text",
  "glide-theme",
@@ -1284,7 +1284,7 @@ dependencies = [
 [[package]]
 name = "glide-theme"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "serde",
 ]
@@ -1323,7 +1323,7 @@ dependencies = [
 [[package]]
 name = "glide-ui"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 
 [[package]]
 name = "glide-xembed"
