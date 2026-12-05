@@ -158,8 +158,12 @@ impl GlideState {
 
     fn request_screenshot_after(&mut self, attempt: u32) {
         let freezing = self.shot_freezing() || self.session.qr_scan.is_some() || self.session.capture.is_some();
-        if freezing && may_retry(attempt) {
-            self.retry_capture(attempt, Self::request_screenshot_after);
+        if freezing {
+            if may_retry(attempt) {
+                self.retry_capture(attempt, Self::request_screenshot_after);
+            } else {
+                self.screenshot_finished(Err("the screen is busy".into()));
+            }
             return;
         }
         let pointer = self.seat.get_pointer().map(|pointer| pointer.current_location()).unwrap_or_default();
@@ -210,6 +214,10 @@ impl GlideState {
     }
 
     pub fn request_screenshot_for(&mut self, waiter: std::os::unix::net::UnixStream) {
+        if self.screen_locked() {
+            crate::ipc::reply(&waiter, &glide_ipc::Response::Error { message: "the screen is locked".into() });
+            return;
+        }
         self.session.screenshot_waiters.push(waiter);
         self.request_screenshot();
     }

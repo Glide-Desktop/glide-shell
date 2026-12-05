@@ -1396,7 +1396,13 @@ impl Topbar {
         if matches {
             self.qs_panel.pending = None;
         }
-        self.qs_panel.failure = result.err().map(|error| Failure { key: key.to_string(), error });
+        match result {
+            Err(error) => self.qs_panel.failure = Some(Failure { key: key.to_string(), error }),
+            Ok(()) if self.qs_panel.failure.as_ref().is_some_and(|failure| failure.key == key) => {
+                self.qs_panel.failure = None;
+            }
+            Ok(()) => {}
+        }
     }
 
     pub fn apply_net_event(&mut self, event: NetEvent) -> bool {
@@ -1461,6 +1467,7 @@ impl Topbar {
                 self.settle_pending(&ssid, result);
                 if result == Err(ConnectError::WrongPassword) && self.detail() == Some(Detail::Wifi) {
                     self.qs_panel.prompt = Some(Prompt::new(ssid));
+                    self.qs_panel.expanded = None;
                     self.qs_panel.accordion.shake = Some(glide_ui::clock::now());
                     self.set_focused(Some(Slot::QsPasswordField));
                 }
@@ -1625,8 +1632,12 @@ pub(super) fn push_detail<R>(
     {
         super::push_mic_meter(topbar, renderer, (rect, meter.rect, 0, reveal), (scale, output_scale), elements);
     }
-    if let Some(row) = items.iter().find(|item| item.kind == ItemKind::MicSlider && item.slot.is_none()) {
-        let at = (rect, row.rect, clip, reveal);
+    if let Some(row) = content.iter().find(|item| item.kind == ItemKind::MicSlider && item.slot.is_none())
+        && let Some(shown) = page.on_screen(row.rect, offset)
+        && let Some(clip) = clip.intersection(shown)
+    {
+        let row = local_rect(row.rect.loc.x, row.rect.loc.y - offset, row.rect.size.w, row.rect.size.h);
+        let at = (rect, row, clip, reveal);
         super::push_page_mic_slider(topbar, renderer, painter, at, (scale, output_scale), elements);
     }
     if topbar.qs_panel.spinning() {

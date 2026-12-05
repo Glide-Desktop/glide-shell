@@ -43,6 +43,9 @@ pub fn parse_fill_key(key: &str) -> Option<ItemRef> {
 
 impl GlideState {
     pub fn offer_passwords(&mut self) {
+        if self.screen_locked() {
+            return;
+        }
         if !self.session.text_field.is_some_and(|field| field.kind == Kind::Password) {
             self.note_login_offer(false);
             return;

@@ -1274,7 +1274,8 @@ impl Topbar {
         let controls = controls
             || self.tile_anims.values().any(Anim::is_animating)
             || self.menu_births.values().any(Anim::is_animating);
-        let detail = self.qs_panel.is_animating() || self.qs_meter_running() || self.qs_tip.is_animating();
+        let qs_shown = self.shown_popup() == Some(OpenPopup::QuickSettings);
+        let detail = (qs_shown && self.qs_panel.is_animating()) || self.qs_meter_running() || self.qs_tip.is_animating();
         let extras = self.calendar.is_animating() || self.indicators.is_animating() || self.island.is_animating();
         let tray = self.tray_is_animating() || self.face_tip.is_animating();
         let sliding = self.slides.values().any(|slide| slide.is_animating(motion::t3()));
@@ -3067,18 +3068,7 @@ fn truncate_name(name: &str) -> String {
     format!("{}…", kept.trim_end())
 }
 
-fn ensure_time_locale() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: `setlocale` is called once, before any thread reads the
-        // locale, and the empty string asks libc to honour the environment.
-        unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
-    });
-}
-
 fn format_local(format: &std::ffi::CStr) -> Option<String> {
-    ensure_time_locale();
-
     let mut raw: libc::time_t = 0;
     // SAFETY: `time` writes a single `time_t` through a pointer we own.
     let now = unsafe { libc::time(&raw mut raw) };
@@ -3623,6 +3613,9 @@ fn push_panel<R: ShellRenderer>(
         backdrop.map_or(0, |source| source.generation),
         backdrop.map_or((0, 0, 0), |source| (source.width, source.height, source.fractional_scale.to_bits())),
     );
+    if topbar.panel.len() >= SHADOW_CACHE_LIMIT && !topbar.panel.contains_key(&key) {
+        topbar.panel.clear();
+    }
     if !topbar.panel.contains_key(&key)
         && let Some(buffer) = draw_panel(&topbar.theme, strip, output_scale, backdrop)
     {
@@ -3732,7 +3725,7 @@ fn push_app_menu<R: ShellRenderer>(topbar: &mut Topbar, frame: &mut Frame<'_, R>
     for panel in panels.iter().rev() {
         let depth = panel.parent.len();
         let birth = topbar.menu_births.get(&panel.parent).map_or(1.0, |birth| birth.value().clamp(0.0, 1.0));
-        let (anchor, reveal) = if depth == 0 { (anchor, reveal.min(birth)) } else { (panel.rect, birth) };
+        let (anchor, reveal) = if depth == 1 { (anchor, reveal.min(birth)) } else { (panel.rect, birth) };
         let open_row = (open.len() > depth && open.starts_with(panel.parent)).then(|| open.truncated(depth + 1).last());
         let key = (panel.parent, open_row, output_scale);
         if !topbar.menu_rasters.contains_key(&key)

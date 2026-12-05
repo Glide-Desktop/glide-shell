@@ -12,7 +12,7 @@ use crate::GlideState;
 
 pub struct WlrOutputPowerState {
     global: GlobalId,
-    controls: Vec<(ZwlrOutputPowerV1, Output)>,
+    controls: Vec<(ZwlrOutputPowerV1, Output, bool)>,
 }
 
 impl std::fmt::Debug for WlrOutputPowerState {
@@ -35,11 +35,18 @@ impl WlrOutputPowerState {
     }
 
     pub fn broadcast_mode(&mut self, blanked: bool) {
-        self.controls.retain(|(control, _)| control.is_alive());
+        self.controls.retain(|(control, ..)| control.is_alive());
         let mode = if blanked { Mode::Off } else { Mode::On };
-        for (control, _) in &self.controls {
+        for (control, _, off) in &mut self.controls {
+            *off = blanked;
             control.mode(mode);
         }
+    }
+
+    fn all_asked_off<'a>(&self, outputs: impl IntoIterator<Item = &'a Output>) -> bool {
+        outputs.into_iter().all(|output| {
+            self.controls.iter().any(|(control, controlled, off)| controlled == output && *off && control.is_alive())
+        })
     }
 }
 
@@ -69,7 +76,7 @@ impl Dispatch<ZwlrOutputPowerManagerV1, GlobalData> for GlideState {
                 return;
             };
             control.mode(if state.outputs_blanked { Mode::Off } else { Mode::On });
-            state.protocols.wlr_output_power_state.controls.push((control, output));
+            state.protocols.wlr_output_power_state.controls.push((control, output, state.outputs_blanked));
         }
     }
 }
@@ -81,12 +88,20 @@ impl Dispatch<ZwlrOutputPowerV1, GlobalData> for GlideState {
     ) {
         match request {
             zwlr_output_power_v1::Request::SetMode { mode } => {
-                let blank = matches!(mode, smithay::reexports::wayland_server::WEnum::Value(Mode::Off));
-                state.set_outputs_blanked(blank);
-                state.protocols.wlr_output_power_state.broadcast_mode(state.outputs_blanked);
+                let off = matches!(mode, smithay::reexports::wayland_server::WEnum::Value(Mode::Off));
+                let power = &mut state.protocols.wlr_output_power_state;
+                if let Some((.., asked)) = power.controls.iter_mut().find(|(control, ..)| control == resource) {
+                    *asked = off;
+                }
+                if !off {
+                    state.set_outputs_blanked(false);
+                } else if power.all_asked_off(state.space.outputs()) {
+                    state.set_outputs_blanked(true);
+                }
+                resource.mode(if state.outputs_blanked { Mode::Off } else { Mode::On });
             }
             zwlr_output_power_v1::Request::Destroy => {
-                state.protocols.wlr_output_power_state.controls.retain(|(control, _)| control != resource);
+                state.protocols.wlr_output_power_state.controls.retain(|(control, ..)| control != resource);
             }
             _ => {}
         }

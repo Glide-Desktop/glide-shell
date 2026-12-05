@@ -194,6 +194,7 @@ pub struct SessionLock {
     pub confirmation: Option<smithay::wayland::session_lock::SessionLocker>,
     pub queued: HashSet<Output>,
     pub presented: HashSet<Output>,
+    pub confirm_timer: Option<smithay::reexports::calloop::RegistrationToken>,
 }
 
 impl SessionLock {
@@ -204,6 +205,7 @@ impl SessionLock {
             confirmation: Some(confirmation),
             queued: HashSet::new(),
             presented: HashSet::new(),
+            confirm_timer: None,
         }
     }
 
@@ -948,14 +950,12 @@ impl GlideState {
         if let Some(switcher) = self.switcher.as_mut() {
             switcher.remove(id);
         }
-        if let Some(window) = self.window_map.get(&id).cloned() {
-            if let Some(ref mut recording) = self.session.recording
-                && !recording.on_window_closed(&window)
-            {
-                self.stop_recording();
-            }
-            self.prune_window_from_shares(&window);
+        if let Some(ref mut recording) = self.session.recording
+            && !recording.on_window_closed(window)
+        {
+            self.stop_recording();
         }
+        self.prune_window_from_shares(window);
         self.layout.remove_window(id);
         if let Some(handle) = self.foreign_toplevel_handles.remove(&id) {
             handle.send_closed();
@@ -3795,6 +3795,9 @@ impl GlideState {
         if let Some(lock) = self.session_lock.as_ref() {
             let surface = lock.surfaces.get(&output)?;
             return Some((crate::focus::PointerFocusTarget::from(surface.wl_surface().clone()), output_loc));
+        }
+        if self.greeter.is_some() {
+            return None;
         }
 
         let upper = Self::layer_surface_under(&output, output_loc, pos, true);

@@ -400,6 +400,8 @@ impl Topbar {
         if next[0].children.is_empty() {
             if self.open_popup == Some(OpenPopup::AppMenu) {
                 self.close_popup();
+            } else {
+                self.release_tray_menu();
             }
             return true;
         }
@@ -574,6 +576,9 @@ fn push_tooltip<R>(
 
     let dark = topbar.theme.dark;
     let shadow_key = (width, output_scale, dark);
+    if topbar.tray.shadows.len() >= super::SHADOW_CACHE_LIMIT && !topbar.tray.shadows.contains_key(&shadow_key) {
+        topbar.tray.shadows.clear();
+    }
     if let std::collections::hash_map::Entry::Vacant(entry) = topbar.tray.shadows.entry(shadow_key)
         && let Some(buffer) = crate::popup_menu::draw_elevation(
             Size::from((width, TOOLTIP_HEIGHT)),

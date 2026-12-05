@@ -24,26 +24,40 @@ impl SessionLockHandler for GlideState {
         if self.outputs_blanked || !self.backend_data.session_active() || self.space.outputs().next().is_none() {
             lock.confirm();
         }
-        self.session_lock = Some(lock);
+        lock.confirm_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(LOCK_CONFIRM_TIMEOUT), |_, (), state| {
+                if let Some(lock) = state.session_lock.as_mut() {
+                    lock.confirm_timer = None;
+                    lock.confirm();
+                }
+                TimeoutAction::Drop
+            })
+            .ok();
+        if let Some(timer) = self.session_lock.replace(lock).and_then(|previous| previous.confirm_timer) {
+            self.loop_handle.remove(timer);
+        }
         self.break_grabs_for_lock();
-        let _ = self.loop_handle.insert_source(Timer::from_duration(LOCK_CONFIRM_TIMEOUT), |_, (), state| {
-            if let Some(lock) = state.session_lock.as_mut() {
-                lock.confirm();
-            }
-            TimeoutAction::Drop
-        });
+        self.refocus_pointer();
         if let Some(launcher) = self.launcher.as_mut() {
             launcher.begin_close();
         }
         self.begin_close_overview(None);
         self.snapshots.clear();
+        if self.session.recording.is_some() {
+            self.stop_recording();
+        }
+        self.stop_all_screen_shares();
         self.queue_redraw();
     }
 
     fn unlock(&mut self) {
         tracing::info!("session unlocked");
-        self.session_lock = None;
+        if let Some(timer) = self.session_lock.take().and_then(|lock| lock.confirm_timer) {
+            self.loop_handle.remove(timer);
+        }
         self.apply_keyboard_focus();
+        self.refocus_pointer();
         self.queue_redraw();
     }
 
@@ -60,6 +74,7 @@ impl SessionLockHandler for GlideState {
             lock.surfaces.insert(output, surface);
         }
         self.focus_lock_surface();
+        self.refocus_pointer();
         self.queue_redraw();
     }
 

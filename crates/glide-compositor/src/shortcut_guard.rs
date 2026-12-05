@@ -75,9 +75,9 @@ impl GlideState {
                 Poll::Pending if inhibitor.wl_surface().is_alive() => {
                     self.session.shortcuts.pending.push((inhibitor, app, receiver));
                 }
-                Poll::Pending => {}
-                Poll::Ready(answer) => {
-                    let allowed = answer == Some(Answer::Accept);
+                Poll::Pending | Poll::Ready(None) => {}
+                Poll::Ready(Some(answer)) => {
+                    let allowed = answer == Answer::Accept;
                     tracing::info!(app, allowed, "keyboard shortcut request answered");
                     self.session.shortcuts.remembered.insert(app, allowed);
                     if allowed && inhibitor.wl_surface().is_alive() {

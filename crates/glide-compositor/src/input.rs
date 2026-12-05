@@ -1020,6 +1020,9 @@ impl GlideState {
         self.gestures.target = SwipeTarget::None;
         self.touchpad_gesture = None;
         self.gestures.practice = None;
+        if self.gestures.pinch.take().is_some() {
+            self.close_pinched_launcher(0.0);
+        }
         self.discard_tracking_workspace_swipe();
         if self.launcher.as_mut().is_some_and(|launcher| launcher.release_pages(0, 0.0)) {
             self.queue_animation_redraw();
@@ -1882,6 +1885,8 @@ impl GlideState {
                 && !self.screen_locked()
                 && !handoff_blocking
                 && !shortcuts_inhibited
+                && !exclusive
+                && !(shot_open || picker_open || power_open)
                 && !polkit_open
                 && !keychain_open
             {

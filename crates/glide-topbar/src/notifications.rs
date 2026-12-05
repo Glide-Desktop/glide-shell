@@ -1016,6 +1016,7 @@ impl Notifications {
         self.forget_kept(notification.id);
         if self.silences(&notification) {
             let icon = self.icon_for(icons, &notification);
+            self.remove(notification.id, CloseReason::Expired, false);
             self.keep(notification, Instant::now(), icon, false);
             return true;
         }

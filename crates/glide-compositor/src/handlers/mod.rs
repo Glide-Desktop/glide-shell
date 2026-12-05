@@ -124,8 +124,7 @@ impl WaylandDndGrabHandler for GlideState {
         &mut self, source: S, icon: Option<WlSurface>, seat: Seat<Self>, serial: Serial, type_: GrabType,
     ) {
         let shared = std::sync::Arc::new(source);
-        self.drag.dock_drop.source = Some(shared.clone());
-        let source = crate::dock_drop::SharedSource(shared);
+        let source = crate::dock_drop::SharedSource(shared.clone());
         match type_ {
             GrabType::Pointer => {
                 let Some(ptr) = seat.get_pointer() else {
@@ -140,6 +139,7 @@ impl WaylandDndGrabHandler for GlideState {
                 };
 
                 self.drag.set_icon(icon);
+                self.drag.dock_drop.source = Some(shared);
                 self.drag_started();
                 let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
                 ptr.set_grab(self, grab, serial, Focus::Keep);
@@ -158,6 +158,7 @@ impl WaylandDndGrabHandler for GlideState {
                 };
                 self.drag.set_icon(icon);
                 self.drag.touch_at = Some(start_data.location);
+                self.drag.dock_drop.source = Some(shared);
                 self.drag_started();
                 let grab = DnDGrab::new_touch(&self.display_handle, start_data, source, seat);
                 touch.set_grab(self, grab, serial);

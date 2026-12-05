@@ -73,11 +73,25 @@ impl GlideState {
             return false;
         };
         let spot = Rectangle::new(pos - picker.area.loc.to_f64(), Size::from((1.0, 1.0)));
-        self.pending_screenshot = Some(picker.output.clone());
-        self.session.capture = Some(Capture { output: picker.output, spot, waiters: picker.waiters });
         self.shell_cursor = None;
-        self.queue_redraw();
+        self.capture_after(Capture { output: picker.output, spot, waiters: picker.waiters }, 0);
         true
+    }
+
+    fn capture_after(&mut self, capture: Capture, attempt: u32) {
+        if self.capture_busy() || self.session.capture.is_some() || self.session.qr_scan.is_some() {
+            if crate::screenshot_ui::may_retry(attempt) {
+                self.retry_capture(attempt, move |state, next| state.capture_after(capture, next));
+            } else {
+                for waiter in &capture.waiters {
+                    refuse(waiter, "the screen is busy");
+                }
+            }
+            return;
+        }
+        self.pending_screenshot = Some(capture.output.clone());
+        self.session.capture = Some(capture);
+        self.queue_redraw();
     }
 
     pub fn picker_release(&mut self, _pos: Point<f64, Logical>) -> bool {

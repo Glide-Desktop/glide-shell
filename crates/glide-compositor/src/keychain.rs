@@ -111,12 +111,17 @@ fn program() -> PathBuf {
 
 fn launch(send: &Send) -> std::io::Result<Running> {
     let (ours, theirs) = UnixStream::pair()?;
+    let reader = BufReader::new(ours.try_clone()?);
     let child = Command::new(program()).stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).spawn()?;
     tracing::info!(pid = child.id(), "started the keychain");
-    let reader = BufReader::new(ours.try_clone()?);
+    let running = Running { child, writer: ours };
     let send = Arc::clone(send);
-    std::thread::Builder::new().name("glide-keychain-read".into()).spawn(move || read(reader, &send))?;
-    Ok(Running { child, writer: ours })
+    if let Err(err) = std::thread::Builder::new().name("glide-keychain-read".into()).spawn(move || read(reader, &send))
+    {
+        running.stop();
+        return Err(err);
+    }
+    Ok(running)
 }
 
 fn read(mut reader: BufReader<UnixStream>, send: &Send) {

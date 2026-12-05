@@ -2418,7 +2418,7 @@ impl GlideState {
                 Transform::Normal,
             ) {
                 Ok(pixels) => {
-                    if let Some(capture) = self.session.capture.take().filter(|capture| capture.output == output) {
+                    if let Some(capture) = self.session.capture.take_if(|capture| capture.output == output) {
                         self.loop_handle.insert_idle(move |state| {
                             state.deliver_capture(&capture, &pixels, upright, fractional);
                         });

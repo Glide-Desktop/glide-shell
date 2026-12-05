@@ -1,4 +1,5 @@
 use smithay::{
+    desktop::{WindowSurfaceType, layer_map_for_output},
     input::pointer::PointerHandle,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point},
@@ -29,10 +30,12 @@ impl PointerConstraintsHandler for GlideState {
         if !with_pointer_constraint(surface, pointer, |constraint| constraint.is_none()) {
             return;
         }
-        let Some((hint_surface, hint_location)) = &self.cursor_position_hint else {
+        let Some((hint_surface, hint_location)) =
+            self.cursor_position_hint.as_ref().filter(|(hint_surface, _)| hint_surface == surface)
+        else {
             return;
         };
-        let origin: Point<f64, Logical> = self
+        let origin: Option<Point<f64, Logical>> = self
             .space
             .elements()
             .find(|window| window.wl_surface().as_deref() == Some(hint_surface))
@@ -40,9 +43,27 @@ impl PointerConstraintsHandler for GlideState {
                 let loc = self.space.element_location(window)?;
                 Some(loc.to_f64() + window.geometry().loc.to_f64())
             })
-            .unwrap_or_default();
-        pointer.set_location(origin + *hint_location);
+            .or_else(|| {
+                self.space.outputs().find_map(|output| {
+                    let map = layer_map_for_output(output);
+                    let layer = map.layer_for_surface(hint_surface, WindowSurfaceType::TOPLEVEL)?;
+                    let layer_location = map.layer_geometry(layer)?.loc.to_f64();
+                    let output_location = self.space.output_geometry(output)?.loc.to_f64();
+                    Some(output_location + layer_location)
+                })
+            });
+        let target = origin.map(|origin| origin + *hint_location);
         self.cursor_position_hint = None;
+        let Some(target) = target.filter(|_| !self.screen_locked()) else {
+            return;
+        };
+        if self
+            .space
+            .outputs()
+            .any(|output| self.space.output_geometry(output).is_some_and(|g| g.to_f64().contains(target)))
+        {
+            pointer.set_location(target);
+        }
     }
 
     fn cursor_position_hint(
