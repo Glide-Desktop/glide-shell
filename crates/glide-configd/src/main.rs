@@ -10,20 +10,20 @@ fn main() -> ExitCode {
         tracing::error!("neither XDG_CONFIG_HOME nor HOME is set");
         return ExitCode::FAILURE;
     };
-    if let Some(dir) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(dir)
-    {
-        tracing::error!("cannot create {}: {err}", dir.display());
-        return ExitCode::FAILURE;
-    }
-    let mut store = match Store::open(&path, Defaults::load(&glide_configd::defaults_dirs())) {
+    let defaults = Defaults::load(&glide_configd::defaults_dirs());
+    let writable = path.parent().is_none_or(|dir| std::fs::create_dir_all(dir).is_ok());
+    // The greeter user's home is `/`: it gets the defaults and keeps nothing.
+    let opened = if writable { Store::open(&path, defaults) } else { Store::in_memory(defaults) };
+    let mut store = match opened {
         Ok(store) => store,
         Err(err) => {
             tracing::error!("{err}");
             return ExitCode::FAILURE;
         }
     };
-    if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+    if !writable {
+        tracing::warn!("{} is not writable; settings stay in memory", path.display());
+    } else if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
         tracing::warn!("cannot make {} private: {err}", path.display());
     }
     let legacy = [

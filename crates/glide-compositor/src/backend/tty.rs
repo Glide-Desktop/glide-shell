@@ -1374,6 +1374,13 @@ impl GlideState {
         self.sync_layout_outputs();
         self.apply_output_configs();
         self.apply_lid();
+        // Nothing else places the pointer, which starts at the origin: put it mid-screen once.
+        if let Some(pointer) = self.seat.get_pointer()
+            && pointer.current_location() == Point::default()
+            && let Some(screen) = self.space.outputs().next().and_then(|o| self.space.output_geometry(o))
+        {
+            pointer.set_location((screen.loc + screen.size.downscale(2).to_point()).to_f64());
+        }
 
         self.loop_handle.insert_idle(move |state| state.render_surface(crtc));
 
@@ -2687,6 +2694,12 @@ impl GlideState {
                 drop(res.primary_element);
                 match surface.drm_output.queue_frame(Some(feedback)) {
                     Ok(()) => {
+                        static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
+                        FIRST_FRAME.call_once(|| {
+                            let uptime = std::fs::read_to_string("/proc/uptime").unwrap_or_default();
+                            let uptime = uptime.split_whitespace().next().unwrap_or("?");
+                            tracing::info!(target: "glide::startup", output = %output.name(), "first frame queued at {uptime}s since boot");
+                        });
                         surface.flip_stall.on_queued(std::time::Instant::now());
                         if let Some(stats) = surface.stats.as_mut() {
                             stats.queued(source);
