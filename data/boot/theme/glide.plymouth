@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Glide
+Description=The Glide mark on the login screen's wallpaper
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/glide
+ScriptFile=/usr/share/plymouth/themes/glide/glide.script

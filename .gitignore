@@ -48,3 +48,6 @@ crates/glide-face/lib/
 
 # Golden-image test scratch output: the failing image, not the reference.
 *.actual.png
+
+# Rendered by the PKGBUILD from the SVGs next to them.
+/data/boot/theme/*.png

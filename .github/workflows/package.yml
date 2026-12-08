@@ -15,7 +15,7 @@ jobs:
     steps:
       - name: Tools
         run: |
-          pacman -Syu --noconfirm --needed git rust pkgconf github-cli \
+          pacman -Syu --noconfirm --needed git rust pkgconf github-cli librsvg \
             seatd systemd-libs libinput mesa libglvnd libxkbcommon libdisplay-info wayland dbus pam sqlite \
             gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-bad-libs
           useradd -m builder

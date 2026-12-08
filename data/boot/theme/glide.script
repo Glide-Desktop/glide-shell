@@ -1,0 +1,120 @@
+# Glide boot splash: the login screen's wallpaper fades up from black, the mark
+# scales in and its chevrons climb until the greeter takes over.
+# Timings follow the "Glide Boot" design canvas; the refresh hook runs at 50 Hz.
+
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+w = Window.GetWidth();
+h = Window.GetHeight();
+s = h / 800;                       # the design is drawn for an 800 px tall screen
+size = Math.Int(96 * s);
+cx = Math.Int(w / 2);
+cy = Math.Int(h / 2);
+
+ground = Sprite(Image("ground.png").Scale(w, h));
+ground.SetZ(-10);
+ground.SetOpacity(0);
+
+tile_image = Image("tile.png");
+tile = Sprite();
+tile.SetOpacity(0);
+lower = Sprite(Image("lower.png").Scale(size, size));
+upper = Sprite(Image("upper.png").Scale(size, size));
+lower.SetPosition(cx - size / 2, cy - size / 2, 2);
+upper.SetPosition(cx - size / 2, cy - size / 2, 2);
+lower.SetOpacity(0);
+upper.SetOpacity(0);
+
+fun clamp01(x) {
+    if (x < 0) return 0;
+    if (x > 1) return 1;
+    return x;
+}
+
+# Ease-out, close enough to cubic-bezier(.2,0,0,1) at these lengths.
+fun ease(x) {
+    x = clamp01(x);
+    return 1 - (1 - x) * (1 - x) * (1 - x);
+}
+
+# Opacity .45 at rest, 1 at 35% of the 1.6 s cycle.
+fun climb(ms) {
+    p = ms / 1600;
+    p = p - Math.Int(p);
+    if (p < 0.35) v = p / 0.35;
+    else v = 1 - (p - 0.35) / 0.65;
+    v = v * v * (3 - 2 * v);
+    return 0.45 + 0.55 * v;
+}
+
+ticks = 0;
+fun refresh() {
+    global.ticks = global.ticks + 1;
+    ms = global.ticks * 20;
+
+    ground.SetOpacity(ease(ms / 400));
+
+    if (ms <= 440) {
+        k = ease(ms / 420);
+        side = Math.Int(size * (0.86 + 0.14 * k));
+        tile.SetImage(tile_image.Scale(side, side));
+        tile.SetPosition(cx - side / 2, cy - side / 2, 1);
+        tile.SetOpacity(k);
+    }
+
+    if (ms < 950) {
+        lower.SetOpacity(ease((ms - 200) / 500));
+        upper.SetOpacity(ease((ms - 450) / 500));
+    } else {
+        lower.SetOpacity(climb(ms - 950));
+        upper.SetOpacity(climb(ms - 1190));
+    }
+}
+Plymouth.SetRefreshFunction(refresh);
+
+# Disk unlock: a pill under the mark, like the greeter's password field.
+field_image = Image("field.png").Scale(Math.Int(320 * s), Math.Int(46 * s));
+field = Sprite(field_image);
+field.SetPosition(cx - field_image.GetWidth() / 2, cy + Math.Int(92 * s), 5);
+field.SetOpacity(0);
+field_text = Sprite();
+field_text.SetZ(6);
+font = "Sans " + Math.Int(11 * s);
+
+fun show_field_text(text, alpha) {
+    image = Image.Text(text, 1, 1, 1, alpha, font);
+    field_text.SetImage(image);
+    field_text.SetX(cx - Math.Int(140 * s));
+    field_text.SetY(cy + Math.Int(92 * s) + Math.Int((46 * s - image.GetHeight()) / 2));
+    field_text.SetOpacity(1);
+}
+
+fun display_password(prompt, bullets) {
+    field.SetOpacity(1);
+    if (bullets == 0) {
+        if (prompt == "") prompt = "Password";
+        show_field_text(prompt, 0.5);
+    } else {
+        dots = "";
+        for (i = 0; i < bullets && i < 32; i = i + 1) dots = dots + "•";
+        show_field_text(dots, 1);
+    }
+}
+Plymouth.SetDisplayPasswordFunction(display_password);
+
+fun display_normal() {
+    field.SetOpacity(0);
+    field_text.SetOpacity(0);
+}
+Plymouth.SetDisplayNormalFunction(display_normal);
+
+# fsck, updates and other messages: one quiet line near the bottom.
+message = Sprite();
+message.SetZ(6);
+fun display_message(text) {
+    image = Image.Text(text, 1, 1, 1, 0.6, font);
+    message.SetImage(image);
+    message.SetPosition(cx - image.GetWidth() / 2, h - Math.Int(72 * s), 6);
+}
+Plymouth.SetMessageFunction(display_message);

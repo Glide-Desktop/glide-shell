@@ -1,0 +1,80 @@
+#!/bin/sh
+# Turn the Glide boot splash on where a package must not do it by itself:
+# hide the boot menu (hold Space, or Shift on GRUB, to bring it back) and add
+# the splash arguments to the kernel command line: /etc/cmdline.d for unified
+# kernel images, systemd-boot entries and GRUB. Run once as root: sudo glide-boot-setup
+# Keep the menu: sudo glide-boot-setup --keep-menu
+set -eu
+
+KEEP_MENU=0
+case "${1:-}" in
+    --keep-menu) KEEP_MENU=1 ;;
+    "") ;;
+    *) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+[ "$(id -u)" -eq 0 ] || { echo "run as root: sudo glide-boot-setup" >&2; exit 1; }
+
+ARGS="$(cat /usr/share/glide-boot/cmdline.conf)"
+
+# Prints the arguments of $ARGS that the line $1 lacks, each with a leading space.
+missing() {
+    for arg in $ARGS; do
+        case " $1 " in *" $arg "*) ;; *) printf ' %s' "$arg" ;; esac
+    done
+}
+
+# A unified kernel image takes its whole command line from these files, and from
+# /proc/cmdline only when there are none: adding the first one would drop root=.
+if [ ! -f /etc/cmdline.d/glide-splash.conf ] && command -v mkinitcpio >/dev/null \
+    && { [ -f /etc/kernel/cmdline ] || [ -f /usr/lib/kernel/cmdline ] || ls /etc/cmdline.d/*.conf >/dev/null 2>&1; }; then
+    install -Dm644 /usr/share/glide-boot/cmdline.conf /etc/cmdline.d/glide-splash.conf
+    echo "mkinitcpio: added /etc/cmdline.d/glide-splash.conf"
+    mkinitcpio -P
+fi
+
+if bootctl is-installed >/dev/null 2>&1; then
+    if [ "$KEEP_MENU" -eq 0 ]; then
+        bootctl set-timeout 0
+        echo "systemd-boot: menu hidden (undo: sudo bootctl set-timeout '')"
+    fi
+    for dir in "$(bootctl -p)" "$(bootctl -x)"; do
+        for entry in "$dir"/loader/entries/*.conf; do
+            [ -f "$entry" ] || continue
+            line="$(sed -n 's/^options[[:space:]]\{1,\}//p' "$entry" | head -n1)"
+            add="$(missing "$line")"
+            [ -n "$add" ] || continue
+            if grep -q '^options' "$entry"; then
+                sed -i "0,/^options.*/s//&$add/" "$entry"
+            else
+                printf 'options%s\n' "$add" >> "$entry"
+            fi
+            echo "systemd-boot: $entry +$add"
+        done
+    done
+fi
+
+if [ -f /etc/default/grub ] && command -v grub-mkconfig >/dev/null; then
+    . /etc/default/grub
+    add="$(missing "${GRUB_CMDLINE_LINUX_DEFAULT:-}")"
+    if [ -n "$add" ]; then
+        if grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub; then
+            sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"${GRUB_CMDLINE_LINUX_DEFAULT:-}$add\"|" /etc/default/grub
+        else
+            echo "GRUB_CMDLINE_LINUX_DEFAULT=\"${add# }\"" >> /etc/default/grub
+        fi
+    fi
+    if [ "$KEEP_MENU" -eq 0 ]; then
+        for pair in GRUB_TIMEOUT=0 GRUB_TIMEOUT_STYLE=hidden; do
+            key="${pair%%=*}"
+            if grep -q "^$key=" /etc/default/grub; then
+                sed -i "s|^$key=.*|$pair|" /etc/default/grub
+            else
+                echo "$pair" >> /etc/default/grub
+            fi
+        done
+    fi
+    grub-mkconfig -o /boot/grub/grub.cfg
+    echo "GRUB: splash on${add:+ (+$add)}$([ "$KEEP_MENU" -eq 0 ] && echo ', menu hidden')"
+fi
+
+echo "Done. Other boot loaders: add '$ARGS' to the kernel command line yourself."

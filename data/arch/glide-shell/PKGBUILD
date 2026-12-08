@@ -1,12 +1,12 @@
 pkgbase=glide-shell
-pkgname=(glide-shell glide-configd xdg-desktop-portal-glide glide-desktop)
+pkgname=(glide-shell glide-configd xdg-desktop-portal-glide glide-boot glide-desktop)
 pkgver=0.r474.g4e765af
 pkgrel=1
 pkgdesc="Glide desktop shell"
 arch=(x86_64)
 url="https://github.com/Glide-Desktop/glide-shell"
 license=(GPL-3.0-or-later)
-makedepends=(git cargo pkgconf)
+makedepends=(git cargo pkgconf librsvg)
 options=(!lto !debug)
 _git="${GLIDE_GIT:-https://github.com/Glide-Desktop}"
 _target="${GLIDE_CARGO_TARGET:-target}"
@@ -32,6 +32,16 @@ build() {
     cd "$pkgbase"
     export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$_target"
     cargo build --frozen --release -p glide-compositor -p glidectl -p glide-logd -p glide-xembed -p glide-configd -p glide-portal
+    for image in tile lower upper; do
+        rsvg-convert -w 512 "data/boot/theme/$image.svg" -o "data/boot/theme/$image.png"
+    done
+    rsvg-convert -w 1280 data/boot/theme/ground.svg -o data/boot/theme/ground.png
+    rsvg-convert -w 640 data/boot/theme/field.svg -o data/boot/theme/field.png
+}
+
+check() {
+    cd "$pkgbase"
+    bash data/boot/test-hooks.sh
 }
 
 _exec() {
@@ -121,11 +131,29 @@ package_xdg-desktop-portal-glide() {
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
 
+package_glide-boot() {
+    pkgdesc="Glide boot splash: the Glide mark from the boot loader to the login screen"
+    arch=(any)
+    depends=(plymouth)
+    backup=(etc/mkinitcpio.conf.d/glide-boot.conf)
+    install=glide-boot.install
+
+    cd "$pkgbase/data/boot"
+    local theme="$pkgdir/usr/share/plymouth/themes/glide"
+    install -Dm644 -t "$theme" theme/glide.plymouth theme/glide.script theme/{tile,lower,upper,ground,field}.png
+    install -Dm644 mkinitcpio.conf "$pkgdir/etc/mkinitcpio.conf.d/glide-boot.conf"
+    install -Dm644 cmdline.conf "$pkgdir/usr/share/glide-boot/cmdline.conf"
+    install -Dm644 glide-boot.hook "$pkgdir/usr/share/libalpm/hooks/91-glide-boot.hook"
+    install -Dm644 plymouth-quit.conf "$pkgdir/usr/lib/systemd/system/plymouth-quit.service.d/glide.conf"
+    install -Dm755 glide-boot-setup "$pkgdir/usr/bin/glide-boot-setup"
+    install -Dm644 ../../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
 package_glide-desktop() {
     pkgdesc="The Glide desktop: shell, settings service, portal, keychain and every Glide app"
     arch=(any)
     depends=(
-        glide-shell glide-configd xdg-desktop-portal-glide
+        glide-shell glide-configd xdg-desktop-portal-glide glide-boot
         glide-keychain glide-facekey
         glide-settings glide-files glide-terminal glide-text
         glide-passwords glide-photos glide-folio glide-clips glide-phone

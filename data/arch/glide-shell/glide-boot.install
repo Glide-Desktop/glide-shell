@@ -1,0 +1,16 @@
+post_install() {
+    if [ "$(plymouth-set-default-theme)" = bgrt ]; then
+        plymouth-set-default-theme glide
+    fi
+    echo ">>> To turn the Glide splash on (kernel command line) and hide the boot menu, run:"
+    echo ">>>   sudo glide-boot-setup"
+    echo ">>> Keep the menu with: sudo glide-boot-setup --keep-menu"
+}
+
+post_remove() {
+    if command -v plymouth-set-default-theme >/dev/null && [ "$(plymouth-set-default-theme)" = glide ]; then
+        plymouth-set-default-theme -r
+    fi
+    rm -f /etc/cmdline.d/glide-splash.conf
+    ! command -v mkinitcpio >/dev/null || mkinitcpio -P
+}

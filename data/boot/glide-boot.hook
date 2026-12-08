@@ -1,0 +1,11 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/share/plymouth/themes/glide/*
+Target = etc/mkinitcpio.conf.d/glide-boot.conf
+
+[Action]
+Description = Rebuilding the initramfs with the Glide boot splash...
+When = PostTransaction
+Exec = /bin/sh -c '! command -v mkinitcpio >/dev/null || mkinitcpio -P'
