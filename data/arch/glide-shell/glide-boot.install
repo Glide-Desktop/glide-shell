@@ -2,9 +2,10 @@ post_install() {
     if [ "$(plymouth-set-default-theme)" = bgrt ]; then
         plymouth-set-default-theme glide
     fi
-    echo ">>> To turn the Glide splash on (kernel command line) and hide the boot menu, run:"
-    echo ">>>   sudo glide-boot-setup"
-    echo ">>> Keep the menu with: sudo glide-boot-setup --keep-menu"
+    glide-boot-setup --no-initramfs || echo ">>> glide-boot-setup failed; run it again: sudo glide-boot-setup"
+    echo ">>> The boot menu is hidden: hold Space (Shift on GRUB) while booting to see it."
+    echo ">>> Bring it back for good with: sudo glide-boot-setup --keep-menu, then"
+    echo ">>> sudo bootctl set-timeout '' (systemd-boot) or GRUB_TIMEOUT in /etc/default/grub."
 }
 
 post_remove() {

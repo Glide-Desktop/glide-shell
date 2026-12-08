@@ -1,17 +1,20 @@
 #!/bin/sh
-# Turn the Glide boot splash on where a package must not do it by itself:
-# hide the boot menu (hold Space, or Shift on GRUB, to bring it back) and add
-# the splash arguments to the kernel command line: /etc/cmdline.d for unified
-# kernel images, systemd-boot entries and GRUB. Run once as root: sudo glide-boot-setup
+# Turn the Glide boot splash on: hide the boot menu (hold Space, or Shift on
+# GRUB, to bring it back) and add the splash arguments to the kernel command
+# line: /etc/cmdline.d for unified kernel images, systemd-boot entries and GRUB.
+# Installing glide-boot runs it once; run it again as root: sudo glide-boot-setup
 # Keep the menu: sudo glide-boot-setup --keep-menu
 set -eu
 
 KEEP_MENU=0
-case "${1:-}" in
-    --keep-menu) KEEP_MENU=1 ;;
-    "") ;;
-    *) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
-esac
+INITRAMFS=1
+for arg in "$@"; do
+    case "$arg" in
+        --keep-menu) KEEP_MENU=1 ;;
+        --no-initramfs) INITRAMFS=0 ;; # the package's hook rebuilds it after the transaction
+        *) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    esac
+done
 [ "$(id -u)" -eq 0 ] || { echo "run as root: sudo glide-boot-setup" >&2; exit 1; }
 
 ARGS="$(cat /usr/share/glide-boot/cmdline.conf)"
@@ -29,7 +32,7 @@ if [ ! -f /etc/cmdline.d/glide-splash.conf ] && command -v mkinitcpio >/dev/null
     && { [ -f /etc/kernel/cmdline ] || [ -f /usr/lib/kernel/cmdline ] || ls /etc/cmdline.d/*.conf >/dev/null 2>&1; }; then
     install -Dm644 /usr/share/glide-boot/cmdline.conf /etc/cmdline.d/glide-splash.conf
     echo "mkinitcpio: added /etc/cmdline.d/glide-splash.conf"
-    mkinitcpio -P
+    [ "$INITRAMFS" -eq 0 ] || mkinitcpio -P
 fi
 
 if bootctl is-installed >/dev/null 2>&1; then
