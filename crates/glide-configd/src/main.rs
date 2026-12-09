@@ -12,7 +12,6 @@ fn main() -> ExitCode {
     };
     let defaults = Defaults::load(&glide_configd::defaults_dirs());
     let writable = path.parent().is_none_or(|dir| std::fs::create_dir_all(dir).is_ok());
-    // The greeter user's home is `/`: it gets the defaults and keeps nothing.
     let opened = if writable { Store::open(&path, defaults) } else { Store::in_memory(defaults) };
     let mut store = match opened {
         Ok(store) => store,
