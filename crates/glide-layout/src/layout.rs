@@ -83,11 +83,12 @@ impl WindowState {
 pub struct Workspace {
     pub id: WorkspaceId,
     pub windows: Vec<WindowId>,
+    pub output: Option<OutputId>,
 }
 
 impl Workspace {
-    const fn new(id: WorkspaceId) -> Self {
-        Self { id, windows: Vec::new() }
+    const fn new(id: WorkspaceId, output: Option<OutputId>) -> Self {
+        Self { id, windows: Vec::new(), output }
     }
 }
 
@@ -196,6 +197,8 @@ pub(crate) fn keep_grip_reachable(frame: Rectangle, grip_height: i32, area: Rect
 pub struct Layout {
     workspaces: Vec<Workspace>,
     active: WorkspaceId,
+    here: Option<OutputId>,
+    elsewhere: HashMap<OutputId, WorkspaceId>,
     recent: Vec<WorkspaceId>,
     windows: HashMap<WindowId, WindowState>,
     focused: Option<WindowId>,
@@ -234,8 +237,10 @@ impl Layout {
     pub fn new() -> Self {
         let initial_ws = WorkspaceId::next();
         Self {
-            workspaces: vec![Workspace::new(initial_ws)],
+            workspaces: vec![Workspace::new(initial_ws, None)],
             active: initial_ws,
+            here: None,
+            elsewhere: HashMap::new(),
             recent: Vec::new(),
             windows: HashMap::new(),
             focused: None,
@@ -325,18 +330,13 @@ impl Layout {
             return false;
         }
         self.fixed = count;
-        if let Some(count) = count {
-            while self.workspaces.len() < count {
-                self.workspaces.push(Workspace::new(WorkspaceId::next()));
-            }
-            while self.workspaces.len() > count {
-                self.fold_last_workspace();
-            }
+        if count.is_some() {
+            self.keep_fixed_count();
         } else {
             let empty: Vec<WorkspaceId> = self
                 .workspaces
                 .iter()
-                .filter(|ws| ws.id != self.active && ws.windows.is_empty())
+                .filter(|ws| !self.is_shown(ws.id) && ws.windows.is_empty())
                 .map(|ws| ws.id)
                 .collect();
             for id in empty {
@@ -346,19 +346,42 @@ impl Layout {
         true
     }
 
+    fn keep_fixed_count(&mut self) {
+        let Some(count) = self.fixed else {
+            return;
+        };
+        let owners: Vec<Option<OutputId>> = if self.outputs.is_empty() {
+            vec![self.here]
+        } else {
+            self.outputs.iter().map(|output| Some(output.id)).collect()
+        };
+        for owner in owners {
+            while self.stack_of(owner).count() < count {
+                self.workspaces.push(Workspace::new(WorkspaceId::next(), owner));
+            }
+            while self.stack_of(owner).count() > count {
+                self.fold_last_workspace(owner);
+            }
+        }
+    }
+
     #[must_use]
     pub const fn fixed_workspaces(&self) -> Option<usize> {
         self.fixed
     }
 
-    fn fold_last_workspace(&mut self) {
-        let Some(last) = self.workspaces.pop() else {
+    fn fold_last_workspace(&mut self, owner: Option<OutputId>) {
+        let ids: Vec<WorkspaceId> = self.stack_of(owner).map(|ws| ws.id).collect();
+        let (Some(&into), Some(&last_id)) = (ids.iter().rev().nth(1), ids.last()) else {
             return;
         };
-        let Some(into) = self.workspaces.last().map(|ws| ws.id) else {
-            self.workspaces.push(last);
+        let Some(at) = self.position(last_id) else {
             return;
         };
+        let last = self.workspaces.remove(at);
+        for shown in self.elsewhere.values_mut().filter(|shown| **shown == last.id) {
+            *shown = into;
+        }
         self.recent.retain(|&seen| seen != last.id);
         self.rehome_unsettled(last.id, into);
         for id in &last.windows {
@@ -382,19 +405,77 @@ impl Layout {
         self.workspaces.iter()
     }
 
+    pub fn stack(&self) -> impl Iterator<Item = &Workspace> {
+        self.stack_of(self.here)
+    }
+
+    fn stack_of(&self, owner: Option<OutputId>) -> impl Iterator<Item = &Workspace> {
+        self.workspaces.iter().filter(move |ws| ws.output == owner)
+    }
+
     #[must_use]
     pub const fn active_workspace(&self) -> WorkspaceId {
         self.active
     }
 
     #[must_use]
+    pub const fn current_output(&self) -> Option<OutputId> {
+        self.here
+    }
+
+    #[must_use]
+    pub fn workspace_output(&self, id: WorkspaceId) -> Option<OutputId> {
+        self.workspace(id).and_then(|ws| ws.output)
+    }
+
+    #[must_use]
+    pub fn is_shown(&self, id: WorkspaceId) -> bool {
+        id == self.active || self.elsewhere.values().any(|&shown| shown == id)
+    }
+
+    fn shown_on(&self, owner: Option<OutputId>) -> Option<WorkspaceId> {
+        if owner == self.here {
+            return Some(self.active);
+        }
+        owner.and_then(|owner| self.elsewhere.get(&owner).copied())
+    }
+
+    pub fn enter_output_at(&mut self, point: Point) -> bool {
+        let Some(id) = self.output_at(point).map(|output| output.id) else {
+            return false;
+        };
+        if self.here == Some(id) {
+            return false;
+        }
+        self.enter(Some(id));
+        true
+    }
+
+    fn enter(&mut self, owner: Option<OutputId>) {
+        if self.here == owner {
+            return;
+        }
+        if let Some(left) = self.here {
+            self.elsewhere.insert(left, self.active);
+        }
+        self.here = owner;
+        let shown = owner.and_then(|owner| self.elsewhere.remove(&owner));
+        let first = self.stack_of(owner).next().map(|ws| ws.id);
+        self.active = shown.or(first).unwrap_or_else(|| {
+            let id = WorkspaceId::next();
+            self.workspaces.push(Workspace::new(id, owner));
+            id
+        });
+    }
+
+    #[must_use]
     pub fn workspace_ids(&self) -> Vec<WorkspaceId> {
-        self.workspaces.iter().map(|ws| ws.id).collect()
+        self.stack().map(|ws| ws.id).collect()
     }
 
     #[must_use]
     pub fn workspace_count(&self) -> usize {
-        self.workspaces.len()
+        self.stack().count()
     }
 
     #[must_use]
@@ -414,7 +495,7 @@ impl Layout {
 
     #[must_use]
     pub fn is_visible(&self, w: WindowId) -> bool {
-        self.windows.get(&w).is_some_and(|state| state.workspace_id == self.active && state.focusable())
+        self.windows.get(&w).is_some_and(|state| self.is_shown(state.workspace_id) && state.focusable())
     }
 
     #[must_use]
@@ -433,12 +514,19 @@ impl Layout {
     }
 
     pub fn visible_windows(&self) -> impl Iterator<Item = WindowState> {
+        let mut shown: Vec<WorkspaceId> = self.elsewhere.values().copied().collect();
+        shown.sort_unstable();
+        shown.push(self.active);
+        shown.into_iter().flat_map(|ws| self.shown_windows_of(ws))
+    }
+
+    pub fn active_windows(&self) -> impl Iterator<Item = WindowState> {
         self.shown_windows_of(self.active).into_iter()
     }
 
     #[must_use]
     pub fn workspace_windows_at(&self, index: usize) -> Vec<WindowState> {
-        self.workspaces.get(index).map(|ws| self.shown_windows_of(ws.id)).unwrap_or_default()
+        self.stack().nth(index).map(|ws| self.shown_windows_of(ws.id)).unwrap_or_default()
     }
 
     fn shown_windows_of(&self, workspace: WorkspaceId) -> Vec<WindowState> {
@@ -468,10 +556,12 @@ impl Layout {
     }
 
     fn carry_sticky(&mut self, to: WorkspaceId) {
+        let owner = self.workspace_output(to);
         let moving: Vec<WindowId> = self
             .windows
             .values()
             .filter(|state| state.sticky && state.workspace_id != to && !self.unsettled.contains_key(&state.id))
+            .filter(|state| self.workspace_output(state.workspace_id) == owner)
             .map(|state| state.id)
             .collect();
         for id in moving {
@@ -515,8 +605,7 @@ impl Layout {
 
     #[must_use]
     pub fn overview_windows(&self) -> Vec<WindowState> {
-        self.workspaces
-            .iter()
+        self.stack()
             .flat_map(|ws| ws.windows.iter())
             .filter_map(|id| self.windows.get(id))
             .filter(|state| state.focusable())
@@ -532,8 +621,13 @@ impl Layout {
         self.workspaces.iter_mut().find(|ws| ws.id == id)
     }
 
-    fn active_index(&self) -> Option<usize> {
-        self.workspaces.iter().position(|ws| ws.id == self.active)
+    #[must_use]
+    pub fn active_index(&self) -> Option<usize> {
+        self.stack().position(|ws| ws.id == self.active)
+    }
+
+    fn position(&self, id: WorkspaceId) -> Option<usize> {
+        self.workspaces.iter().position(|ws| ws.id == id)
     }
 
     pub(crate) fn raise_window(&mut self, w: WindowId) -> bool {
@@ -553,6 +647,52 @@ impl Layout {
         self.outputs = outputs.to_vec();
         if !self.outputs.is_empty() {
             self.rescue_offscreen_windows(&homes);
+            self.adopt_outputs();
+        }
+    }
+
+    fn adopt_outputs(&mut self) {
+        let live: Vec<OutputId> = self.outputs.iter().map(|output| output.id).collect();
+        let Some(&primary) = live.first() else {
+            return;
+        };
+        let mut adopted = Vec::new();
+        for ws in &mut self.workspaces {
+            if ws.output.is_none_or(|owner| !live.contains(&owner)) {
+                ws.output = Some(primary);
+                adopted.push(ws.id);
+            }
+        }
+        self.elsewhere.retain(|owner, _| live.contains(owner));
+        if self.here.is_none_or(|here| !live.contains(&here)) {
+            let left = self.active;
+            self.here = Some(primary);
+            if let Some(shown) = self.elsewhere.remove(&primary) {
+                self.active = shown;
+                self.recent.retain(|&seen| seen != left);
+                self.recent.insert(0, left);
+                self.focused = self.fallback_focus(&Departing::default());
+            }
+        }
+        for &owner in &live {
+            if Some(owner) != self.here && !self.elsewhere.contains_key(&owner) {
+                let first = self.stack_of(Some(owner)).next().map(|ws| ws.id);
+                let shown = first.unwrap_or_else(|| {
+                    let id = WorkspaceId::next();
+                    self.workspaces.push(Workspace::new(id, Some(owner)));
+                    id
+                });
+                self.elsewhere.insert(owner, shown);
+            }
+        }
+        if self.fixed.is_some() {
+            self.keep_fixed_count();
+        } else {
+            for id in adopted {
+                if !self.is_shown(id) {
+                    self.remove_workspace_if_empty(id);
+                }
+            }
         }
     }
 
@@ -585,30 +725,30 @@ impl Layout {
     pub fn resolve_target(&self, target: WorkspaceTarget) -> Option<WorkspaceId> {
         match target {
             WorkspaceTarget::Id(id) => self.workspace(id).map(|ws| ws.id),
-            WorkspaceTarget::Index(idx) => self.workspaces.get(idx).map(|ws| ws.id),
-            WorkspaceTarget::Next => self.workspaces.get(self.active_index()? + 1).map(|ws| ws.id),
-            WorkspaceTarget::Previous => self.workspaces.get(self.active_index()?.checked_sub(1)?).map(|ws| ws.id),
-            WorkspaceTarget::New => self.workspaces.last().filter(|ws| ws.windows.is_empty()).map(|ws| ws.id),
+            WorkspaceTarget::Index(idx) => self.stack().nth(idx).map(|ws| ws.id),
+            WorkspaceTarget::Next => self.stack().nth(self.active_index()? + 1).map(|ws| ws.id),
+            WorkspaceTarget::Previous => self.stack().nth(self.active_index()?.checked_sub(1)?).map(|ws| ws.id),
+            WorkspaceTarget::New => self.stack().last().filter(|ws| ws.windows.is_empty()).map(|ws| ws.id),
         }
     }
 
     #[must_use]
     pub fn last_workspace_is_empty(&self) -> bool {
-        self.workspaces.last().is_some_and(|ws| ws.windows.is_empty())
+        self.stack().last().is_some_and(|ws| ws.windows.is_empty())
     }
 
     fn resolve_or_create(&mut self, target: WorkspaceTarget) -> Option<WorkspaceId> {
         self.resolve_target(target).or_else(|| {
             (target == WorkspaceTarget::New && self.fixed.is_none()).then(|| {
                 let id = WorkspaceId::next();
-                self.workspaces.push(Workspace::new(id));
+                self.workspaces.push(Workspace::new(id, self.here));
                 id
             })
         })
     }
 
     fn leave_workspace(&mut self, left: WorkspaceId) {
-        if left != self.active {
+        if !self.is_shown(left) {
             self.remove_workspace_if_empty(left);
         }
     }
@@ -616,6 +756,13 @@ impl Layout {
     fn activate(&mut self, id: WorkspaceId) {
         if self.active == id {
             return;
+        }
+        let owner = self.workspace_output(id);
+        if owner != self.here {
+            self.enter(owner);
+            if self.active == id {
+                return;
+            }
         }
         let left = self.active;
         self.recent.retain(|&seen| seen != left && seen != id);
@@ -625,13 +772,18 @@ impl Layout {
     }
 
     pub fn move_workspace(&mut self, id: WorkspaceId, index: usize) -> bool {
-        let Some(from) = self.workspaces.iter().position(|ws| ws.id == id) else {
+        let owner = self.workspace_output(id);
+        let ids: Vec<WorkspaceId> = self.stack_of(owner).map(|ws| ws.id).collect();
+        let Some(from) = ids.iter().position(|&known| known == id) else {
             return false;
         };
-        let to = index.min(self.workspaces.len() - 1);
+        let to = index.min(ids.len() - 1);
         if from == to {
             return false;
         }
+        let (Some(from), Some(to)) = (self.position(id), self.position(ids[to])) else {
+            return false;
+        };
         let workspace = self.workspaces.remove(from);
         self.workspaces.insert(to, workspace);
         true
@@ -683,6 +835,7 @@ impl Layout {
 
         state.workspace_id = target_id;
 
+        self.carry_between_outputs(w, old_ws_id, target_id);
         self.detach(w, old_ws_id);
 
         if let Some(target_ws) = self.workspace_mut(target_id) {
@@ -690,8 +843,10 @@ impl Layout {
         }
 
         let keeps_active = self.overview_active && old_ws_id == self.active;
-        let old_ws_vanishes =
-            !keeps_active && self.fixed.is_none() && self.workspace_is_empty(old_ws_id) && self.workspaces.len() > 1;
+        let old_ws_vanishes = !keeps_active
+            && self.fixed.is_none()
+            && self.workspace_is_empty(old_ws_id)
+            && self.stack_of(self.workspace_output(old_ws_id)).count() > 1;
         if old_ws_vanishes && self.active == old_ws_id && self.focused == Some(w) {
             self.activate(target_id);
         }
@@ -783,6 +938,10 @@ impl Layout {
     }
 
     fn settle(&mut self, w: WindowId, assigned: Assigned) {
+        let owner = self.output_for_window(w).map(|output| output.id);
+        if owner.is_some() {
+            self.enter(owner);
+        }
         let Some(home) = self.windows.get(&w).map(|state| self.joins(state, assigned)) else {
             return;
         };
@@ -790,9 +949,9 @@ impl Layout {
             Home::Existing(id) => id,
             Home::AfterActive | Home::AtEnd => {
                 let fresh = WorkspaceId::next();
-                let after_active = self.active_index().map_or(self.workspaces.len(), |index| index + 1);
+                let after_active = self.position(self.active).map_or(self.workspaces.len(), |index| index + 1);
                 let at = if home == Home::AtEnd { self.workspaces.len() } else { after_active };
-                self.workspaces.insert(at, Workspace::new(fresh));
+                self.workspaces.insert(at, Workspace::new(fresh, self.here));
                 fresh
             }
         };
@@ -976,6 +1135,14 @@ impl Layout {
     }
 
     pub fn set_fullscreen_on(&mut self, w: WindowId, fullscreen: bool, on: Option<Point>) -> bool {
+        let changed = self.apply_fullscreen(w, fullscreen, on);
+        if changed {
+            self.follow_to_output(w);
+        }
+        changed
+    }
+
+    fn apply_fullscreen(&mut self, w: WindowId, fullscreen: bool, on: Option<Point>) -> bool {
         let requested = on.and_then(|point| self.output_at(point)).map(|output| output.geometry);
         let output_geom = requested.unwrap_or_else(|| self.output_geometry_for_window(w));
         let work_area = self.work_area_for_window(w);
@@ -1209,11 +1376,62 @@ impl Layout {
     }
 
     pub fn set_window_geometry(&mut self, w: WindowId, geometry: Rectangle) -> bool {
-        self.windows.get_mut(&w).is_some_and(|state| {
+        let moved = self.windows.get_mut(&w).is_some_and(|state| {
             state.geometry = geometry;
             state.is_placed = true;
             true
-        })
+        });
+        if moved {
+            self.follow_to_output(w);
+        }
+        moved
+    }
+
+    fn follow_to_output(&mut self, w: WindowId) {
+        if self.unsettled.contains_key(&w) {
+            return;
+        }
+        let (Some(output), Some(from)) =
+            (self.output_for_window(w).map(|output| output.id), self.windows.get(&w).map(|state| state.workspace_id))
+        else {
+            return;
+        };
+        if self.workspace_output(from) == Some(output) {
+            return;
+        }
+        let Some(to) = self.shown_on(Some(output)) else {
+            return;
+        };
+        if let Some(state) = self.windows.get_mut(&w) {
+            state.workspace_id = to;
+        }
+        self.detach(w, from);
+        if let Some(ws) = self.workspace_mut(to) {
+            ws.windows.push(w);
+        }
+        if !self.is_shown(from) {
+            self.remove_workspace_if_empty(from);
+        }
+    }
+
+    fn carry_between_outputs(&mut self, w: WindowId, from: WorkspaceId, to: WorkspaceId) {
+        let find = |owner: Option<OutputId>| self.outputs.iter().find(|output| Some(output.id) == owner).cloned();
+        let (Some(old), Some(new)) = (find(self.workspace_output(from)), find(self.workspace_output(to))) else {
+            return;
+        };
+        if old.id == new.id {
+            return;
+        }
+        if let Some(state) = self.windows.get_mut(&w) {
+            state.geometry = if state.fullscreen {
+                new.geometry
+            } else if state.maximized {
+                new.work_area
+            } else {
+                followed(state.geometry, &old, &new)
+            };
+            state.saved_geometry = state.saved_geometry.map(|saved| followed(saved, &old, &new));
+        }
     }
 
     #[must_use]
@@ -1309,23 +1527,34 @@ impl Layout {
         if self.fixed.is_some() || (self.overview_active && ws_id == self.active) {
             return false;
         }
+        if ws_id != self.active && self.is_shown(ws_id) {
+            return false;
+        }
+        let owner = self.workspace_output(ws_id);
+        let stack: Vec<WorkspaceId> = self.stack_of(owner).map(|ws| ws.id).collect();
         let only_sticky =
             |ws: &Workspace| ws.windows.iter().all(|id| self.windows.get(id).is_some_and(|state| state.sticky));
-        if let Some(idx) = self.workspaces.iter().position(|ws| ws.id == ws_id)
+        if let Some(idx) = self.position(ws_id)
+            && let Some(at) = stack.iter().position(|&id| id == ws_id)
             && only_sticky(&self.workspaces[idx])
-            && self.workspaces.len() > 1
+            && stack.len() > 1
         {
             let carried = self.workspaces.remove(idx).windows;
             self.recent.retain(|&seen| seen != ws_id);
-            let neighbour = self.workspaces[idx.min(self.workspaces.len() - 1)].id;
+            let neighbour = stack.get(at + 1).copied().unwrap_or(stack[at.saturating_sub(1)]);
             let was_active = self.active == ws_id;
             let home = if was_active {
-                let back = self.recent.first().copied().unwrap_or(neighbour);
+                let back = self
+                    .recent
+                    .iter()
+                    .copied()
+                    .find(|&seen| self.workspace_output(seen) == owner)
+                    .unwrap_or(neighbour);
                 self.recent.retain(|&seen| seen != back);
                 self.active = back;
                 back
             } else {
-                self.active
+                self.shown_on(owner).unwrap_or(neighbour)
             };
             self.rehome_unsettled(ws_id, home);
             for id in carried {

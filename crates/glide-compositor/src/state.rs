@@ -1142,6 +1142,7 @@ impl GlideState {
         if let Some(launcher) = self.launcher.as_mut() {
             launcher.begin_close();
         }
+        self.follow_pointer_output();
         let place = self.overview_place_at_pointer();
         if !self.layout.open_overview() {
             return None;
@@ -3257,6 +3258,10 @@ impl GlideState {
         }
         let destination = self.layout.window_state(id).map(|state| state.workspace_id);
         match destination.filter(|workspace| follow && *workspace != self.layout.active_workspace()) {
+            Some(workspace) if self.layout.is_shown(workspace) => {
+                self.layout.focus_window(id);
+                self.reconcile_space();
+            }
             Some(_) => {
                 self.change_workspace_animated(|layout| {
                     layout.focus_window(id);
@@ -3279,14 +3284,16 @@ impl GlideState {
     fn change_workspace_animated(&mut self, change: impl FnOnce(&mut glide_layout::Layout)) {
         self.finish_workspace_swipe();
         let before_index = self.active_workspace_index();
+        let before_output = self.layout.current_output();
         let before: Vec<(glide_layout::WindowId, Rectangle<i32, Logical>)> =
-            self.layout.visible_windows().filter_map(|state| Some((state.id, self.frame_rect(state.id)?))).collect();
+            self.layout.active_windows().filter_map(|state| Some((state.id, self.frame_rect(state.id)?))).collect();
+        let stage = self.current_output_rect();
 
         change(&mut self.layout);
         self.reconcile_space();
 
         let after_index = self.active_workspace_index();
-        if after_index == before_index {
+        if after_index == before_index || self.layout.current_output() != before_output {
             return;
         }
         self.refocus_pointer();
@@ -3296,7 +3303,7 @@ impl GlideState {
         };
 
         let after: Vec<(glide_layout::WindowId, Rectangle<i32, Logical>)> =
-            self.layout.visible_windows().filter_map(|state| Some((state.id, self.frame_rect(state.id)?))).collect();
+            self.layout.active_windows().filter_map(|state| Some((state.id, self.frame_rect(state.id)?))).collect();
 
         for (id, rect) in &after {
             let Some(window) = self.window_map.get(id).cloned() else {
@@ -3318,15 +3325,52 @@ impl GlideState {
             let mut to = rect;
             to.loc.x += travel;
             self.push_snapshot(|snapshots, renderer, scale, output_scale| {
-                snapshots.push_slide(renderer, &window, rect, to, scale, output_scale)
+                let pushed = snapshots.push_slide(renderer, &window, rect, to, scale, output_scale);
+                if pushed {
+                    snapshots.confine_last(stage);
+                }
+                pushed
             });
         }
     }
 
     #[must_use]
     pub fn active_workspace_index(&self) -> Option<usize> {
-        let active = self.layout.active_workspace();
-        self.layout.workspaces().position(|workspace| workspace.id == active)
+        self.layout.active_index()
+    }
+
+    pub(crate) fn follow_pointer_output(&mut self) {
+        if self.workspace_swipe.is_some() || self.overview.is_some() {
+            return;
+        }
+        let Some(at) = self.seat.get_pointer().map(|pointer| pointer.current_location().to_i32_floor::<i32>()) else {
+            return;
+        };
+        if self.layout.enter_output_at(glide_layout::Point::new(at.x, at.y)) {
+            self.refresh_dock();
+            self.refresh_topbar();
+            self.announce_workspace();
+            self.sync_workspaces_if_changed();
+        }
+    }
+
+    fn current_output_rect(&self) -> Option<Rectangle<i32, Logical>> {
+        let here = self.layout.current_output()?;
+        self.layout.outputs().iter().find(|output| output.id == here).map(|output| logical_rect(output.geometry))
+    }
+
+    pub(crate) fn sliding_strangers(&self, output: &Output) -> Vec<GlideWindow> {
+        let swiping = self.workspace_swipe.is_some();
+        let here = self.output_ids.get(output).copied();
+        self.space
+            .elements()
+            .filter(|window| swiping || window.geometry_animation().is_some())
+            .filter(|window| {
+                let workspace = self.window_to_id.get(*window).and_then(|id| self.layout.window_state(*id));
+                workspace.is_some_and(|state| self.layout.workspace_output(state.workspace_id) != here)
+            })
+            .cloned()
+            .collect()
     }
 
     fn workspace_travel(&self, before: Option<usize>, after: Option<usize>) -> Option<i32> {
@@ -3528,7 +3572,7 @@ impl GlideState {
         let origin = minimized.then(|| self.minimize_target(id)).flatten();
         let closed = self.close_overview();
         let released = self.layer_focus.take().is_some();
-        if workspace == self.layout.active_workspace() {
+        if self.layout.is_shown(workspace) {
             if self.layout.focus_window(id) || closed || released {
                 self.reconcile_space();
             }

@@ -588,7 +588,7 @@ fn list_workspaces(state: &GlideState) -> Response {
     let active_id = state.layout.active_workspace();
     let list = state
         .layout
-        .workspaces()
+        .stack()
         .enumerate()
         .map(|(index, ws)| WorkspaceInfo {
             id: ws.id.as_u64(),
@@ -602,8 +602,16 @@ fn list_workspaces(state: &GlideState) -> Response {
 
 fn list_windows(state: &GlideState) -> Response {
     let focused = state.layout.focused_window();
-    let workspace_index: HashMap<_, _> =
-        state.layout.workspaces().enumerate().map(|(index, ws)| (ws.id, index)).collect();
+    let mut stacked = HashMap::new();
+    let workspace_index: HashMap<_, _> = state
+        .layout
+        .workspaces()
+        .map(|ws| {
+            let next = stacked.entry(ws.output).or_insert(0);
+            *next += 1;
+            (ws.id, *next - 1)
+        })
+        .collect();
 
     let list = state
         .window_map

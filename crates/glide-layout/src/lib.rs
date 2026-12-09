@@ -1543,4 +1543,128 @@ mod tests {
             assert_eq!(layout.recent_windows().len(), 2);
         }
     }
+
+    mod monitors {
+        use super::*;
+
+        const ON_A: Point = Point::new(500, 500);
+        const ON_B: Point = Point::new(2500, 500);
+
+        fn open_on(layout: &mut Layout, at: Point) -> WindowId {
+            layout.enter_output_at(at);
+            layout.set_placement_anchor(at);
+            let id = WindowId::next();
+            layout.add_window(id, SMALL);
+            id
+        }
+
+        fn two_screens() -> Layout {
+            let mut layout = Layout::new();
+            layout.outputs_changed(&two_outputs());
+            layout
+        }
+
+        #[test]
+        fn switching_on_one_monitor_leaves_the_other_alone() {
+            let mut layout = two_screens();
+            let on_b = open_on(&mut layout, ON_B);
+            let on_a = open_on(&mut layout, ON_A);
+            assert!(layout.is_visible(on_a) && layout.is_visible(on_b));
+            assert!(layout.switch_to_workspace(WorkspaceTarget::New));
+            assert!(!layout.is_visible(on_a));
+            assert!(layout.is_visible(on_b), "the other monitor keeps its workspace");
+            assert!(layout.switch_to_workspace(WorkspaceTarget::Previous));
+            assert!(layout.is_visible(on_a) && layout.is_visible(on_b));
+        }
+
+        #[test]
+        fn each_monitor_pages_through_its_own_workspaces() {
+            let mut layout = two_screens();
+            open_on(&mut layout, ON_A);
+            open_on(&mut layout, ON_A);
+            assert_eq!(layout.workspace_count(), 2);
+            layout.enter_output_at(ON_B);
+            assert_eq!(layout.workspace_count(), 1, "the new windows of A made no pages on B");
+            assert!(!layout.switch_to_workspace(WorkspaceTarget::Next));
+        }
+
+        #[test]
+        fn an_empty_workspace_shown_on_the_other_monitor_survives() {
+            let mut layout = two_screens();
+            layout.enter_output_at(ON_B);
+            let shown_on_b = layout.active_workspace();
+            layout.enter_output_at(ON_A);
+            open_on(&mut layout, ON_A);
+            assert!(layout.switch_to_workspace(WorkspaceTarget::New));
+            assert!(layout.switch_to_workspace(WorkspaceTarget::Previous));
+            layout.enter_output_at(ON_B);
+            assert_eq!(layout.active_workspace(), shown_on_b);
+        }
+
+        #[test]
+        fn a_window_dragged_to_the_other_monitor_joins_its_workspace() {
+            let mut layout = two_screens();
+            layout.enter_output_at(ON_B);
+            let shown_on_b = layout.active_workspace();
+            let w = open_on(&mut layout, ON_A);
+            layout.set_window_geometry(w, rect(2200, 100, 400, 300));
+            assert_eq!(layout.window_state(w).map(|state| state.workspace_id), Some(shown_on_b));
+            assert!(layout.switch_to_workspace(WorkspaceTarget::New));
+            assert!(layout.is_visible(w), "switching A no longer hides it");
+        }
+
+        #[test]
+        fn a_window_opened_at_the_pointer_joins_that_monitor_whatever_was_current() {
+            let mut layout = two_screens();
+            let on_b = open_on(&mut layout, ON_B);
+            let shown_on_b = layout.active_workspace();
+            layout.set_placement_anchor(ON_A);
+            let w = WindowId::next();
+            layout.add_window(w, SMALL);
+            let ws = layout.window_state(w).map(|state| state.workspace_id);
+            assert!(ws.is_some_and(|ws| layout.workspace_output(ws) == Some(two_outputs_id(&layout, 0))));
+            assert!(layout.is_visible(w) && layout.is_visible(on_b));
+            layout.enter_output_at(ON_B);
+            assert_eq!(layout.active_workspace(), shown_on_b);
+        }
+
+        #[test]
+        fn a_window_sent_fullscreen_to_the_other_monitor_joins_its_workspace() {
+            let mut layout = two_screens();
+            layout.enter_output_at(ON_B);
+            let shown_on_b = layout.active_workspace();
+            let w = open_on(&mut layout, ON_A);
+            assert!(layout.set_fullscreen_on(w, true, Some(ON_B)));
+            assert_eq!(layout.window_state(w).map(|state| state.workspace_id), Some(shown_on_b));
+        }
+
+        #[test]
+        fn closing_the_last_window_on_the_other_monitor_changes_nothing_here() {
+            let mut layout = two_screens();
+            let on_b = open_on(&mut layout, ON_B);
+            let shown_on_b = layout.active_workspace();
+            let on_a = open_on(&mut layout, ON_A);
+            let shown_on_a = layout.active_workspace();
+            assert!(layout.remove_window(on_b));
+            assert_eq!(layout.active_workspace(), shown_on_a);
+            assert!(layout.is_visible(on_a));
+            layout.enter_output_at(ON_B);
+            assert_eq!(layout.active_workspace(), shown_on_b, "the emptied workspace stays on its monitor");
+        }
+
+        fn two_outputs_id(layout: &Layout, index: usize) -> OutputId {
+            layout.outputs()[index].id
+        }
+
+        #[test]
+        fn unplugging_a_monitor_hands_its_workspaces_to_the_primary_one() {
+            let mut layout = two_screens();
+            open_on(&mut layout, ON_A);
+            let on_b = open_on(&mut layout, ON_B);
+            layout.outputs_changed(&two_outputs()[..1]);
+            let ws = layout.window_state(on_b).map(|state| state.workspace_id);
+            assert!(ws.is_some_and(|ws| layout.workspace_ids().contains(&ws)));
+            assert_eq!(layout.workspace_count(), 2);
+        }
+    }
 }

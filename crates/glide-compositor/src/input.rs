@@ -1078,6 +1078,7 @@ impl GlideState {
                 self.catch_workspace_swipe();
                 let created = self.workspace_swipe.is_none();
                 if created {
+                    self.follow_pointer_output();
                     let active_ws = self.active_workspace_index().unwrap_or(0);
                     let room_for_new =
                         self.layout.fixed_workspaces().is_none() && !self.layout.last_workspace_is_empty();
@@ -2633,6 +2634,7 @@ impl GlideState {
         pointer.frame(self);
         self.hot_corner_motion(pointer_location);
         self.drag_assist_motion(pointer_location);
+        self.follow_pointer_output();
 
         if let Some((surface, surface_location)) =
             new_under.and_then(|(target, loc)| Some((target.wl_surface()?.into_owned(), loc)))
@@ -2684,6 +2686,7 @@ impl GlideState {
         pointer.frame(self);
         self.hot_corner_motion(pos);
         self.drag_assist_motion(pos);
+        self.follow_pointer_output();
     }
 
     #[allow(clippy::too_many_lines)]

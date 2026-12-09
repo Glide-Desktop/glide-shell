@@ -943,8 +943,11 @@ fn overview_elements<'a>(
 }
 
 fn build_render_elements(
-    gles_renderer: &mut GlesRenderer, space: &Space<GlideWindow>, output: &Output,
+    gles_renderer: &mut GlesRenderer, space: &Space<GlideWindow>, output: &Output, hidden: &[GlideWindow],
 ) -> Option<Vec<GlideRenderElements>> {
+    if !hidden.is_empty() {
+        return Some(render_elements_without(gles_renderer, space, output, hidden));
+    }
     match space_render_elements(gles_renderer, [space], output, 1.0) {
         Ok(space_elements) => Some(space_elements.into_iter().map(GlideRenderElements::Space).collect()),
         Err(err) => {
@@ -952,6 +955,30 @@ fn build_render_elements(
             None
         }
     }
+}
+
+fn render_elements_without(
+    gles_renderer: &mut GlesRenderer, space: &Space<GlideWindow>, output: &Output, hidden: &[GlideWindow],
+) -> Vec<GlideRenderElements> {
+    let scale = Scale::from(output.current_scale().fractional_scale());
+    let Some(output_geometry) = space.output_geometry(output) else {
+        return Vec::new();
+    };
+    let mut elements = layer_elements(gles_renderer, output, scale, true);
+    for window in space.elements().rev().filter(|window| !hidden.contains(window)) {
+        if !space.element_bbox(window).is_some_and(|bbox| bbox.overlaps(output_geometry)) {
+            continue;
+        }
+        let Some(location) = space.element_location(window) else {
+            continue;
+        };
+        let at = (location - window.geometry().loc - output_geometry.loc).to_physical_precise_round(scale);
+        let window_elements: Vec<GlideWindowRenderElement<GlesRenderer>> =
+            AsRenderElements::render_elements(window, gles_renderer, at, scale, 1.0);
+        elements.extend(window_elements.into_iter().map(GlideRenderElements::Window));
+    }
+    elements.extend(layer_elements(gles_renderer, output, scale, false));
+    elements
 }
 
 fn is_window_element(element: &GlideRenderElements) -> bool {
@@ -1668,9 +1695,9 @@ impl GlideState {
             .as_ref()
             .and_then(|device| device.surfaces.get(&crtc))
             .map(|surface| surface.output.clone());
-        if let Some(output) = surface_output {
-            self.tick_smooth_wheel_on(&output);
-            self.tick_momentum_on(&output);
+        if let Some(output) = &surface_output {
+            self.tick_smooth_wheel_on(output);
+            self.tick_momentum_on(output);
         }
         self.place_settling_workspace_swipe();
 
@@ -1687,6 +1714,7 @@ impl GlideState {
         let topbar_popup_open = self.topbar.has_open_popup();
         let dock_suppressed = self.dock_suppressed();
         let overview_apps = self.overview_apps();
+        let strangers = surface_output.as_ref().map(|output| self.sliding_strangers(output)).unwrap_or_default();
 
         let Some(device) = self.backend_data.device.as_mut() else {
             return;
@@ -1922,7 +1950,7 @@ impl GlideState {
                 ),
             ));
         } else {
-            let Some(space_elements) = build_render_elements(gles_renderer, &self.space, &output) else {
+            let Some(space_elements) = build_render_elements(gles_renderer, &self.space, &output, &strangers) else {
                 return;
             };
             elements.extend(space_elements);

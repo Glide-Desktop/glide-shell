@@ -46,6 +46,7 @@ struct Track {
     to_alpha: f32,
     duration: Duration,
     curve: CubicBezier,
+    stage: Option<Rectangle<i32, Logical>>,
 }
 
 impl Track {
@@ -53,7 +54,7 @@ impl Track {
         from: Rectangle<i32, Logical>, to: Rectangle<i32, Logical>, to_alpha: f32, duration: Duration,
         curve: CubicBezier,
     ) -> Self {
-        Self { from, to, to_alpha, duration, curve }
+        Self { from, to, to_alpha, duration, curve, stage: None }
     }
 }
 
@@ -145,6 +146,12 @@ impl Snapshots {
         self.push(renderer, window, track, scale, output_scale)
     }
 
+    pub fn confine_last(&mut self, stage: Option<Rectangle<i32, Logical>>) {
+        if let Some(entry) = self.entries.last_mut() {
+            entry.track.stage = stage;
+        }
+    }
+
     pub fn push_flight(
         &mut self, renderer: &mut GlesRenderer, window: &GlideWindow, from: Rectangle<i32, Logical>,
         to: Rectangle<i32, Logical>, scale: Scale<f64>, output_scale: i32,
@@ -197,6 +204,7 @@ impl Snapshots {
     ) -> Vec<SnapshotRenderElement> {
         self.entries
             .iter()
+            .filter(|entry| entry.track.stage.is_none_or(|stage| stage == output_geometry))
             .filter_map(|entry| {
                 let (frame, alpha) = entry.sample();
 
