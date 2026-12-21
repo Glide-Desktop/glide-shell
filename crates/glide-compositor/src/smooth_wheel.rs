@@ -184,10 +184,39 @@ impl Smoother {
     }
 }
 
+const PACE_WINDOW: u64 = 200_000;
+const CRUISE: f64 = 6.0;
+const RAMP: f64 = 8.0;
+const TOP_GAIN: f64 = 3.0;
+
+#[derive(Debug, Default)]
+pub struct Pace {
+    notches: std::collections::VecDeque<(u64, f64)>,
+}
+
+impl Pace {
+    pub fn gain(&mut self, micros: u64, v120: f64) -> f64 {
+        if v120 == 0.0 || !v120.is_finite() {
+            return 1.0;
+        }
+        if self.notches.back().is_some_and(|&(at, last)| last * v120 < 0.0 || micros < at) {
+            self.notches.clear();
+        }
+        self.notches.push_back((micros, v120));
+        while self.notches.front().is_some_and(|&(at, _)| micros.saturating_sub(at) > PACE_WINDOW) {
+            self.notches.pop_front();
+        }
+        let turned: f64 = self.notches.iter().map(|(_, v120)| v120.abs()).sum::<f64>() / NOTCH;
+        let per_second = turned * 1_000_000.0 / PACE_WINDOW as f64;
+        (1.0 + (per_second - CRUISE) / RAMP).clamp(1.0, TOP_GAIN)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SmoothWheel {
     smoother: Smoother,
     target: Option<WlSurface>,
+    pub pace: Pace,
 }
 
 impl SmoothWheel {
@@ -371,6 +400,24 @@ mod tests {
 
     const DURATION: Duration = Duration::from_millis(200);
     const FRAME: Duration = Duration::from_millis(16);
+
+    #[test]
+    fn a_wheel_spun_fast_goes_farther_and_a_careful_click_does_not() {
+        let mut pace = Pace::default();
+        assert!((pace.gain(0, 120.0) - 1.0).abs() < f64::EPSILON);
+        assert!((pace.gain(300_000, 120.0) - 1.0).abs() < f64::EPSILON, "one notch at a time stays exact");
+        let mut spun = Pace::default();
+        let gains: Vec<f64> = (0..12).map(|step| spun.gain(step * 25_000, 120.0)).collect();
+        assert!(gains.windows(2).all(|pair| pair[1] >= pair[0]), "{gains:?}");
+        assert!((gains[11] - TOP_GAIN).abs() < f64::EPSILON, "a hard spin tops out, {gains:?}");
+        assert!((spun.gain(300_000, -120.0) - 1.0).abs() < f64::EPSILON, "turning back starts over");
+        let mut fine = Pace::default();
+        let hi_res: Vec<f64> = (0..8).map(|step| fine.gain(step * 25_000, 15.0)).collect();
+        assert!(
+            hi_res.iter().all(|gain| (gain - 1.0).abs() < f64::EPSILON),
+            "a high-res notch is counted by turn, {hi_res:?}"
+        );
+    }
 
     fn vertical(v120: f64) -> [(f64, f64); 2] {
         [(0.0, 0.0), (v120, v120 / 8.0)]

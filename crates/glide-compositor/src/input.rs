@@ -3381,7 +3381,14 @@ impl GlideState {
     fn handle_pointer_axis<I: InputBackend>(&mut self, event: &I::PointerAxisEvent) {
         let factor =
             self.input_config.pointer_settings(crate::config::is_touchpad(&Event::device(event))).scroll_factor;
-        let scroll = Scroll::of::<I>(event, factor);
+        let mut scroll = Scroll::of::<I>(event, factor);
+        scroll.factor *= match scroll.source {
+            AxisSource::Wheel | AxisSource::WheelTilt => {
+                let turn = scroll.v120[1].or(scroll.v120[0]).unwrap_or(0.0);
+                self.smooth_wheel.pace.gain(scroll.time.micros(), turn)
+            }
+            _ => self.touchpad_gain(&scroll),
+        };
         if self.momentum_takes(&scroll) {
             return;
         }

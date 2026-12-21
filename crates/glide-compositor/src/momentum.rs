@@ -13,12 +13,24 @@ use crate::{GlideState, input::Scroll};
 
 const WINDOW: u64 = 100_000;
 const PAUSE: u64 = 50_000;
-const GLIDE: f64 = 0.4;
-const LONGEST: Duration = Duration::from_millis(1200);
+const DECAY: Duration = Duration::from_millis(450);
+const REST: f64 = 12.0;
+const LONGEST: Duration = Duration::from_secs(3);
 const SLOWEST: f64 = 150.0;
 const FASTEST: f64 = 8000.0;
+const PRECISE: f64 = 300.0;
+const BOOST: f64 = 1.0;
+const BOOST_SPAN: f64 = 1500.0;
 
-#[derive(Debug, Default)]
+#[must_use]
+pub fn gain(speed: f64) -> f64 {
+    if !speed.is_finite() {
+        return 1.0;
+    }
+    BOOST.mul_add(1.0 - (-(speed - PRECISE).max(0.0) / BOOST_SPAN).exp(), 1.0)
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Tracker {
     samples: VecDeque<(u64, [f64; 2])>,
 }
@@ -35,16 +47,31 @@ impl Tracker {
         self.samples.push_back((micros, delta));
     }
 
-    #[must_use]
-    pub fn velocity(&self, lifted: u64) -> Option<[f64; 2]> {
+    fn rate(&self) -> Option<[f64; 2]> {
         let &(last, _) = self.samples.back()?;
         let &(first, _) = self.samples.front()?;
-        if lifted.saturating_sub(last) > PAUSE || last <= first {
+        if last <= first {
             return None;
         }
         let seconds = (last - first) as f64 / 1_000_000.0;
         let moved = self.samples.iter().skip(1).fold([0.0, 0.0], |sum, (_, d)| [sum[0] + d[0], sum[1] + d[1]]);
-        let velocity = moved.map(|axis| axis / seconds);
+        Some(moved.map(|axis| axis / seconds))
+    }
+
+    #[must_use]
+    pub fn speed_with(&self, micros: u64, delta: [f64; 2]) -> f64 {
+        let mut probe = self.clone();
+        probe.push(micros, delta);
+        probe.rate().map_or(0.0, |rate| rate[0].hypot(rate[1]))
+    }
+
+    #[must_use]
+    pub fn velocity(&self, lifted: u64) -> Option<[f64; 2]> {
+        let &(last, _) = self.samples.back()?;
+        if lifted.saturating_sub(last) > PAUSE {
+            return None;
+        }
+        let velocity = self.rate()?;
         let speed = velocity[0].hypot(velocity[1]);
         if !speed.is_finite() || speed < SLOWEST {
             return None;
@@ -57,7 +84,9 @@ impl Tracker {
 #[derive(Debug, Clone, Copy)]
 pub struct Coast {
     started: Instant,
-    release: motion::Release,
+    decay: f64,
+    duration: Duration,
+    velocity: [f64; 2],
     distance: [f64; 2],
     sent: [f64; 2],
 }
@@ -65,22 +94,32 @@ pub struct Coast {
 impl Coast {
     #[must_use]
     pub fn new(velocity: [f64; 2], now: Instant) -> Option<Self> {
-        let release = motion::Release::new(1.0, 1.0 / GLIDE, motion::scaled(LONGEST));
-        if release.duration.is_zero() || release.slope <= 0.0 {
+        let decay = motion::scaled(DECAY).as_secs_f64();
+        let speed = velocity[0].hypot(velocity[1]);
+        if decay <= 0.0 || !speed.is_finite() || speed <= REST {
             return None;
         }
-        let travel = release.duration.as_secs_f64() / release.slope;
-        Some(Self { started: now, release, distance: velocity.map(|axis| axis * travel), sent: [0.0, 0.0] })
+        let seconds = (decay * (speed / REST).ln()).min(motion::scaled(LONGEST).as_secs_f64());
+        let duration = Duration::from_secs_f64(seconds);
+        let reach = decay * (1.0 - (-seconds / decay).exp());
+        Some(Self {
+            started: now,
+            decay,
+            duration,
+            velocity,
+            distance: velocity.map(|axis| axis * reach),
+            sent: [0.0; 2],
+        })
     }
 
     pub fn step(&mut self, now: Instant) -> ([f64; 2], bool) {
-        let elapsed = now.saturating_duration_since(self.started).as_secs_f64();
-        let t = (elapsed / self.release.duration.as_secs_f64()).min(1.0);
-        let progress = self.release.at(t);
-        let at = self.distance.map(|axis| axis * progress);
+        let elapsed = now.saturating_duration_since(self.started).min(self.duration).as_secs_f64();
+        let reach = self.decay * (1.0 - (-elapsed / self.decay).exp());
+        let done = elapsed >= self.duration.as_secs_f64();
+        let at = if done { self.distance } else { self.velocity.map(|axis| axis * reach) };
         let delta = [at[0] - self.sent[0], at[1] - self.sent[1]];
         self.sent = at;
-        (delta, t >= 1.0)
+        (delta, done)
     }
 
     #[must_use]
@@ -104,6 +143,19 @@ pub struct Momentum {
 }
 
 impl GlideState {
+    pub(crate) fn touchpad_gain(&self, scroll: &Scroll) -> f64 {
+        if scroll.source != AxisSource::Finger {
+            return 1.0;
+        }
+        let tracker = &self.session.momentum.tracker;
+        let speed = if scroll.lifts() {
+            tracker.velocity(scroll.time.micros()).map_or(0.0, |velocity| velocity[0].hypot(velocity[1]))
+        } else {
+            tracker.speed_with(scroll.time.micros(), scroll.amounts())
+        };
+        gain(speed)
+    }
+
     pub(crate) fn momentum_takes(&mut self, scroll: &Scroll) -> bool {
         if scroll.source != AxisSource::Finger {
             self.end_coast(true);
@@ -273,6 +325,39 @@ mod tests {
         let last = swipe(&mut tracker, 400.0, 10);
         let velocity = tracker.velocity(last).expect("a flick");
         assert!((velocity[1] - FASTEST).abs() < 1e-6, "{velocity:?}");
+    }
+
+    #[test]
+    fn a_harder_flick_coasts_longer_and_farther() {
+        let start = Instant::now();
+        let slow = Coast::new([0.0, 400.0], start).expect("coasts");
+        let fast = Coast::new([0.0, 4000.0], start).expect("coasts");
+        assert!(fast.duration > slow.duration + Duration::from_millis(500), "{slow:?} {fast:?}");
+        assert!(fast.distance[1] > 9.0 * slow.distance[1]);
+        assert!(fast.duration <= LONGEST);
+        assert!(Coast::new([0.0, REST], start).is_none(), "nothing left to coast");
+    }
+
+    #[test]
+    fn slow_scrolling_stays_precise_and_fast_scrolling_goes_farther() {
+        assert!((gain(0.0) - 1.0).abs() < f64::EPSILON);
+        assert!((gain(PRECISE) - 1.0).abs() < f64::EPSILON, "careful scrolling is one to one");
+        let mut previous = 1.0;
+        for speed in [600.0, 1200.0, 2400.0, 4800.0, 1e6] {
+            let next = gain(speed);
+            assert!(next > previous && next <= 1.0 + BOOST, "{speed}: {next}");
+            previous = next;
+        }
+        assert!((gain(f64::NAN) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn the_speed_of_a_swipe_includes_the_sample_being_judged() {
+        let mut tracker = Tracker::default();
+        let last = swipe(&mut tracker, 4.0, 10);
+        let steady = tracker.speed_with(last + FRAME, [0.0, 4.0]);
+        assert!((steady - 500.0).abs() < 1.0, "{steady}");
+        assert!(tracker.speed_with(last + FRAME, [0.0, 40.0]) > steady, "a sudden push speeds it up at once");
     }
 
     #[test]
