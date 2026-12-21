@@ -53,8 +53,8 @@ glide-netbird = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0
 glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
 glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
 glide-ui = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
-smithay = { git = "https://github.com/Smithay/smithay", rev = "24647fc8d00131eb7f388efed26e35ea316b0018", default-features = false }
-smithay-drm-extras = { git = "https://github.com/Smithay/smithay", rev = "24647fc8d00131eb7f388efed26e35ea316b0018" }
+smithay = { git = "https://github.com/Smithay/smithay", rev = "0316804243e4a37f200b98dfc0c63cc0418fa28f", default-features = false }
+smithay-drm-extras = { git = "https://github.com/Smithay/smithay", rev = "0316804243e4a37f200b98dfc0c63cc0418fa28f", default-features = false }
 tracing = "0.1.37"
 tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 bitflags = "2.2.1"

@@ -426,6 +426,12 @@ impl XdgDecorationHandler for GlideState {
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         self.apply_decoration_mode(&toplevel, true);
     }
+
+    fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        if let Some(id) = self.window_id_for_surface(toplevel.wl_surface()) {
+            self.set_window_decorated(id, false);
+        }
+    }
 }
 
 impl KdeDecorationHandler for GlideState {

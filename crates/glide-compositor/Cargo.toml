@@ -58,6 +58,7 @@ wayland-server = "0.31"
 tracy-client = { version = "0.18.4", optional = true }
 zbus.workspace = true
 zeroize = "1"
+libdisplay-info = "0.4"
 glide-app.workspace = true
 tiny-skia = "0.12.0"
 

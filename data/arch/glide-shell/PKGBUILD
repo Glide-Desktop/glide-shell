@@ -55,7 +55,7 @@ package_glide-shell() {
         glide-configd
         xdg-desktop-portal-glide
         glibc gcc-libs sqlite dbus systemd systemd-libs pam
-        mesa libglvnd libdrm libinput libxkbcommon libdisplay-info seatd xkeyboard-config
+        mesa libglvnd libdrm libinput libxkbcommon libdisplay-info.so seatd xkeyboard-config
         glib2 dconf gsettings-desktop-schemas
         gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good gst-plugins-bad
         gst-plugins-ugly gst-plugin-pipewire gst-plugin-va

@@ -1,3 +1,4 @@
+use libdisplay_info::info::Info;
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use smithay::backend::renderer::element::{RenderElementStates, default_primary_scanout_output_compare};
@@ -164,6 +165,19 @@ fn relocate<E: smithay::backend::renderer::element::Element>(
     element: E, offset: Point<i32, smithay::utils::Physical>,
 ) -> RelocateRenderElement<E> {
     RelocateRenderElement::from_element(element, offset, Relocate::Relative)
+}
+
+fn display_info_for(
+    device: &impl smithay::reexports::drm::control::Device, connector: connector::Handle,
+) -> Option<Info> {
+    let (info, value) = device
+        .get_properties(connector)
+        .ok()?
+        .into_iter()
+        .filter_map(|(handle, value)| Some((device.get_property(handle).ok()?, value)))
+        .find(|(info, _)| info.name().to_str() == Ok("EDID"))?;
+    let blob = info.value_type().convert_value(value).as_blob()?;
+    Info::parse_edid(&device.get_property_blob(blob).ok()?).ok()
 }
 
 fn mode_candidates(modes: &[smithay::reexports::drm::control::Mode]) -> Vec<(i32, i32, i32, bool)> {
@@ -1308,15 +1322,11 @@ impl GlideState {
         let drm_modes = connector.modes().to_vec();
         let (phys_w, phys_h) = connector.size().unwrap_or((0, 0));
 
-        let display_info = self.backend_data.device.as_ref().and_then(|device| {
-            smithay_drm_extras::display_info::for_connector(device.drm_output_manager.device(), connector.handle())
-        });
-        #[allow(clippy::redundant_closure_for_method_calls)]
-        let (make, model, serial_number) = (
-            display_info.as_ref().and_then(|info| info.make()).unwrap_or_else(|| "Unknown".into()),
-            display_info.as_ref().and_then(|info| info.model()).unwrap_or_else(|| "Unknown".into()),
-            display_info.as_ref().and_then(|info| info.serial()).unwrap_or_else(|| "Unknown".into()),
-        );
+        let device = self.backend_data.device.as_ref();
+        let info = device.and_then(|device| display_info_for(device.drm_output_manager.device(), connector.handle()));
+        let field =
+            |read: fn(&Info) -> Option<String>| info.as_ref().and_then(read).unwrap_or_else(|| "Unknown".into());
+        let (make, model, serial_number) = (field(Info::make), field(Info::model), field(Info::serial));
         let identity = crate::config::OutputIdentity {
             name: output_name.clone(),
             make: make.clone(),

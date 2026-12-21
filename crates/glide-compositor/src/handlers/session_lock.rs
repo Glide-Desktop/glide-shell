@@ -2,6 +2,7 @@ use smithay::{
     backend::input::InputTime,
     desktop::PopupManager,
     reexports::calloop::timer::{TimeoutAction, Timer},
+    reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1,
     reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
     utils::Size,
     wayland::session_lock::{
@@ -80,6 +81,11 @@ impl SessionLockHandler for GlideState {
 
     fn ack_configure(&mut self, _surface: WlSurface, _configure: LockSurfaceConfigure) {
         self.queue_redraw();
+    }
+
+    fn lock_destroyed(&mut self, _lock: &ExtSessionLockV1) {
+        tracing::info!("the locker gave up before the lock took hold");
+        SessionLockHandler::unlock(self);
     }
 }
 
