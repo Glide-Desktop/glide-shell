@@ -1328,7 +1328,16 @@ impl GlideState {
                 }
             }
             (SwipeRole::Shell, GestureKind::Overview) if config.overview_swipe => {
-                self.settle_shell(tracker.shell_target(cancelled), tracker.overview_velocity());
+                let target = tracker.shell_target(cancelled);
+                tracing::info!(
+                    from = tracker.shell_base,
+                    reached = tracker.shell_position(),
+                    velocity = tracker.overview_velocity(),
+                    target,
+                    cancelled,
+                    "shell swipe settled"
+                );
+                self.settle_shell(target, tracker.overview_velocity());
             }
             (SwipeRole::Windows, GestureKind::Overview) => self.swipe_window(tracker, cancelled),
             _ => {}
@@ -1381,7 +1390,8 @@ impl GlideState {
             return;
         };
         let active = swipe.active_workspace;
-        swipe.settle(velocity, cancelled);
+        let settlement = swipe.settle(velocity, cancelled);
+        tracing::info!(active, velocity, cancelled, target = ?settlement.target, "workspace swipe settled");
         if let WorkspaceSwipePhase::Settling { target_workspace: Some(target), .. } = &mut swipe.phase {
             *target = swipe_workspace_target(*target, active, existing);
         }

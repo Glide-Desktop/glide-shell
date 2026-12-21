@@ -284,10 +284,13 @@ pub fn decide_shell_settlement(base: f64, position: f64, velocity_up: f64, cance
     }
     let floor = position.floor().min(SHELL_LAUNCHER - 1.0);
     let fraction = position - floor;
-    let up = if velocity_up > 0.5 {
+    let beyond = floor > base;
+    let up = if velocity_up > 0.5 && !beyond {
         true
     } else if velocity_up < -0.5 {
         false
+    } else if beyond {
+        fraction >= 0.5
     } else if base <= floor {
         fraction > 0.35
     } else if base >= floor + 1.0 {
@@ -1105,6 +1108,10 @@ mod tests {
             (SHELL_DESKTOP, 0.1, 0.6, false, SHELL_OVERVIEW),
             (SHELL_OVERVIEW, 0.9, -0.6, false, SHELL_DESKTOP),
             (SHELL_OVERVIEW, 1.9, 5.0, true, SHELL_OVERVIEW),
+            (SHELL_DESKTOP, 1.05, 3.0, false, SHELL_OVERVIEW),
+            (SHELL_DESKTOP, 1.4, 0.0, false, SHELL_OVERVIEW),
+            (SHELL_DESKTOP, 1.6, 0.0, false, SHELL_LAUNCHER),
+            (SHELL_DESKTOP, 1.6, -0.6, false, SHELL_OVERVIEW),
         ] {
             let settled = decide_shell_settlement(base, position, velocity, cancelled);
             assert_eq!(settled, rest, "{base} {position} {velocity}");
