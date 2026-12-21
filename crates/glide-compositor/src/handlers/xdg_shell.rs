@@ -104,6 +104,13 @@ impl XdgShellHandler for GlideState {
         if self.layout.move_window_to_workspace(id, glide_layout::WorkspaceTarget::Id(target)) {
             self.reconcile_space();
         }
+        if self.layout.focused_window() == Some(parent)
+            && self.layer_focus.is_none()
+            && !self.layout.overview_active()
+            && self.layout.focus_window(id)
+        {
+            self.reconcile_space();
+        }
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
