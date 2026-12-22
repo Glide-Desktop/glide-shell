@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "glide-cast"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gstreamer",
  "gstreamer-app",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "glide-compositor"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "glide-configd"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-config",
  "glide-ipc",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "glide-dock"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-paint",
  "glide-shell",
@@ -1131,7 +1131,7 @@ source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b
 
 [[package]]
 name = "glide-gestures"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-ipc",
  "glide-layout",
@@ -1143,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "glide-greeter"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "glide-app",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "glide-launcher"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-config",
  "glide-netbird",
@@ -1189,14 +1189,14 @@ dependencies = [
 
 [[package]]
 name = "glide-layout"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-geom",
 ]
 
 [[package]]
 name = "glide-log-ipc"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "serde",
  "serde_json",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "glide-logd"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "glide-media"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "glide-notify"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "glide-config",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "glide-overlays"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-launcher",
  "glide-layout",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "glide-portal"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "futures-channel",
  "glide-app",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "glide-services"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "enumflags2",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "glide-shell"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-app",
  "glide-desktop",
@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "glide-shot"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-paint",
  "glide-shell",
@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "glide-system"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bitflags",
  "glide-config",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "glide-topbar"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "glide-app",
  "glide-appmenu",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "glide-tray"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "serde",
@@ -1412,7 +1412,7 @@ source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b
 
 [[package]]
 name = "glide-xembed"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "glide-tray",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "glidectl"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "glide-ipc",
