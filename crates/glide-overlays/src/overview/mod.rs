@@ -1218,12 +1218,21 @@ fn place_in<R: ShellRenderer>(
     .ok()
 }
 
+pub type DrawWallpaper<'a> = dyn Fn(&mut [u8], i32, i32, WallpaperFit) + 'a;
+
+#[derive(Clone, Copy)]
+pub struct Wallpaper<'a> {
+    pub fit: WallpaperFit,
+    pub generation: u64,
+    pub draw: &'a DrawWallpaper<'a>,
+}
+
 pub struct Frame<'a, F> {
     pub scale: Scale<f64>,
     pub output_scale: i32,
     pub painter: &'a crate::paint::Painter,
     pub icons: &'a mut crate::icon::IconLoader,
-    pub wallpaper: WallpaperFit,
+    pub wallpaper: Wallpaper<'a>,
     pub lookup: F,
 }
 

@@ -211,6 +211,7 @@ impl TopbarConfig {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct NightLightConfig {
     pub schedule: bool,
+    pub sunset: bool,
     pub from: String,
     pub to: String,
     pub temperature: u32,
@@ -224,6 +225,7 @@ impl Default for NightLightConfig {
     fn default() -> Self {
         Self {
             schedule: false,
+            sunset: false,
             from: "20:00".to_string(),
             to: "07:00".to_string(),
             temperature: NIGHT_LIGHT_DEFAULT_KELVIN,
@@ -272,16 +274,27 @@ pub fn night_light_ramp(size: usize, (red, green, blue): (f64, f64, f64)) -> Vec
 
 impl NightLightConfig {
     #[must_use]
+    pub fn night(&self, sun: Option<(u16, u16)>) -> Option<(u16, u16)> {
+        sun.filter(|_| self.sunset).or_else(|| self.window())
+    }
+
+    #[must_use]
+    pub fn ends_at(&self, sun: Option<(u16, u16)>) -> Option<String> {
+        let (_, to) = self.night(sun).filter(|_| self.schedule)?;
+        Some(format!("{:02}:{:02}", to / 60, to % 60))
+    }
+
+    #[must_use]
     pub fn window(&self) -> Option<(u16, u16)> {
         Some((parse_clock(&self.from)?, parse_clock(&self.to)?))
     }
 
     #[must_use]
-    pub fn wants_on(&self, minute_of_day: u16) -> Option<bool> {
+    pub fn wants_on(&self, minute_of_day: u16, sun: Option<(u16, u16)>) -> Option<bool> {
         if !self.schedule {
             return None;
         }
-        let (from, to) = self.window()?;
+        let (from, to) = self.night(sun)?;
         Some(if from <= to { (from..to).contains(&minute_of_day) } else { minute_of_day >= from || minute_of_day < to })
     }
 }
@@ -515,6 +528,8 @@ pub struct OutputConfig {
     pub serial: Option<String>,
     pub position: Option<[i32; 2]>,
     pub scale: Option<f64>,
+    pub rotation: Option<u16>,
+    pub wallpaper: Option<PathBuf>,
     pub mode: Option<String>,
 }
 
@@ -622,6 +637,17 @@ impl OutputConfig {
     pub fn mode_spec(&self) -> Option<ModeSpec> {
         self.mode.as_deref().and_then(ModeSpec::parse)
     }
+
+    #[must_use]
+    pub fn transform(&self) -> smithay::utils::Transform {
+        use smithay::utils::Transform;
+        match self.rotation {
+            Some(90) => Transform::_90,
+            Some(180) => Transform::_180,
+            Some(270) => Transform::_270,
+            _ => Transform::Normal,
+        }
+    }
 }
 
 pub const CONFIG_NOTICE_ID: u32 = u32::MAX - 4;
@@ -649,11 +675,12 @@ impl FileStamp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Applied<T>(T);
 
+type WallpaperSource = (Option<FileStamp>, Option<PathBuf>, u32);
 type Keymap = (String, String, String, String, Option<String>);
 
 #[derive(Debug, Default)]
 pub struct AppliedConfig {
-    wallpaper: Option<Applied<Option<FileStamp>>>,
+    wallpaper: Option<Applied<WallpaperSource>>,
     icon_theme: Option<Applied<Option<String>>>,
     keymap: Option<Applied<Keymap>>,
     numlock: Option<Applied<bool>>,
@@ -676,8 +703,13 @@ fn replace_if_changed<T: PartialEq>(slot: &mut Option<Applied<T>>, value: T) -> 
 }
 
 impl AppliedConfig {
-    fn wallpaper_changed(&mut self, wallpaper: Option<&Path>) -> bool {
-        replace_if_changed(&mut self.wallpaper, wallpaper.map(FileStamp::of))
+    fn wallpaper_changed(&mut self, general: &GeneralConfig) -> bool {
+        let source = (
+            general.wallpaper.as_deref().map(FileStamp::of),
+            general.wallpaper_folder.clone(),
+            general.wallpaper_interval_minutes,
+        );
+        replace_if_changed(&mut self.wallpaper, source)
     }
 
     fn icon_theme_changed(&mut self, theme: Option<&str>) -> bool {
@@ -784,6 +816,8 @@ pub struct GeneralConfig {
     pub switch_to_preferred_networks: bool,
     pub wallpaper: Option<PathBuf>,
     pub wallpaper_fit: WallpaperFit,
+    pub wallpaper_folder: Option<PathBuf>,
+    pub wallpaper_interval_minutes: u32,
     pub font_family: Option<String>,
     pub cursor_theme: Option<String>,
     pub blank_after_seconds: u64,
@@ -818,6 +852,8 @@ impl Default for GeneralConfig {
             switch_to_preferred_networks: true,
             wallpaper: None,
             wallpaper_fit: WallpaperFit::default(),
+            wallpaper_folder: None,
+            wallpaper_interval_minutes: 30,
             font_family: None,
             cursor_theme: None,
             blank_after_seconds: 600,
@@ -842,11 +878,13 @@ pub struct WorkspaceConfig {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WindowsConfig {
     pub edge_snapping: bool,
+    pub grid_columns: u8,
+    pub grid_rows: u8,
 }
 
 impl Default for WindowsConfig {
     fn default() -> Self {
-        Self { edge_snapping: true }
+        Self { edge_snapping: true, grid_columns: 3, grid_rows: 2 }
     }
 }
 
@@ -1173,6 +1211,7 @@ impl Config {
             state.sync_ext_workspaces();
         }
         state.edge_snapping = self.windows.edge_snapping;
+        state.session.snap_grid = (self.windows.grid_columns.clamp(1, 12), self.windows.grid_rows.clamp(1, 12));
         state.launcher_options = self.launcher.options();
         state.super_tap_enabled = self.launcher.super_tap;
         state.session.cast.configure(self.cast.options(), self.cast.keep_screen_on);
@@ -1213,7 +1252,9 @@ impl Config {
         state.apply_motion_scale();
         state.set_night_light_config(self.night_light.clone());
         self.apply_window_policy(state);
-        state.keybinds = self.resolve_keybinds();
+        let mut bound = self.clone();
+        add_emoji_shortcut(&mut bound.keybinds);
+        state.keybinds = bound.resolve_keybinds();
         let palette = glide_theme::Tokens::new(self.topbar.appearance, self.topbar.accent);
         state.decoration_theme = self.decorations.clone();
         state.decoration_theme.repaint(&palette);
@@ -1266,17 +1307,8 @@ impl Config {
         state.apply_device_configs();
         state.refresh_painter_font();
 
-        if state.applied_config.wallpaper_changed(self.general.wallpaper.as_deref()) {
-            let (sender, receiver) = smithay::reexports::calloop::channel::channel::<()>();
-            let _ = state.loop_handle.insert_source(receiver, |_, (), state| state.queue_redraw());
-            let path = self.general.wallpaper.clone();
-            let shown = path.as_ref().map(|path| path.display().to_string()).unwrap_or_default();
-            glide_paint::load_wallpaper(path, move |error| {
-                if let Some(err) = error {
-                    tracing::warn!(path = %shown, "failed to read wallpaper: {err}");
-                }
-                let _ = sender.send(());
-            });
+        if state.applied_config.wallpaper_changed(&self.general) {
+            state.show_wallpaper(&self.general);
         }
 
         if let Ok(height) = i32::try_from(self.decorations.height) {
@@ -1312,6 +1344,18 @@ fn parse_keysym(s: &str) -> Option<Keysym> {
         None
     } else {
         Some(sym_raw)
+    }
+}
+
+fn add_emoji_shortcut(keybinds: &mut Vec<KeybindConfig>) {
+    let action = KeyActionConfig::Simple("emoji-picker".to_string());
+    let shortcut = KeybindConfig { mods: vec![ModifierConfig::Super], key: "period".to_string(), action };
+    let taken = |bind: &KeybindConfig| {
+        bind.action == shortcut.action
+            || (bind.mods == shortcut.mods && (bind.key.eq_ignore_ascii_case("period") || bind.key == "."))
+    };
+    if !keybinds.iter().any(taken) {
+        keybinds.push(shortcut);
     }
 }
 
@@ -1360,6 +1404,7 @@ fn parse_action(cfg: &KeyActionConfig) -> Option<crate::input::KeyAction> {
             "focus-top-bar" => KeyAction::FocusTopBar,
             "focus-dock" => KeyAction::FocusDock,
             "run-command" => KeyAction::RunPrompt,
+            "emoji-picker" => KeyAction::EmojiPicker,
             "move-window-to-next-workspace" => KeyAction::MoveWindowToNeighbour(true),
             "move-window-to-prev-workspace" => KeyAction::MoveWindowToNeighbour(false),
             "toggle-notification-center" => KeyAction::Shell(crate::topbar::TopbarAction::ToggleNotificationCenter),
@@ -1367,6 +1412,9 @@ fn parse_action(cfg: &KeyActionConfig) -> Option<crate::input::KeyAction> {
             "toggle-do-not-disturb" => KeyAction::Shell(crate::topbar::TopbarAction::ToggleDoNotDisturb),
             "toggle-caffeine" => KeyAction::Shell(crate::topbar::TopbarAction::ToggleCaffeine),
             other => {
+                if let Some(cell) = crate::snap::Cell::named(other) {
+                    return Some(KeyAction::TileCell(cell));
+                }
                 let Some(key) = crate::input::MediaKey::from_name(other) else {
                     tracing::warn!(action = cmd, "unknown simple key action");
                     return None;
@@ -1831,18 +1879,18 @@ position = [2560, 0]
             to: "07:00".to_string(),
             ..NightLightConfig::default()
         };
-        assert_eq!(schedule.wants_on(20 * 60), Some(true));
-        assert_eq!(schedule.wants_on(23 * 60 + 59), Some(true));
-        assert_eq!(schedule.wants_on(6 * 60 + 59), Some(true));
-        assert_eq!(schedule.wants_on(7 * 60), Some(false));
-        assert_eq!(schedule.wants_on(12 * 60), Some(false));
+        assert_eq!(schedule.wants_on(20 * 60, None), Some(true));
+        assert_eq!(schedule.wants_on(23 * 60 + 59, None), Some(true));
+        assert_eq!(schedule.wants_on(6 * 60 + 59, None), Some(true));
+        assert_eq!(schedule.wants_on(7 * 60, None), Some(false));
+        assert_eq!(schedule.wants_on(12 * 60, None), Some(false));
 
         let daytime = NightLightConfig { from: "09:00".to_string(), to: "17:00".to_string(), ..schedule };
-        assert_eq!(daytime.wants_on(12 * 60), Some(true));
-        assert_eq!(daytime.wants_on(18 * 60), Some(false));
+        assert_eq!(daytime.wants_on(12 * 60, None), Some(true));
+        assert_eq!(daytime.wants_on(18 * 60, None), Some(false));
 
         let off = NightLightConfig::default();
-        assert_eq!(off.wants_on(22 * 60), None, "no schedule means no opinion");
+        assert_eq!(off.wants_on(22 * 60, None), None, "no schedule means no opinion");
     }
 
     #[test]
@@ -1854,7 +1902,7 @@ position = [2560, 0]
             ..NightLightConfig::default()
         };
         assert_eq!(broken.window(), None);
-        assert_eq!(broken.wants_on(0), None);
+        assert_eq!(broken.wants_on(0, None), None);
     }
 
     #[test]
@@ -1879,6 +1927,34 @@ position = [2560, 0]
         assert_eq!(night_light_mix(tint, 1.0), tint);
         let (_, green, blue) = night_light_mix(tint, 0.5);
         assert!((green - 0.8).abs() < 1e-9 && (blue - 0.65).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_emoji_shortcut_yields_to_the_users_own() {
+        let bind = |key: &str, action: &str| KeybindConfig {
+            mods: vec![ModifierConfig::Super],
+            key: key.to_string(),
+            action: KeyActionConfig::Simple(action.to_string()),
+        };
+        let mut plain = vec![bind("q", "close-app")];
+        add_emoji_shortcut(&mut plain);
+        assert_eq!(plain, [bind("q", "close-app"), bind("period", "emoji-picker")]);
+        for own in [bind("period", "terminal"), bind("e", "emoji-picker")] {
+            let mut binds = vec![own.clone()];
+            add_emoji_shortcut(&mut binds);
+            assert_eq!(binds, [own]);
+        }
+    }
+
+    #[test]
+    fn the_sun_replaces_the_hours_only_when_asked() {
+        let sun = Some((16 * 60, 8 * 60));
+        let mut night = NightLightConfig { schedule: true, ..NightLightConfig::default() };
+        assert_eq!(night.wants_on(17 * 60, sun), Some(false));
+        night.sunset = true;
+        assert_eq!(night.wants_on(17 * 60, sun), Some(true));
+        assert_eq!(night.ends_at(sun).as_deref(), Some("08:00"));
+        assert_eq!(night.ends_at(None).as_deref(), Some("07:00"), "a polar day falls back to the hours");
     }
 
     #[test]

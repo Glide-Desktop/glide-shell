@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 smithay = { workspace = true, features = ["wayland_frontend"] }
 tracing.workspace = true
+ureq = "3"
 zbus.workspace = true
 
 [lints]

@@ -415,9 +415,13 @@ pub struct SessionServices {
     pub shot_memory: crate::shot::model::Memory,
     pub window_capture: Option<crate::shot::WindowCapture>,
     pub last_screenshot: Option<std::path::PathBuf>,
+    pub last_shot_png: Option<std::sync::Arc<[u8]>>,
     pub recording: Option<crate::recording::Session>,
+    pub recordings_saving: Vec<(Output, crate::recording::SavedRecording)>,
+    pub recording_report: Option<crate::recording::Report>,
     pub last_recording: Option<std::path::PathBuf>,
     pub screen_shares: Vec<crate::screen_share::Stream>,
+    pub share_report: Option<crate::screen_share::Report>,
     pub next_share_id: u64,
     pub share_waiters: Vec<crate::screen_share::ShareWaiter>,
     pub shot_preview: Option<crate::shot::FloatingPreview>,
@@ -455,6 +459,10 @@ pub struct SessionServices {
     pub virtual_keymaps: crate::handlers::virtual_keyboard::VirtualKeymaps,
     pub text_field: Option<crate::focused_field::Field>,
     pub otp: Option<crate::otp::Code>,
+    pub hang: crate::hang::Watch,
+    pub sun: crate::sun::Sun,
+    pub snap_grid: (u8, u8),
+    pub wallpapers: crate::wallpapers::Wallpapers,
     pub keychain: crate::keychain::Keychain,
     pub autofill: Option<crate::autofill::Offer>,
     pub passwords: crate::passwords_applet::Session,
@@ -946,6 +954,7 @@ impl GlideState {
         self.windows_awaiting_open_animation.remove(&id);
         self.session.activated_before_map.remove(&id);
         self.session.tiled_from.remove(&id);
+        self.forget_hung_window(id);
         self.layout_memory.retain(|key| *key != crate::layout_scope::ScopeKey::Window(id.as_u64()));
         if let Some(switcher) = self.switcher.as_mut() {
             switcher.remove(id);
@@ -1478,6 +1487,9 @@ impl GlideState {
             let identity = crate::config::OutputIdentity::of(&output);
             let config = crate::config::output_config(&self.output_configs, &identity).cloned();
             let configured = config.as_ref().and_then(|config| config.scale).filter(|scale| *scale > 0.0);
+            let transform = config.as_ref().map(crate::config::OutputConfig::transform).unwrap_or_default();
+            output.change_current_state(None, Some(transform), None, None);
+            self.load_output_wallpaper(&output);
             let scale = configured.or_else(|| {
                 output.current_mode().map(|mode| {
                     let size = output.physical_properties().size;
@@ -1496,7 +1508,7 @@ impl GlideState {
 
             let logical_width = output.current_mode().map_or(0, |mode| {
                 let fractional = output.current_scale().fractional_scale();
-                (f64::from(mode.size.w) / fractional).round() as i32
+                (f64::from(transform.transform_size(mode.size).w) / fractional).round() as i32
             });
             next_x = next_x.max(position.x + logical_width);
         }
@@ -1820,7 +1832,9 @@ impl GlideState {
         let Some(minute) = crate::topbar::local_minute_of_day() else {
             return false;
         };
-        let wanted = self.night_light.wants_on(minute);
+        let sun = self.night_light.sunset.then(|| self.session.sun.night()).flatten();
+        self.topbar.set_night_light_until(self.night_light.ends_at(sun));
+        let wanted = self.night_light.wants_on(minute, sun);
         if wanted == self.night_light_scheduled {
             return false;
         }
@@ -1844,7 +1858,6 @@ impl GlideState {
 
     pub fn set_night_light_config(&mut self, config: crate::config::NightLightConfig) {
         let retint = self.night_light.temperature != config.temperature;
-        self.topbar.set_night_light_until(config.schedule.then(|| config.to.clone()));
         self.night_light = config;
         if retint && self.topbar.system_status().night_light_on {
             self.apply_night_light(true);
@@ -1875,7 +1888,12 @@ impl GlideState {
         let now = glide_ui::clock::now();
         let shot = self.session.shot.as_ref().and_then(|shot| shot.cache.next_wake());
         let preview = self.session.shot_preview.as_ref().and_then(|preview| preview.next_wake(now));
-        let wanted = [self.topbar.next_wake(), self.dock.next_wake(), shot, preview].into_iter().flatten().min();
+        let recording = self.session.recording.as_ref().and_then(crate::recording::Session::next_wake);
+        let share = self.session.screen_shares.iter().filter_map(crate::screen_share::Stream::next_wake).min();
+        let wanted = [self.topbar.next_wake(), self.dock.next_wake(), shot, preview, share, recording]
+            .into_iter()
+            .flatten()
+            .min();
         if self.session.wake_timer.waits_for(wanted) {
             return;
         }
@@ -3670,7 +3688,8 @@ impl GlideState {
     }
 
     pub fn update_snap_preview(&mut self, pointer: Point<f64, Logical>) {
-        if !self.edge_snapping {
+        let on_grid = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().shift);
+        if !self.edge_snapping && !on_grid {
             if let Some(preview) = self.snap_preview.as_mut().filter(|p| p.is_armed()) {
                 preview.dismiss();
                 self.queue_redraw();
@@ -3683,13 +3702,18 @@ impl GlideState {
         let outputs: Vec<Rectangle<i32, Logical>> =
             self.layout.outputs().iter().map(|o| logical_rect(o.geometry)).collect();
         let candidate = crate::snap::zone_at_on(pointer, work_area, output, &outputs);
-        let zone = match self.snap_dwell.update(candidate, pointer, std::time::Instant::now()) {
-            crate::snap::Dwell::Armed(zone) => Some(zone),
-            crate::snap::Dwell::Started => {
-                self.schedule_snap_dwell_check();
-                None
+        let zone = if on_grid {
+            self.snap_dwell.reset();
+            Some(crate::snap::grid_zone(pointer, work_area, self.session.snap_grid.0, self.session.snap_grid.1))
+        } else {
+            match self.snap_dwell.update(candidate, pointer, std::time::Instant::now()) {
+                crate::snap::Dwell::Armed(zone) => Some(zone),
+                crate::snap::Dwell::Started => {
+                    self.schedule_snap_dwell_check();
+                    None
+                }
+                crate::snap::Dwell::Pending | crate::snap::Dwell::Idle => None,
             }
-            crate::snap::Dwell::Pending | crate::snap::Dwell::Idle => None,
         };
         let armed = self.snap_preview.as_ref().filter(|preview| preview.is_armed()).map(|preview| preview.zone);
         if zone == armed {
@@ -4807,25 +4831,50 @@ impl GlideState {
         let recording = self.session.recording.take()?;
         let now = glide_ui::clock::now();
         let target_output = recording.output().clone();
+        let recorded = recording.sink.is_some();
         let saved = recording.finish(now);
         self.topbar.set_recording(None);
         self.sync_screen_capture();
         let path_str = saved.path.display().to_string();
         self.ipc_subscribers
             .broadcast(&glide_ipc::Event::RecordingStateChanged { active: false, path: Some(path_str) });
+        let path = saved.path.clone();
+        self.session.recordings_saving.push((target_output.clone(), saved));
+        if !recorded {
+            let result = Err("nothing was recorded".into());
+            self.handle_recording(&crate::recording::Finished { path: path.clone(), result });
+        }
+        self.queue_redraw_output(&target_output);
+        self.sync_wake_timer();
+        Some(path)
+    }
+
+    pub fn handle_recording(&mut self, finished: &crate::recording::Finished) {
+        if self.session.recording.as_ref().is_some_and(|recording| recording.path == finished.path) {
+            self.stop_recording();
+        }
+        let saving = &mut self.session.recordings_saving;
+        let Some(at) = saving.iter().position(|(_, saved)| saved.path == finished.path) else {
+            return;
+        };
+        let (output, saved) = saving.remove(at);
+        if let Err(reason) = &finished.result {
+            tracing::error!(%reason, path = %saved.path.display(), "the screen recording failed");
+            self.notice_recording(crate::i18n::Key::NoticeRecordingFailed, reason, Vec::new());
+            return;
+        }
         self.session.last_recording = Some(saved.path.clone());
-        if let Some(preview) = saved.preview {
+        if let Some(preview) = saved.preview
+            && !self.screen_locked()
+        {
             self.show_shot_preview(
-                &target_output,
+                &output,
                 saved.path.clone(),
                 glide_shot::preview::PreviewKind::Recording { duration: saved.duration },
                 preview,
             );
         }
         self.notice_recording_saved(&saved.path);
-        self.queue_redraw_output(&target_output);
-        self.sync_wake_timer();
-        Some(saved.path)
     }
 
     pub fn show_shot_preview(
@@ -4852,12 +4901,16 @@ impl GlideState {
             glide_notify::Action { key: crate::screenshot_ui::OPEN.into(), label: t(Key::ShotOpen).into() },
             glide_notify::Action { key: crate::screenshot_ui::SHOW.into(), label: t(Key::ShotShowInFolder).into() },
         ];
+        self.notice_recording(Key::NoticeRecordingSaved, &path.display().to_string(), actions);
+    }
+
+    fn notice_recording(&mut self, summary: crate::i18n::Key, body: &str, actions: Vec<glide_notify::Action>) {
         let notice = glide_notify::Notification {
             id: RECORDING_NOTICE_ID,
             app_name: "Glide".to_string(),
-            app_icon: path.display().to_string(),
-            summary: t(Key::NoticeRecordingSaved).to_string(),
-            body: path.display().to_string(),
+            app_icon: if actions.is_empty() { "dialog-error".into() } else { body.to_string() },
+            summary: crate::i18n::t(summary).to_string(),
+            body: body.to_string(),
             actions,
             transient: true,
             timeout: Some(std::time::Duration::from_secs(5)),
@@ -4879,33 +4932,46 @@ impl GlideState {
     pub fn start_screen_share(&mut self, target: crate::screen_share::ShareTarget, cursor: bool) {
         let stream_id = self.session.next_share_id.max(1);
         self.session.next_share_id = stream_id + 1;
-        #[allow(clippy::cast_possible_truncation)] // Stream IDs start small
-        let node_id = stream_id as u32;
         let app_id = self.session.share_waiters.first().and_then(|w| w.app_id.clone());
         let options = crate::screen_share::ShareOptions { app_id: app_id.clone(), cursor, framerate: 60 };
         let now = glide_ui::clock::now();
         let target_output = target.output().clone();
-        let stream = crate::screen_share::Stream::new(stream_id, node_id, target, options, now);
-        let size = Self::share_output_size(stream.output());
-        let info = stream.info(size);
-        let response = glide_ipc::Response::ScreenShareStarted(info.clone());
-        if let Ok(mut payload) = serde_json::to_vec(&response) {
-            payload.push(b'\n');
-            for waiter in self.session.share_waiters.drain(..) {
-                use std::io::Write;
-                let _ = (&waiter.stream).write_all(&payload);
-            }
-        }
+        let mut stream = crate::screen_share::Stream::new(stream_id, 0, target, options, now);
+        stream.waiters.0 = self.session.share_waiters.drain(..).map(|waiter| waiter.stream).collect();
+        let source_kind = stream.source_kind();
         self.session.screen_shares.push(stream);
         self.sync_screen_capture();
         self.ipc_subscribers.broadcast(&glide_ipc::Event::ScreenShareStateChanged {
             stream_id,
             active: true,
-            source_kind: Some(info.source_kind),
+            source_kind: Some(source_kind),
             app_id,
         });
         self.queue_redraw_output(&target_output);
         self.sync_wake_timer();
+    }
+
+    pub fn handle_screen_share(&mut self, update: crate::screen_share::Update) {
+        let Some(stream) = self.session.screen_shares.iter_mut().find(|stream| stream.id == update.stream_id) else {
+            return;
+        };
+        match update.event {
+            glide_cast::share::Event::Ready(node_id) => {
+                stream.node_id = node_id;
+                let size = stream.last_frame.as_ref().map_or((0, 0), |frame| (frame.width, frame.height));
+                let answer = glide_ipc::Response::ScreenShareStarted(stream.info(size));
+                for waiter in stream.waiters.0.drain(..) {
+                    crate::ipc::reply(&waiter, &answer);
+                }
+            }
+            glide_cast::share::Event::Failed(reason) => {
+                tracing::error!(%reason, "screen sharing failed");
+                for waiter in stream.waiters.0.drain(..) {
+                    crate::shot::refuse(&waiter, &reason);
+                }
+                self.stop_screen_share(Some(update.stream_id));
+            }
+        }
     }
 
     pub fn start_screen_share_request(
@@ -4927,6 +4993,13 @@ impl GlideState {
     }
 
     pub fn stop_screen_share(&mut self, stream_id: Option<u64>) {
+        if stream_id.is_none() && !self.session.share_waiters.is_empty() {
+            self.cancel_shot();
+            return;
+        }
+        let starting =
+            self.session.screen_shares.iter().find(|stream| !stream.waiters.0.is_empty()).map(|stream| stream.id);
+        let stream_id = stream_id.or(starting);
         let mut stopped = Vec::new();
         self.session.screen_shares.retain_mut(|stream| {
             let matches = stream_id.is_none_or(|id| stream.id == id);

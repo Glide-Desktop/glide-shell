@@ -117,6 +117,14 @@ glide_app::catalogue! {
     ShotSave => "Save", "Зберегти";
     ShotCopied => "Screenshot copied", "Знімок скопійовано";
     ShotCopiedBody => "Paste it anywhere with Ctrl+V", "Вставте його будь-де через Ctrl+V";
+    AppHung => "“{app}” is not responding", "«{app}» не відповідає";
+    AppHungBody => "You can wait or force it to quit. Unsaved changes will be lost.", "Можна зачекати або завершити примусово. Незбережені зміни буде втрачено.";
+    AppHungWait => "Wait", "Зачекати";
+    ShotCopyText => "Copy Text", "Копіювати текст";
+    ShotTextCopied => "Text copied", "Текст скопійовано";
+    ShotTextNone => "No text found in the screenshot", "На знімку немає тексту";
+    ShotTextFailed => "The text could not be read", "Не вдалося прочитати текст";
+    ShotTextMissing => "Install tesseract to copy text from screenshots", "Встановіть tesseract, щоб копіювати текст зі знімків";
     ShotOpen => "Open", "Відкрити";
     ShotShowInFolder => "Show in Folder", "Показати в теці";
     ShotCaptureMode => "Screenshot", "Знімок";
@@ -133,6 +141,7 @@ glide_app::catalogue! {
     ShotPreviewFolder => "Show in Files", "Показати у Файлах";
     ShotPreviewDismiss => "Dismiss", "Закрити";
     NoticeRecordingSaved => "Screen recording saved", "Запис екрана збережено";
+    NoticeRecordingFailed => "The screen recording was not saved", "Запис екрана не збережено";
     User => "User", "Користувач";
     JustNow => "just now", "щойно";
     MinutesAgo => "{} min", "{} хв";
@@ -180,6 +189,7 @@ glide_app::catalogue! {
     SectionSettings => "Settings", "Налаштування";
     SectionWindows => "Windows", "Вікна";
     SectionRecentFiles => "Recent Files", "Недавні файли";
+    SectionEmoji => "Emoji", "Емодзі";
     SectionRun => "Command", "Команда";
     SectionProvided => "From Apps", "У програмах";
     RunPrefix => "Run", "Виконати";

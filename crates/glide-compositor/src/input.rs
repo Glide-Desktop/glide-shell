@@ -113,6 +113,7 @@ pub enum KeyAction {
     LockedPowerKey,
     ShowDesktop,
     Tile(crate::tiling::Side),
+    TileCell(crate::snap::Cell),
     TileMaximize,
     TileRestore,
     MoveToOutput(crate::tiling::Side),
@@ -124,6 +125,7 @@ pub enum KeyAction {
     FocusDock,
     FocusTopBar,
     RunPrompt,
+    EmojiPicker,
     DockNav(i32),
     DockOpenMenu,
     DockActivate,
@@ -1762,6 +1764,9 @@ impl GlideState {
         };
 
         let keyboard = self.seat.get_keyboard().expect("a keyboard was added in GlideState::new");
+        if key_state == KeyState::Pressed {
+            self.check_focused_app();
+        }
         let mut osd_kind = None;
         let mut super_key = None;
         let mut typed = false;
@@ -2236,6 +2241,7 @@ impl GlideState {
                 }
             }
             KeyAction::RunPrompt => self.open_run_prompt(),
+            KeyAction::EmojiPicker => self.open_emoji_picker(),
             KeyAction::FocusDock
             | KeyAction::FocusTopBar
             | KeyAction::DockNav(_)
@@ -2245,6 +2251,7 @@ impl GlideState {
             | KeyAction::DockMenuNav(_)
             | KeyAction::DockMenuActivate => self.run_shell_focus_action(&action),
             KeyAction::Tile(side) => self.tile_focused(side),
+            KeyAction::TileCell(cell) => self.tile_focused_to(cell),
             KeyAction::TileMaximize => self.maximize_focused(),
             KeyAction::TileRestore => self.restore_focused(),
             KeyAction::MoveToOutput(side) => self.move_focused_to_output(side),
@@ -2734,6 +2741,7 @@ impl GlideState {
             } else {
                 self.refocus_pointer();
                 self.focus_click_target(pos);
+                self.check_focused_app();
                 if self.super_drag(pos, button, serial) {
                     pointer.button(self, &ButtonEvent { button, state: button_state, serial, time: event.time() });
                     pointer.frame(self);

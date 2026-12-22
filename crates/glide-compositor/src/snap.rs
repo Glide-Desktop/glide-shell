@@ -18,7 +18,75 @@ pub enum SnapZone {
     Left,
     Right,
     Maximize,
+    Cell(Cell),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    pub columns: u8,
+    pub rows: u8,
+    pub column: u8,
+    pub row: u8,
+    pub width: u8,
+}
+
+impl Cell {
+    #[must_use]
+    pub const fn quarter(column: u8, row: u8) -> Self {
+        Self { columns: 2, rows: 2, column, row, width: 1 }
+    }
+
+    #[must_use]
+    pub const fn thirds(column: u8, width: u8) -> Self {
+        Self { columns: 3, rows: 1, column, row: 0, width }
+    }
+
+    pub const NAMED: [(&'static str, Self); 9] = [
+        ("tile-top-left", Self::quarter(0, 0)),
+        ("tile-top-right", Self::quarter(1, 0)),
+        ("tile-bottom-left", Self::quarter(0, 1)),
+        ("tile-bottom-right", Self::quarter(1, 1)),
+        ("tile-left-third", Self::thirds(0, 1)),
+        ("tile-center-third", Self::thirds(1, 1)),
+        ("tile-right-third", Self::thirds(2, 1)),
+        ("tile-left-two-thirds", Self::thirds(0, 2)),
+        ("tile-right-two-thirds", Self::thirds(1, 2)),
+    ];
+
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::NAMED.iter().find(|(known, _)| *known == name).map(|(_, cell)| *cell)
+    }
+
+    fn rect(self, area: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        let cut = |start: i32, len: i32, at: u8, of: u8| start + len * i32::from(at) / i32::from(of.max(1));
+        let x = |at| cut(area.loc.x, area.size.w, at, self.columns);
+        let y = |at| cut(area.loc.y, area.size.h, at, self.rows);
+        let (left, top) = (x(self.column), y(self.row));
+        Rectangle::new(
+            Point::from((left, top)),
+            Size::from((x(self.column + self.width) - left, y(self.row + 1) - top)),
+        )
+    }
+}
+
+#[must_use]
+pub fn grid_zone(pointer: Point<f64, Logical>, area: Rectangle<i32, Logical>, columns: u8, rows: u8) -> SnapZone {
+    let (columns, rows) = (columns.max(1), rows.max(1));
+    let index = |at: f64, start: i32, len: i32, count: u8| {
+        let share = (at - f64::from(start)) / f64::from(len.max(1));
+        (share * f64::from(count)).floor().clamp(0.0, f64::from(count - 1)) as u8
+    };
+    SnapZone::Cell(Cell {
+        columns,
+        rows,
+        column: index(pointer.x, area.loc.x, area.size.w, columns),
+        row: index(pointer.y, area.loc.y, area.size.h, rows),
+        width: 1,
+    })
+}
+
+const CORNER_SHARE: f64 = 0.2;
 
 #[must_use]
 pub fn zone_at(pointer: Point<f64, Logical>, work_area: Rectangle<i32, Logical>) -> Option<SnapZone> {
@@ -32,13 +100,21 @@ pub fn zone_at(pointer: Point<f64, Logical>, work_area: Rectangle<i32, Logical>)
     if pointer.y <= top + f64::from(TOP_EDGE) {
         return Some(SnapZone::Maximize);
     }
-    if pointer.x <= left + f64::from(EDGE) {
-        return Some(SnapZone::Left);
-    }
-    if pointer.x >= right - f64::from(EDGE) {
-        return Some(SnapZone::Right);
-    }
-    None
+    let (column, half) = if pointer.x <= left + f64::from(EDGE) {
+        (0, SnapZone::Left)
+    } else if pointer.x >= right - f64::from(EDGE) {
+        (1, SnapZone::Right)
+    } else {
+        return None;
+    };
+    let corner = (bottom - top) * CORNER_SHARE;
+    Some(if pointer.y <= top + corner {
+        SnapZone::Cell(Cell::quarter(column, 0))
+    } else if pointer.y >= bottom - corner {
+        SnapZone::Cell(Cell::quarter(column, 1))
+    } else {
+        half
+    })
 }
 
 #[must_use]
@@ -54,7 +130,13 @@ fn edge_is_shared(
     zone: SnapZone, pointer: Point<f64, Logical>, output: Rectangle<i32, Logical>, outputs: &[Rectangle<i32, Logical>],
 ) -> bool {
     let spans = |start: i32, len: i32, at: f64| f64::from(start) <= at && at < f64::from(start + len);
+    let zone = match zone {
+        SnapZone::Cell(cell) if cell.column == 0 => SnapZone::Left,
+        SnapZone::Cell(_) => SnapZone::Right,
+        edge => edge,
+    };
     outputs.iter().filter(|other| **other != output).any(|other| match zone {
+        SnapZone::Cell(_) => false,
         SnapZone::Left => other.loc.x + other.size.w == output.loc.x && spans(other.loc.y, other.size.h, pointer.y),
         SnapZone::Right => other.loc.x == output.loc.x + output.size.w && spans(other.loc.y, other.size.h, pointer.y),
         SnapZone::Maximize => other.loc.y + other.size.h == output.loc.y && spans(other.loc.x, other.size.w, pointer.x),
@@ -144,6 +226,7 @@ pub fn zone_rect(zone: SnapZone, work_area: Rectangle<i32, Logical>) -> Rectangl
     let half = work_area.size.w / 2;
     match zone {
         SnapZone::Maximize => work_area,
+        SnapZone::Cell(cell) => cell.rect(work_area),
         SnapZone::Left => Rectangle::new(work_area.loc, Size::from((half, work_area.size.h))),
         SnapZone::Right => Rectangle::new(
             Point::from((work_area.loc.x + half, work_area.loc.y)),
@@ -422,6 +505,37 @@ mod tests {
     fn the_dwell_is_long_enough_to_cross_an_edge_but_short_enough_to_feel_instant() {
         assert!(DWELL >= Duration::from_millis(100));
         assert!(DWELL <= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn the_ends_of_a_side_edge_take_quarters() {
+        let at = |x: f64, y: f64| zone_at(Point::from((x, y)), area());
+        assert_eq!(at(3.0, 60.0), Some(SnapZone::Cell(Cell::quarter(0, 0))));
+        assert_eq!(at(1918.0, 1070.0), Some(SnapZone::Cell(Cell::quarter(1, 1))));
+        assert_eq!(at(900.0, 1070.0), None);
+    }
+
+    #[test]
+    fn cells_cover_the_work_area_without_gaps() {
+        let odd = rect(7, 34, 1366, 733);
+        let thirds: Vec<_> = (0..3).map(|column| zone_rect(SnapZone::Cell(Cell::thirds(column, 1)), odd)).collect();
+        assert_eq!(thirds.iter().map(|third| third.size.w).sum::<i32>(), odd.size.w);
+        assert!(thirds.windows(2).all(|pair| pair[0].loc.x + pair[0].size.w == pair[1].loc.x));
+        let wide = zone_rect(SnapZone::Cell(Cell::thirds(1, 2)), odd);
+        assert_eq!((wide.loc.x, wide.size.w), (thirds[1].loc.x, thirds[1].size.w + thirds[2].size.w));
+        let low = zone_rect(SnapZone::Cell(Cell::quarter(0, 1)), odd);
+        assert_eq!(low.loc.y + low.size.h, odd.loc.y + odd.size.h);
+    }
+
+    #[test]
+    fn a_grid_takes_the_cell_under_the_pointer() {
+        let cell = |x: f64, y: f64| match grid_zone(Point::from((x, y)), area(), 3, 2) {
+            SnapZone::Cell(cell) => (cell.column, cell.row),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(cell(100.0, 100.0), (0, 0));
+        assert_eq!(cell(960.0, 900.0), (1, 1));
+        assert_eq!(cell(5000.0, -20.0), (2, 0), "a pointer outside the work area takes the nearest cell");
     }
 
     #[test]

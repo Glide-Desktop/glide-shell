@@ -712,14 +712,16 @@ fn serve_with_sessions(
         .build()
 }
 
+#[cfg(test)]
 fn serve(builder: zbus::blocking::connection::Builder<'_>) -> zbus::Result<zbus::blocking::Connection> {
     serve_with_sessions(builder, Arc::new(Mutex::new(HashMap::new())))
 }
 
 fn main() -> zbus::Result<()> {
-    let connection = serve(zbus::blocking::connection::Builder::session()?)?;
+    let sessions = Arc::new(Mutex::new(HashMap::new()));
+    let connection = serve_with_sessions(zbus::blocking::connection::Builder::session()?, sessions.clone())?;
     touch();
-    while !idle() {
+    while !idle() || sessions.lock().is_ok_and(|open| !open.is_empty()) {
         std::thread::sleep(IDLE_CHECK);
     }
     let _ = connection.release_name(BUS_NAME);

@@ -92,6 +92,8 @@
   "general.terminal": null,
   "general.wallpaper": null,
   "general.wallpaper-fit": "cover",
+  "general.wallpaper-folder": null,
+  "general.wallpaper-interval-minutes": 30,
   "general.xdg-autostart": true,
   "gestures.app-swipe": true,
   "gestures.enabled": true,
@@ -758,6 +760,7 @@
   "launcher.windows": true,
   "night-light.from": "20:00",
   "night-light.schedule": false,
+  "night-light.sunset": false,
   "night-light.temperature": 4000,
   "night-light.to": "07:00",
   "notifications.allow-critical": true,
@@ -817,6 +820,8 @@
   "topbar.max-volume-pct": 100,
   "topbar.tray": true,
   "windows.edge-snapping": true,
+  "windows.grid-columns": 3,
+  "windows.grid-rows": 2,
   "workspaces.fixed": 0,
   "workspaces.new-window": "new-workspace"
 }

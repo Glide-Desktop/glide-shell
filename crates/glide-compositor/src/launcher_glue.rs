@@ -64,6 +64,7 @@ impl GlideState {
         }
         let (sender, receiver) =
             smithay::reexports::calloop::channel::channel::<(u64, Vec<crate::launcher::providers::Found>)>();
+        self.watch_exchange_rates();
         let handle = crate::launcher::providers::start(move |generation, found| {
             let _ = sender.send((generation, found));
         });
@@ -122,6 +123,11 @@ impl GlideState {
                     tracing::error!(%command, ?err, "failed to open a settings panel");
                 }
             }
+            Entry::Emoji(index) => {
+                if let Some(emoji) = crate::launcher::emoji::all().get(index) {
+                    self.insert_emoji(emoji.text);
+                }
+            }
             Entry::Run(command) => {
                 tracing::info!(%command, "running a command from the run prompt");
                 match self.spawn_user_command(&command) {
@@ -153,6 +159,43 @@ impl GlideState {
             }
         }
         self.close_launcher();
+    }
+
+    fn insert_emoji(&mut self, emoji: &str) {
+        crate::launcher::history::remember_emoji(emoji);
+        let delivered = match self.focused_surface() {
+            Some(surface) => self.deliver_text(&surface, emoji),
+            None => crate::focused_field::Delivery::Refused,
+        };
+        if delivered == crate::focused_field::Delivery::Refused {
+            self.copy_to_clipboard(emoji);
+        }
+    }
+
+    pub fn open_emoji_picker(&mut self) {
+        if self.launcher.as_ref().is_none_or(crate::launcher::Launcher::is_closing) {
+            self.toggle_launcher();
+        }
+        if let Some(launcher) = self.launcher.as_mut() {
+            launcher.begin_emoji_mode();
+        }
+        self.queue_redraw();
+    }
+
+    pub fn watch_exchange_rates(&self) {
+        let (sender, receiver) = smithay::reexports::calloop::channel::channel();
+        crate::launcher::convert::on_new_rates(move || {
+            let _ = sender.send(());
+        });
+        let inserted = self.loop_handle.insert_source(receiver, |_, (), state| {
+            if let Some(launcher) = state.launcher.as_mut() {
+                launcher.rates_changed();
+                state.queue_redraw();
+            }
+        });
+        if let Err(err) = inserted {
+            tracing::warn!(?err, "cannot watch the exchange rates");
+        }
     }
 
     pub fn open_run_prompt(&mut self) {

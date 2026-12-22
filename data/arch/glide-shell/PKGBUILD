@@ -6,7 +6,7 @@ pkgdesc="Glide desktop shell"
 arch=(x86_64)
 url="https://github.com/Glide-Desktop/glide-shell"
 license=(GPL-3.0-or-later)
-makedepends=(git cargo pkgconf librsvg)
+makedepends=(git cargo clang pkgconf librsvg)
 options=(!lto !debug)
 _git="${GLIDE_GIT:-https://github.com/Glide-Desktop}"
 _target="${GLIDE_CARGO_TARGET:-target}"
@@ -58,7 +58,7 @@ package_glide-shell() {
         mesa libglvnd libdrm libinput libxkbcommon libdisplay-info.so seatd xkeyboard-config
         glib2 dconf gsettings-desktop-schemas
         gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good gst-plugins-bad
-        gst-plugins-ugly gst-plugin-pipewire gst-plugin-va
+        gst-plugins-ugly gst-libav gst-plugin-pipewire gst-plugin-va
         pipewire pipewire-audio pipewire-pulse wireplumber libpulse rtkit
         xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-wlr
         xwayland-satellite wl-clipboard xdg-utils polkit
@@ -73,6 +73,9 @@ package_glide-shell() {
         'networkmanager-openvpn: importing OpenVPN connections'
         'noto-fonts-cjk: Chinese, Japanese and Korean text'
         'netbird: NetBird VPN integration'
+        'tesseract: copying text from screenshots'
+        'tesseract-data-eng: English text in screenshots'
+        'tesseract-data-ukr: Ukrainian text in screenshots'
         'intel-media-driver: hardware video encoding for screen mirroring on Intel graphics'
         'libva-mesa-driver: hardware video encoding for screen mirroring on AMD graphics'
     )

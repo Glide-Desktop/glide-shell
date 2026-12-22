@@ -316,7 +316,7 @@ impl Gate {
     }
 }
 
-fn from_sound(source: Option<&gst::Object>) -> bool {
+pub(crate) fn from_sound(source: Option<&gst::Object>) -> bool {
     source.is_some_and(|object| object.name().starts_with(SOUND_PREFIX))
 }
 

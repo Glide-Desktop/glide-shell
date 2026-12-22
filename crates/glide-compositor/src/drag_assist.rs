@@ -90,7 +90,8 @@ pub fn edge_target(
 ) -> Option<DragTarget> {
     match crate::snap::zone_at_on(pointer, output, output, outputs)? {
         SnapZone::Left => Some(DragTarget::PreviousWorkspace),
-        SnapZone::Right => Some(DragTarget::NextWorkspace),
+        SnapZone::Cell(cell) if cell.column == 0 => Some(DragTarget::PreviousWorkspace),
+        SnapZone::Right | SnapZone::Cell(_) => Some(DragTarget::NextWorkspace),
         SnapZone::Maximize => None,
     }
 }

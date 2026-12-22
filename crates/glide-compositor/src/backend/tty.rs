@@ -808,9 +808,9 @@ fn push_wallpaper_elements(
     }
 }
 
-fn capture_window_frame(
+fn window_alone(
     gles_renderer: &mut GlesRenderer, window: &GlideWindow, is_locked: bool, scale: Scale<f64>, fractional: f64,
-) -> Option<glide_shell::image::Image> {
+) -> (Vec<GlideWindowRenderElement<GlesRenderer>>, (i32, i32)) {
     let geometry = window.geometry();
     let header = window.header_height();
     let frame = smithay::utils::Size::<i32, Logical>::from((geometry.size.w, geometry.size.h + header));
@@ -821,16 +821,15 @@ fn capture_window_frame(
         .to_i32_round();
     let (clip, _radius) = crate::shot::window_capture_radius(is_locked, window);
     let shape = crate::window::PreviewShape { radius: clip, scale: 1.0, shadow_alpha: 0.0 };
-    let alone = window.preview_render_elements(gles_renderer, location, scale, 1.0, shape);
-    match super::screenshot::capture_elements(
-        gles_renderer,
-        &alone,
-        (physical.w, physical.h),
-        fractional,
-        Transform::Normal,
-        [0.0; 4],
-    ) {
-        Ok(pixels) => glide_shell::image::Image::from_bgra(physical.w.max(0) as u32, physical.h.max(0) as u32, pixels),
+    (window.preview_render_elements(gles_renderer, location, scale, 1.0, shape), (physical.w, physical.h))
+}
+
+fn capture_window_frame(
+    gles_renderer: &mut GlesRenderer, window: &GlideWindow, is_locked: bool, scale: Scale<f64>, fractional: f64,
+) -> Option<glide_shell::image::Image> {
+    let (alone, size) = window_alone(gles_renderer, window, is_locked, scale, fractional);
+    match super::screenshot::capture_elements(gles_renderer, &alone, size, fractional, Transform::Normal, [0.0; 4]) {
+        Ok(pixels) => glide_shell::image::Image::from_bgra(size.0.max(0) as u32, size.1.max(0) as u32, pixels),
         Err(err) => {
             tracing::error!(?err, "failed to capture window frame");
             None
@@ -913,25 +912,46 @@ fn capture_filtered_desktop(
 
 fn capture_multi_window(
     gles_renderer: &mut GlesRenderer, windows: &[GlideWindow], is_locked: impl Fn(&GlideWindow) -> bool,
-    canvas_size: (u32, u32), scale: Scale<f64>, fractional: f64,
+    canvas: impl FnOnce(&[(u32, u32)]) -> (u32, u32), scale: Scale<f64>, fractional: f64,
 ) -> Option<glide_shell::image::Image> {
-    let mut frames = Vec::with_capacity(windows.len());
-    for window in windows {
-        if let Some(frame) = capture_window_frame(gles_renderer, window, is_locked(window), scale, fractional) {
-            frames.push(frame);
-        }
-    }
-    if frames.is_empty() {
+    const BACKGROUND: [f32; 4] = [26.0 / 255.0, 26.0 / 255.0, 28.0 / 255.0, 1.0];
+    let drawn: Vec<_> = windows
+        .iter()
+        .map(|window| window_alone(gles_renderer, window, is_locked(window), scale, fractional))
+        .filter(|(elements, _)| !elements.is_empty())
+        .collect();
+    if drawn.is_empty() {
         return None;
     }
-    Some(crate::screen_share::composite_multi_windows(canvas_size, &frames))
+    let sizes: Vec<(u32, u32)> = drawn.iter().map(|(_, size)| (size.0.max(1) as u32, size.1.max(1) as u32)).collect();
+    let canvas = canvas(&sizes);
+    let slots = crate::screen_share::multi_window_slots(canvas, &sizes);
+    let placed: Vec<_> = drawn
+        .into_iter()
+        .zip(sizes.iter().zip(&slots))
+        .flat_map(|((elements, _), (size, slot))| {
+            let factor = Scale::from((slot.size.w / f64::from(size.0), slot.size.h / f64::from(size.1)));
+            let offset = Point::<f64, smithay::utils::Physical>::from((slot.loc.x, slot.loc.y)).to_i32_round();
+            elements.into_iter().map(move |element| {
+                relocate(RescaleRenderElement::from_element(element, (0, 0).into(), factor), offset)
+            })
+        })
+        .collect();
+    let size = (i32::try_from(canvas.0).ok()?, i32::try_from(canvas.1).ok()?);
+    match super::screenshot::capture_elements(gles_renderer, &placed, size, fractional, Transform::Normal, BACKGROUND) {
+        Ok(pixels) => glide_shell::image::Image::from_bgra(canvas.0, canvas.1, pixels),
+        Err(err) => {
+            tracing::error!(?err, "failed to capture the shared windows");
+            None
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // one overview pass needs the renderer, its output, the icons, the wallpaper fit and both window lookups
 fn overview_elements<'a>(
     gles_renderer: &mut GlesRenderer, overview: &mut crate::overview::OverviewUi, icons: &mut crate::icon::IconLoader,
     scale: Scale<f64>, output: &Output, output_geometry: smithay::utils::Rectangle<i32, Logical>,
-    wallpaper: crate::config::WallpaperFit,
+    wallpaper: crate::overview::Wallpaper<'_>,
     (lookup, window): (
         impl FnMut(glide_layout::WindowId) -> Option<crate::overview::TileInfo>,
         impl Fn(glide_layout::WindowId) -> Option<&'a GlideWindow>,
@@ -1852,10 +1872,13 @@ impl GlideState {
         pointer_element.set_kind(if magnified { Kind::Unspecified } else { Kind::Cursor });
         pointer_element.set_status(cursor_status);
 
-        let output_mode = output.current_mode().map_or((1920, 1080), |m| (m.size.w, m.size.h));
+        let transform = output.current_transform();
+        let panel_mode = output.current_mode().map_or((1920, 1080), |m| (m.size.w, m.size.h));
+        let output_mode = super::screenshot::upright_size(panel_mode, transform);
         let (phys_w, phys_h) = output_mode;
         let wallpaper_fit = self.wallpaper_fit;
-        let wallpaper_key = (phys_w, phys_h, wallpaper_fit, glide_paint::wallpaper_generation(), fractional.to_bits());
+        let picture = self.session.wallpapers.on(&output.name());
+        let wallpaper_key = (phys_w, phys_h, wallpaper_fit, picture.generation, fractional.to_bits());
         if surface.wallpaper_key != Some(wallpaper_key) {
             let same_screen = surface
                 .wallpaper_key
@@ -1863,7 +1886,7 @@ impl GlideState {
             surface.wallpaper_old =
                 surface.wallpaper_buf.take().filter(|_| same_screen).map(|buffer| (buffer, glide_ui::clock::now()));
             let mut buf = vec![0; usize::try_from(phys_w * phys_h * 4).unwrap_or_default()];
-            glide_paint::draw_wallpaper_into(&mut buf, phys_w, phys_h, wallpaper_fit);
+            picture.draw(&mut buf, phys_w, phys_h, wallpaper_fit);
             let opaque_regions = wallpaper_fit
                 .always_covers_the_output()
                 .then(|| vec![Rectangle::<i32, Buffer>::from_size((phys_w, phys_h).into())]);
@@ -1948,7 +1971,11 @@ impl GlideState {
                 scale,
                 &output,
                 output_geometry,
-                self.wallpaper_fit,
+                crate::overview::Wallpaper {
+                    fit: wallpaper_fit,
+                    generation: picture.generation,
+                    draw: &|buf: &mut [u8], w, h, fit| picture.draw(buf, w, h, fit),
+                },
                 (
                     |id| {
                         window_map.get(&id).map(|window| crate::overview::TileInfo {
@@ -2027,7 +2054,7 @@ impl GlideState {
             width: phys_w,
             height: phys_h,
             fractional_scale: fractional,
-            generation: glide_paint::wallpaper_generation(),
+            generation: picture.generation,
         });
         let dock_hidden = backdrop_t.max(launcher_openness).max(self.dock.autohide_level()).clamp(0.0, 1.0);
         let dock = if locked || dock_hidden_here {
@@ -2381,7 +2408,9 @@ impl GlideState {
         push_wallpaper_elements(gles_renderer, surface, (phys_w, phys_h), logical_size, backdrop_t, &mut elements);
 
         if mirroring {
-            let target_mode = target.current_mode().map_or(output_mode, |mode| (mode.size.w, mode.size.h));
+            let target_mode = target.current_mode().map_or(output_mode, |mode| {
+                super::screenshot::upright_size((mode.size.w, mode.size.h), target.current_transform())
+            });
             let (factor, offset) = crate::mirror::fit(output_mode, target_mode);
             let copied: Vec<_> = elements
                 .into_iter()
@@ -2448,13 +2477,12 @@ impl GlideState {
             });
             elements.splice(cursor_count..cursor_count, covers);
         }
-        let transform = output.current_transform();
         let capture_frame = |renderer: &mut GlesRenderer, elements: &[GlideRenderElements]| {
-            super::screenshot::capture_frame(renderer, elements, output_mode, fractional, transform)
+            super::screenshot::capture_frame(renderer, elements, panel_mode, fractional, transform)
         };
         if self.pending_screenshot.as_ref() == Some(&output) {
             self.pending_screenshot = None;
-            let upright = super::screenshot::upright_size(output_mode, transform);
+            let upright = output_mode;
             match super::screenshot::capture_frame(
                 gles_renderer,
                 &elements[cursor_count..],
@@ -2524,11 +2552,14 @@ impl GlideState {
             }
         }
 
+        if let Some(recording) = self.session.recording.as_mut() {
+            recording.missed |= recording.output() == &output && !recording.needs_frame(&output, now);
+        }
         let needs_recording_frame = self.session.recording.as_ref().is_some_and(|r| r.needs_frame(&output, now));
         if needs_recording_frame {
-            let (target, options) = {
+            let (target, options, first_size) = {
                 let rec = self.session.recording.as_ref().unwrap();
-                (rec.target.clone(), rec.options)
+                (rec.target.clone(), rec.options, rec.first_frame.as_ref().map(|frame| (frame.width, frame.height)))
             };
             let captured_image = match target {
                 crate::recording::Target::Window { ref window, .. } => {
@@ -2537,10 +2568,17 @@ impl GlideState {
                         .get(window)
                         .and_then(|id| self.layout.window_state(*id))
                         .is_some_and(|state| state.maximized || state.fullscreen);
-                    capture_window_frame(gles_renderer, window, is_locked, scale, fractional)
+                    capture_multi_window(
+                        gles_renderer,
+                        std::slice::from_ref(window),
+                        |_| is_locked,
+                        |sizes| first_size.unwrap_or(sizes[0]),
+                        scale,
+                        fractional,
+                    )
                 }
                 crate::recording::Target::FilteredDesktop { ref windows, .. } => {
-                    let upright = super::screenshot::upright_size(output_mode, transform);
+                    let upright = output_mode;
                     capture_filtered_desktop(
                         gles_renderer,
                         surface,
@@ -2562,7 +2600,7 @@ impl GlideState {
                     )
                 }
                 crate::recording::Target::Area { area, .. } => {
-                    let upright = super::screenshot::upright_size(output_mode, transform);
+                    let upright = output_mode;
                     let elems = if options.cursor { &elements[..] } else { &elements[cursor_count..] };
                     match super::screenshot::capture_frame(gles_renderer, elems, upright, fractional, Transform::Normal)
                     {
@@ -2585,7 +2623,7 @@ impl GlideState {
                     }
                 }
                 crate::recording::Target::Screen(_) => {
-                    let upright = super::screenshot::upright_size(output_mode, transform);
+                    let upright = output_mode;
                     let elems = if options.cursor { &elements[..] } else { &elements[cursor_count..] };
                     match super::screenshot::capture_frame(gles_renderer, elems, upright, fractional, Transform::Normal)
                     {
@@ -2604,10 +2642,13 @@ impl GlideState {
             if let Some(image) = captured_image
                 && let Some(recording) = self.session.recording.as_mut()
             {
-                recording.accept_frame(std::sync::Arc::new(image), now);
+                recording.deliver(image, now, self.session.recording_report.as_ref());
             }
         }
 
+        for stream in &mut self.session.screen_shares {
+            stream.missed |= stream.output() == &output && !stream.needs_frame(&output, now);
+        }
         let share_indices: Vec<usize> = self
             .session
             .screen_shares
@@ -2630,7 +2671,7 @@ impl GlideState {
                     capture_window_frame(gles_renderer, window, is_locked, scale, fractional)
                 }
                 crate::screen_share::ShareTarget::FilteredDesktop { ref windows, .. } => {
-                    let upright = super::screenshot::upright_size(output_mode, transform);
+                    let upright = output_mode;
                     capture_filtered_desktop(
                         gles_renderer,
                         surface,
@@ -2658,12 +2699,12 @@ impl GlideState {
                             .and_then(|id| self.layout.window_state(*id))
                             .is_some_and(|state| state.maximized || state.fullscreen)
                     };
-                    let upright = super::screenshot::upright_size(output_mode, transform);
-                    let canvas_size = (upright.0.max(0) as u32, upright.1.max(0) as u32);
-                    capture_multi_window(gles_renderer, windows, is_locked, canvas_size, scale, fractional)
+                    let limit = (output_mode.0.max(0) as u32 * 2, output_mode.1.max(0) as u32 * 2);
+                    let canvas = |sizes: &[(u32, u32)]| crate::screen_share::multi_window_canvas(sizes, limit);
+                    capture_multi_window(gles_renderer, windows, is_locked, canvas, scale, fractional)
                 }
                 crate::screen_share::ShareTarget::Screen { .. } => {
-                    let upright = super::screenshot::upright_size(output_mode, transform);
+                    let upright = output_mode;
                     let elems = if cursor { &elements[..] } else { &elements[cursor_count..] };
                     match super::screenshot::capture_frame(gles_renderer, elems, upright, fractional, Transform::Normal)
                     {
@@ -2682,16 +2723,23 @@ impl GlideState {
             if let Some(image) = captured_image
                 && let Some(stream) = self.session.screen_shares.get_mut(idx)
             {
-                stream.accept_frame(std::sync::Arc::new(image), now);
+                stream.deliver(image, now, self.session.share_report.as_ref());
             }
         }
 
         let captured = self.screencopy.has_pending_for(&output).then(|| capture_frame(gles_renderer, &elements));
 
         if self.session.cast.frame_due(&output) {
-            match captured.as_ref().and_then(|res| res.as_ref().ok()).cloned() {
+            let shared = captured.as_ref().and_then(|res| res.as_ref().ok()).filter(|_| transform == Transform::Normal);
+            match shared.cloned() {
                 Some(pixels) => self.session.cast.push_frame(pixels),
-                None => match capture_frame(gles_renderer, &elements) {
+                None => match super::screenshot::capture_frame(
+                    gles_renderer,
+                    &elements,
+                    output_mode,
+                    fractional,
+                    Transform::Normal,
+                ) {
                     Ok(pixels) => self.session.cast.push_frame(pixels),
                     Err(err) => tracing::warn!(?err, "could not capture a mirrored frame"),
                 },
@@ -2795,7 +2843,7 @@ impl GlideState {
         match captured {
             Some(Ok(pixels)) => {
                 let presented = self.clock.now().into();
-                self.serve_screencopy(&output, &pixels, output_mode.into(), presented);
+                self.serve_screencopy(&output, &pixels, panel_mode.into(), presented);
             }
             Some(Err(err)) => {
                 tracing::error!(?err, "screen capture failed");

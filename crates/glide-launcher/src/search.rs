@@ -419,6 +419,7 @@ impl SettingsPanel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Section {
     Run,
+    Emoji,
     Calculator,
     Apps,
     Windows,
@@ -434,6 +435,7 @@ impl Section {
     pub fn label(self) -> &'static str {
         t(match self {
             Self::Run => Key::SectionRun,
+            Self::Emoji => Key::SectionEmoji,
             Self::Calculator => Key::SectionCalculator,
             Self::Apps => Key::Applications,
             Self::Windows => Key::SectionWindows,
@@ -456,6 +458,7 @@ pub struct OpenWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     Run(String),
+    Emoji(usize),
     App(usize),
     Window { index: usize, app: Option<usize> },
     File(usize),
@@ -471,6 +474,7 @@ impl Entry {
     pub const fn section(&self) -> Section {
         match self {
             Self::Run(_) => Section::Run,
+            Self::Emoji(_) => Section::Emoji,
             Self::App(_) => Section::Apps,
             Self::Window { .. } => Section::Windows,
             Self::File(_) => Section::Files,
@@ -516,13 +520,15 @@ pub fn window_matches(apps: &[DesktopApp], windows: &[OpenWindow], needle: &str)
     .collect()
 }
 
-fn phrase_score(title: &str, keywords: &[&str], needle: &str) -> Option<u32> {
+pub(crate) fn phrase_score(title: &str, keywords: &[&str], needle: &str) -> Option<u32> {
     let title_rank = match_rank(title, needle).map(name_score);
     let keyword_rank = keywords.iter().filter_map(|keyword| match_rank(keyword, needle)).min().map(keyword_score);
     title_rank.max(keyword_rank)
 }
 
-fn ranked<T: Copy>(items: impl Iterator<Item = (T, Option<u32>)>, minimum_needle: bool, limit: usize) -> Vec<T> {
+pub(crate) fn ranked<T: Copy>(
+    items: impl Iterator<Item = (T, Option<u32>)>, minimum_needle: bool, limit: usize,
+) -> Vec<T> {
     if !minimum_needle {
         return Vec::new();
     }
@@ -617,7 +623,7 @@ pub fn build_entries(apps: &[DesktopApp], ranked_apps: &[usize], sources: &Sourc
         return Vec::new();
     }
     let mut entries = Vec::new();
-    if let Some(value) = super::calc::calculation(query) {
+    if let Some(value) = super::calc::calculation(query).or_else(|| super::convert::conversion(query)) {
         entries.push(Entry::Calculator { expression: query.trim().to_string(), value });
     }
     entries.extend(ranked_apps.iter().take(LIST_APP_LIMIT).map(|&index| Entry::App(index)));

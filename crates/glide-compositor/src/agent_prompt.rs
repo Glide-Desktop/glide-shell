@@ -183,6 +183,13 @@ impl crate::GlideState {
                 self.end_session_anyway();
                 continue;
             }
+            if let LocalEvent::Action { id, .. } | LocalEvent::Closed { id } = &event
+                && crate::hang::owns(*id)
+            {
+                let action = if let LocalEvent::Action { key, .. } = &event { Some(key.as_str()) } else { None };
+                self.hang_notice_event(*id, action);
+                continue;
+            }
             if let LocalEvent::Action { id: crate::cast::NOTICE_ID, key } = &event {
                 self.cast_action(key);
                 continue;
@@ -198,7 +205,11 @@ impl crate::GlideState {
                 continue;
             }
             if let LocalEvent::Action { id: crate::screenshot_ui::NOTICE_ID, key } = &event {
-                self.open_screenshot(key == crate::screenshot_ui::SHOW);
+                if key == crate::ocr::COPY_TEXT {
+                    self.copy_screenshot_text();
+                } else {
+                    self.open_screenshot(key == crate::screenshot_ui::SHOW);
+                }
                 continue;
             }
             if let LocalEvent::Action { id: crate::state::RECORDING_NOTICE_ID, key } = &event {

@@ -234,15 +234,18 @@ impl GlideState {
         for waiter in std::mem::take(&mut self.session.screenshot_waiters) {
             crate::ipc::reply(&waiter, &answer);
         }
+        let copied = result.is_ok();
         let mut actions = Vec::new();
         let (summary, body, preview) = match result {
             Ok(Saved { path, png, preview, image }) => {
+                let png: Arc<[u8]> = Arc::from(png);
                 smithay::wayland::selection::data_device::set_data_device_selection(
                     &self.display_handle,
                     &self.seat,
                     vec![crate::clipboard::PNG_MIME.to_string()],
-                    crate::clipboard::Owned::Png(Arc::from(png)),
+                    crate::clipboard::Owned::Png(Arc::clone(&png)),
                 );
+                self.session.last_shot_png = Some(png);
                 if let Some(path) = path {
                     tracing::info!(path = %path.display(), "screenshot saved");
                     actions = vec![
@@ -275,6 +278,10 @@ impl GlideState {
                 (crate::i18n::screenshot_failed(), err, None)
             }
         };
+        if copied {
+            actions
+                .push(glide_notify::Action { key: crate::ocr::COPY_TEXT.into(), label: t(Key::ShotCopyText).into() });
+        }
         self.screenshot_notice(summary, body, actions, preview);
     }
 
@@ -283,7 +290,7 @@ impl GlideState {
         self.screenshot_notice(crate::i18n::screenshot_failed(), message, Vec::new(), None);
     }
 
-    fn screenshot_notice(
+    pub fn screenshot_notice(
         &mut self, summary: &str, body: String, actions: Vec<glide_notify::Action>, preview: Option<Vec<u8>>,
     ) {
         let app_icon = self

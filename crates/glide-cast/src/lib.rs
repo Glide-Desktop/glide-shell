@@ -3,5 +3,7 @@ pub mod cast;
 pub mod formats;
 pub mod p2p;
 pub mod pipeline;
+pub mod record;
 pub mod rtsp;
+pub mod share;
 pub mod wfd;

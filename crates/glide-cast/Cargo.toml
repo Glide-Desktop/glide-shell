@@ -10,6 +10,7 @@ repository.workspace = true
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"
+pipewire = { version = "0.9", features = ["v0_3_34"] }
 zbus.workspace = true
 
 [lints]

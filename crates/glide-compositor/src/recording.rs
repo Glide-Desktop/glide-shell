@@ -6,7 +6,7 @@ use smithay::output::Output;
 
 use crate::window::GlideWindow;
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const FRAME_INTERVAL: Duration = Duration::from_micros(1_000_000 / 60);
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -42,8 +42,28 @@ pub struct SavedRecording {
 }
 
 pub trait RecorderSink: Send {
-    fn push_frame(&mut self, image: &glide_shell::image::Image, pts: Duration) -> Result<(), String>;
-    fn finish(self: Box<Self>) -> Result<(), String>;
+    fn push_frame(&mut self, image: &Arc<glide_shell::image::Image>, at: Instant) -> Result<(), String>;
+    fn finish(self: Box<Self>, at: Instant);
+}
+
+#[derive(Debug)]
+pub struct Finished {
+    pub path: PathBuf,
+    pub result: Result<(), String>,
+}
+
+pub type Report = Arc<dyn Fn(Finished) + Send + Sync>;
+
+struct FileSink(glide_cast::record::Recorder<crate::screen_share::Bytes>);
+
+impl RecorderSink for FileSink {
+    fn push_frame(&mut self, image: &Arc<glide_shell::image::Image>, at: Instant) -> Result<(), String> {
+        self.0.push(Arc::new(crate::screen_share::Bytes(Arc::clone(image))), (image.width, image.height), at)
+    }
+
+    fn finish(self: Box<Self>, at: Instant) {
+        self.0.finish(at);
+    }
 }
 
 pub fn parse_user_dirs_videos(text: &str, home: &Path) -> Option<PathBuf> {
@@ -89,6 +109,8 @@ pub struct Session {
     pub path: PathBuf,
     pub first_frame: Option<Arc<glide_shell::image::Image>>,
     pub last_capture: Option<Instant>,
+    pub missed: bool,
+    pub skipped: u32,
     pub sink: Option<Box<dyn RecorderSink>>,
 }
 
@@ -101,6 +123,8 @@ impl Session {
             path: next_recording_path(),
             first_frame: None,
             last_capture: None,
+            missed: false,
+            skipped: 0,
             sink: None,
         }
     }
@@ -129,24 +153,40 @@ impl Session {
         if self.first_frame.is_none() {
             return true;
         }
-        if self.sink.is_some() {
-            self.last_capture.is_none_or(|last| now.saturating_duration_since(last) >= FRAME_INTERVAL)
-        } else {
-            false
-        }
+        self.sink.is_some()
+            && self.last_capture.is_none_or(|last| now.saturating_duration_since(last) >= FRAME_INTERVAL * 4 / 5)
     }
 
-    #[allow(clippy::needless_pass_by_value)] // Public Session API accepts owned Arc frame
-    pub fn accept_frame(&mut self, frame: Arc<glide_shell::image::Image>, now: Instant) {
+    #[must_use]
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.missed.then_some(self.last_capture? + FRAME_INTERVAL)
+    }
+
+    pub fn deliver(&mut self, image: glide_shell::image::Image, now: Instant, report: Option<&Report>) {
+        if self.first_frame.is_none()
+            && let Some(report) = report
+        {
+            let (path, done) = (self.path.clone(), Arc::clone(report));
+            let finished = move |result| done(Finished { path, result });
+            match glide_cast::record::Recorder::start(self.path.clone(), self.options.audio, finished) {
+                Ok(recorder) => self.sink = Some(Box::new(FileSink(recorder))),
+                Err(reason) => report(Finished { path: self.path.clone(), result: Err(reason) }),
+            }
+        }
+        self.accept_frame(&Arc::new(image), now);
+    }
+
+    pub fn accept_frame(&mut self, frame: &Arc<glide_shell::image::Image>, now: Instant) {
         if self.first_frame.is_none() {
-            self.first_frame = Some(Arc::clone(&frame));
+            self.first_frame = Some(Arc::clone(frame));
         }
         self.last_capture = Some(now);
-        let pts = self.elapsed(now);
+        self.missed = false;
         if let Some(sink) = self.sink.as_mut()
-            && let Err(err) = sink.push_frame(&frame, pts)
+            && let Err(err) = sink.push_frame(frame, now)
         {
-            tracing::error!(%err, "recording sink push_frame failed");
+            self.skipped += 1;
+            tracing::debug!(%err, "a recorded frame was skipped");
         }
     }
 
@@ -172,10 +212,11 @@ impl Session {
 
     pub fn finish(mut self, now: Instant) -> SavedRecording {
         let duration = self.elapsed(now);
-        if let Some(sink) = self.sink.take()
-            && let Err(err) = sink.finish()
-        {
-            tracing::error!(%err, "recording sink finish failed");
+        if self.skipped > 0 {
+            tracing::warn!(skipped = self.skipped, "the recording is missing frames");
+        }
+        if let Some(sink) = self.sink.take() {
+            sink.finish(now);
         }
         SavedRecording { path: self.path, duration, preview: self.first_frame }
     }
@@ -209,14 +250,13 @@ mod tests {
     }
 
     impl RecorderSink for MockSink {
-        fn push_frame(&mut self, _image: &glide_shell::image::Image, _pts: Duration) -> Result<(), String> {
+        fn push_frame(&mut self, _image: &Arc<glide_shell::image::Image>, _at: Instant) -> Result<(), String> {
             self.frames.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        fn finish(self: Box<Self>) -> Result<(), String> {
+        fn finish(self: Box<Self>, _at: Instant) {
             self.finished.store(true, Ordering::SeqCst);
-            Ok(())
         }
     }
 
@@ -276,13 +316,16 @@ mod tests {
         assert!(session.needs_frame(&output1, now));
 
         let image = Arc::new(glide_shell::image::Image::new(100, 100).expect("image creation"));
-        session.accept_frame(Arc::clone(&image), now);
+        session.accept_frame(&image, now);
 
         assert!(session.first_frame.is_some());
         assert_eq!(frames_count.load(Ordering::SeqCst), 1);
 
         let immediate = now + Duration::from_millis(5);
         assert!(!session.needs_frame(&output1, immediate));
+        assert_eq!(session.next_wake(), None);
+        session.missed = true;
+        assert!(session.next_wake().is_some_and(|at| at > immediate));
 
         let later = now + Duration::from_millis(20);
         assert!(session.needs_frame(&output1, later));

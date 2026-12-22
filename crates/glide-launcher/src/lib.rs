@@ -1,5 +1,7 @@
 pub mod calc;
 pub mod catalogue;
+pub mod convert;
+pub mod emoji;
 pub mod history;
 mod list;
 pub mod providers;
@@ -545,6 +547,7 @@ enum Origin {
 enum Prompt {
     Search,
     Run,
+    Emoji,
 }
 
 #[derive(Debug)]
@@ -835,7 +838,7 @@ impl Launcher {
 
     #[must_use]
     pub fn is_listing(&self) -> bool {
-        self.run_mode() || !self.field.text().trim().is_empty()
+        self.prompt != Prompt::Search || !self.field.text().trim().is_empty()
     }
 
     pub fn begin_run_mode(&mut self) {
@@ -845,6 +848,22 @@ impl Launcher {
         self.prompt = Prompt::Run;
         self.runs = if cfg!(test) { Vec::new() } else { history::load_runs() };
         self.refilter();
+    }
+
+    pub fn begin_emoji_mode(&mut self) {
+        if matches!(self.prompt, Prompt::Emoji) {
+            return;
+        }
+        self.prompt = Prompt::Emoji;
+        self.runs = if cfg!(test) { Vec::new() } else { history::load_emoji() };
+        self.refilter();
+    }
+
+    pub fn rates_changed(&mut self) {
+        let kept = self.keep_selection();
+        if self.prompt == Prompt::Search && !self.field.text().trim().is_empty() {
+            self.rebuild(kept);
+        }
     }
 
     #[must_use]
@@ -1123,17 +1142,19 @@ impl Launcher {
         self.close_menu();
         let now = history::now_unix();
         self.results = filter_apps(&self.apps, self.field.text(), self.category, &self.history, now);
-        self.entries = if self.run_mode() {
-            search::run_entries(self.field.text(), &self.runs)
-        } else {
-            let sources = search::Sources {
-                windows: if self.options.windows { &self.windows } else { &[] },
-                files: if self.options.files { &self.recent } else { &[] },
-                hide_settings: !self.options.settings,
-            };
-            search::build_entries(&self.apps, &self.results, &sources, self.field.text())
+        self.entries = match self.prompt {
+            Prompt::Run => search::run_entries(self.field.text(), &self.runs),
+            Prompt::Emoji => emoji::entries(self.field.text(), &self.runs),
+            Prompt::Search => {
+                let sources = search::Sources {
+                    windows: if self.options.windows { &self.windows } else { &[] },
+                    files: if self.options.files { &self.recent } else { &[] },
+                    hide_settings: !self.options.settings,
+                };
+                search::build_entries(&self.apps, &self.results, &sources, self.field.text())
+            }
         };
-        if !self.run_mode() {
+        if self.prompt == Prompt::Search {
             self.ask_providers();
             let provided = self.provided_entries();
             self.entries.extend(provided);
@@ -2262,8 +2283,11 @@ fn draw_chip(
 fn push_search_field<R: ShellRenderer>(launcher: &mut Launcher, frame: &mut Frame<'_, R>) {
     let (painter, theme, output_scale) = (frame.painter, frame.theme, frame.output_scale);
     let rect = search_rect(frame.area);
-    let prefix =
-        if launcher.run_mode() { format!("{}: ", crate::i18n::t(crate::i18n::Key::RunPrefix)) } else { String::new() };
+    let prefix = match launcher.prompt {
+        Prompt::Search => String::new(),
+        Prompt::Run => format!("{}: ", crate::i18n::t(crate::i18n::Key::RunPrefix)),
+        Prompt::Emoji => format!("{}: ", crate::i18n::t(crate::i18n::Key::SectionEmoji)),
+    };
     let shown = format!("{prefix}{}", launcher.field.text());
     let clear = !launcher.field.is_empty();
     let key = SearchFieldKey {

@@ -95,14 +95,26 @@ impl LaunchHistory {
 
 const RUN_KEEP: usize = 20;
 
-#[must_use]
-pub fn run_path() -> Option<PathBuf> {
-    Some(glide_config::state_home()?.join("glide/run-history"))
+fn state_path(name: &str) -> Option<PathBuf> {
+    Some(glide_config::state_home()?.join("glide").join(name))
+}
+
+const RUNS: &str = "run-history";
+const EMOJI: &str = "emoji-history";
+
+fn load_list(name: &str) -> Vec<String> {
+    let text = state_path(name).and_then(|path| std::fs::read_to_string(path).ok());
+    text.map(|text| parse_runs(&text)).unwrap_or_default()
 }
 
 #[must_use]
 pub fn load_runs() -> Vec<String> {
-    run_path().and_then(|path| std::fs::read_to_string(path).ok()).map(|text| parse_runs(&text)).unwrap_or_default()
+    load_list(RUNS)
+}
+
+#[must_use]
+pub fn load_emoji() -> Vec<String> {
+    load_list(EMOJI)
 }
 
 #[must_use]
@@ -120,7 +132,15 @@ pub fn with_run(mut runs: Vec<String>, command: &str) -> Vec<String> {
 }
 
 pub fn remember_run(command: &str) {
-    let (Some(path), command) = (run_path(), command.trim().to_string()) else {
+    remember(RUNS, command);
+}
+
+pub fn remember_emoji(emoji: &str) {
+    remember(EMOJI, emoji);
+}
+
+fn remember(name: &str, command: &str) {
+    let (Some(path), command) = (state_path(name), command.trim().to_string()) else {
         return;
     };
     if command.is_empty() || command.contains('\n') {

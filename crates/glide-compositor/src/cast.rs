@@ -89,18 +89,11 @@ impl Cast {
 
     pub fn push_frame(&mut self, pixels: Vec<u8>) {
         if let Some(active) = self.active.as_mut() {
-            let Some(size) = active.output.current_mode().map(|mode| frame_size(mode.size.w, mode.size.h)) else {
-                return;
-            };
+            let size = GlideState::share_output_size(&active.output);
             active.last_frame = Some(Instant::now());
             active.handle.push_frame(pixels, size);
         }
     }
-}
-
-#[must_use]
-pub fn frame_size(width: i32, height: i32) -> (u32, u32) {
-    (u32::try_from(width).unwrap_or(0), u32::try_from(height).unwrap_or(0))
 }
 
 #[must_use]
@@ -290,10 +283,10 @@ impl GlideState {
         let Some(output) = crate::screenshot_ui::target_output(&outputs, pointer) else {
             return;
         };
-        let Some(mode) = output.current_mode() else {
+        if output.current_mode().is_none() {
             return;
-        };
-        let source = Source { frame_format: FRAME_FORMAT, size: frame_size(mode.size.w, mode.size.h) };
+        }
+        let source = Source { frame_format: FRAME_FORMAT, size: GlideState::share_output_size(&output) };
         let name = peer.name.clone();
         let options = self.session.cast.options;
         let search = self.session.cast.search.clone();
@@ -413,12 +406,6 @@ mod tests {
             assert!(frame_due(Some(interval), last, now), "tick {tick} was skipped");
             last = Some(now);
         }
-    }
-
-    #[test]
-    fn a_frame_carries_the_size_of_the_mode_it_was_read_back_at() {
-        assert_eq!(frame_size(2560, 1600), (2560, 1600));
-        assert_eq!(frame_size(-1, 1080), (0, 1080), "a broken mode gives an empty size the stream refuses");
     }
 
     #[test]

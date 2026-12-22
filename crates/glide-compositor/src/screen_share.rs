@@ -48,8 +48,42 @@ pub struct ShareOptions {
 }
 
 pub trait ShareSink: Send {
-    fn push_frame(&mut self, image: &glide_shell::image::Image, pts: Duration) -> Result<(), String>;
+    fn push_frame(&mut self, image: &Arc<glide_shell::image::Image>, pts: Duration) -> Result<(), String>;
     fn stop(self: Box<Self>);
+}
+
+#[derive(Debug)]
+pub struct Update {
+    pub stream_id: u64,
+    pub event: glide_cast::share::Event,
+}
+
+pub type Report = Arc<dyn Fn(Update) + Send + Sync>;
+
+pub struct Bytes(pub Arc<glide_shell::image::Image>);
+
+impl AsRef<[u8]> for Bytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.data
+    }
+}
+
+pub struct PipeWireSink(glide_cast::share::Share<Bytes>);
+
+impl PipeWireSink {
+    pub fn start(stream_id: u64, size: (u32, u32), report: Report) -> Result<Self, String> {
+        let name = format!("glide-share-{}-{stream_id}", std::process::id());
+        glide_cast::share::Share::start(name, size, move |event| report(Update { stream_id, event })).map(Self)
+    }
+}
+
+impl ShareSink for PipeWireSink {
+    fn push_frame(&mut self, image: &Arc<glide_shell::image::Image>, _pts: Duration) -> Result<(), String> {
+        self.0.push(Arc::new(Bytes(Arc::clone(image))), (image.width, image.height));
+        Ok(())
+    }
+
+    fn stop(self: Box<Self>) {}
 }
 
 #[derive(Debug)]
@@ -64,6 +98,29 @@ pub fn filter_desktop_windows<T: PartialEq + Clone>(space_windows: &[T], whiteli
     space_windows.iter().filter(|w| whitelist.contains(w)).cloned().collect()
 }
 
+const WINDOW_GAP: u32 = 16;
+
+fn window_grid(count: usize) -> (usize, usize) {
+    let cols = (1..=count).find(|cols| cols * cols >= count).unwrap_or(1);
+    (cols, count.div_ceil(cols))
+}
+
+#[must_use]
+pub fn multi_window_canvas(window_sizes: &[(u32, u32)], limit: (u32, u32)) -> (u32, u32) {
+    if let [only] = window_sizes {
+        return (only.0.min(limit.0), only.1.min(limit.1));
+    }
+    let (cols, rows) = window_grid(window_sizes.len());
+    let side = |count: usize, longest: Option<u32>, limit: u32| {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        count.saturating_mul(longest.unwrap_or(0) + WINDOW_GAP).saturating_add(WINDOW_GAP).min(limit)
+    };
+    (
+        side(cols, window_sizes.iter().map(|size| size.0).max(), limit.0),
+        side(rows, window_sizes.iter().map(|size| size.1).max(), limit.1),
+    )
+}
+
 #[must_use]
 pub fn multi_window_slots(canvas: (u32, u32), window_sizes: &[(u32, u32)]) -> Vec<crate::shot::model::Area> {
     use smithay::utils::{Point, Rectangle, Size};
@@ -75,7 +132,7 @@ pub fn multi_window_slots(canvas: (u32, u32), window_sizes: &[(u32, u32)]) -> Ve
     let (canvas_w, canvas_h) = (f64::from(canvas.0), f64::from(canvas.1));
     if n == 1 {
         let (win_w, win_h) = (f64::from(window_sizes[0].0.max(1)), f64::from(window_sizes[0].1.max(1)));
-        let scale = (canvas_w / win_w).min(canvas_h / win_h);
+        let scale = (canvas_w / win_w).min(canvas_h / win_h).min(1.0);
         let slot_w = (win_w * scale).round();
         let slot_h = (win_h * scale).round();
         let slot_x = ((canvas_w - slot_w) / 2.0).round();
@@ -83,16 +140,8 @@ pub fn multi_window_slots(canvas: (u32, u32), window_sizes: &[(u32, u32)]) -> Ve
         return vec![Rectangle::new(Point::from((slot_x, slot_y)), Size::from((slot_w, slot_h)))];
     }
 
-    let (cols, rows, pad) = if n == 2 {
-        (2usize, 1usize, 16.0f64)
-    } else if n <= 4 {
-        (2usize, 2usize, 16.0f64)
-    } else {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Window counts are small positive numbers
-        let cols = (n as f64).sqrt().ceil() as usize;
-        let rows = n.div_ceil(cols);
-        (cols, rows, 16.0f64)
-    };
+    let (cols, rows) = window_grid(n);
+    let pad = f64::from(WINDOW_GAP);
 
     let total_pad_w = pad * (cols as f64 + 1.0);
     let total_pad_h = pad * (rows as f64 + 1.0);
@@ -106,7 +155,7 @@ pub fn multi_window_slots(canvas: (u32, u32), window_sizes: &[(u32, u32)]) -> Ve
         let cell_x = pad + c as f64 * (cell_w + pad);
         let cell_y = pad + r as f64 * (cell_h + pad);
         let (win_w, win_h) = (f64::from(w.max(1)), f64::from(h.max(1)));
-        let scale = (cell_w / win_w).min(cell_h / win_h);
+        let scale = (cell_w / win_w).min(cell_h / win_h).min(1.0);
         let slot_w = (win_w * scale).round();
         let slot_h = (win_h * scale).round();
         let slot_x = cell_x + ((cell_w - slot_w) / 2.0).round();
@@ -116,31 +165,15 @@ pub fn multi_window_slots(canvas: (u32, u32), window_sizes: &[(u32, u32)]) -> Ve
     slots
 }
 
-#[must_use]
-pub fn composite_multi_windows(canvas: (u32, u32), frames: &[glide_shell::image::Image]) -> glide_shell::image::Image {
-    let mut out = glide_shell::image::Image::new(canvas.0.max(1), canvas.1.max(1)).expect("canvas image creation");
-    let Some(mut pixmap) = out.pixmap() else {
-        return out;
-    };
-    pixmap.fill(tiny_skia::Color::from_rgba8(26, 26, 28, 255));
+#[derive(Debug, Default)]
+pub struct Waiters(pub Vec<UnixStream>);
 
-    let sizes: Vec<(u32, u32)> = frames.iter().map(|f| (f.width, f.height)).collect();
-    let slots = multi_window_slots(canvas, &sizes);
-
-    for (frame, slot) in frames.iter().zip(slots.iter()) {
-        let Some(source) = tiny_skia::PixmapRef::from_bytes(&frame.data, frame.width, frame.height) else {
-            continue;
-        };
-        let sx = (slot.size.w as f32) / (frame.width as f32);
-        let sy = (slot.size.h as f32) / (frame.height as f32);
-        let tx = slot.loc.x as f32;
-        let ty = slot.loc.y as f32;
-        let transform = tiny_skia::Transform::from_scale(sx, sy).post_translate(tx, ty);
-        let paint =
-            tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..tiny_skia::PixmapPaint::default() };
-        pixmap.draw_pixmap(0, 0, source, &paint, transform, None);
+impl Drop for Waiters {
+    fn drop(&mut self) {
+        for waiter in &self.0 {
+            crate::shot::refuse(waiter, "sharing stopped");
+        }
     }
-    out
 }
 
 pub struct Stream<W = GlideWindow> {
@@ -152,12 +185,25 @@ pub struct Stream<W = GlideWindow> {
     pub last_capture: Option<Instant>,
     pub last_frame: Option<Arc<glide_shell::image::Image>>,
     pub sink: Option<Box<dyn ShareSink>>,
+    pub waiters: Waiters,
+    pub missed: bool,
 }
 
 impl<W> Stream<W> {
     #[must_use]
     pub fn new(id: u64, node_id: u32, target: ShareTarget<W>, options: ShareOptions, now: Instant) -> Self {
-        Self { id, node_id, target, options, started: now, last_capture: None, last_frame: None, sink: None }
+        Self {
+            id,
+            node_id,
+            target,
+            options,
+            started: now,
+            last_capture: None,
+            last_frame: None,
+            sink: None,
+            waiters: Waiters::default(),
+            missed: false,
+        }
     }
 
     #[must_use]
@@ -212,11 +258,32 @@ impl<W> Stream<W> {
             return true;
         }
         let interval = Duration::from_micros(1_000_000 / u64::from(self.options.framerate.max(1)));
-        self.last_capture.is_none_or(|last| now.saturating_duration_since(last) >= interval)
+        self.last_capture.is_none_or(|last| now.saturating_duration_since(last) >= interval * 4 / 5)
+    }
+
+    #[must_use]
+    pub fn next_wake(&self) -> Option<Instant> {
+        let interval = Duration::from_micros(1_000_000 / u64::from(self.options.framerate.max(1)));
+        self.missed.then_some(self.last_capture? + interval)
+    }
+
+    pub fn deliver(&mut self, image: glide_shell::image::Image, now: Instant, report: Option<&Report>) {
+        if self.last_frame.is_none()
+            && let Some(report) = report
+        {
+            match PipeWireSink::start(self.id, (image.width, image.height), Arc::clone(report)) {
+                Ok(sink) => self.sink = Some(Box::new(sink)),
+                Err(reason) => {
+                    report(Update { stream_id: self.id, event: glide_cast::share::Event::Failed(reason) });
+                }
+            }
+        }
+        self.accept_frame(Arc::new(image), now);
     }
 
     pub fn accept_frame(&mut self, frame: Arc<glide_shell::image::Image>, now: Instant) {
         self.last_capture = Some(now);
+        self.missed = false;
         let pts = now.saturating_duration_since(self.started);
         if let Some(sink) = self.sink.as_mut()
             && let Err(err) = sink.push_frame(&frame, pts)
@@ -288,7 +355,7 @@ mod tests {
     }
 
     impl ShareSink for MockSink {
-        fn push_frame(&mut self, _image: &glide_shell::image::Image, _pts: Duration) -> Result<(), String> {
+        fn push_frame(&mut self, _image: &Arc<glide_shell::image::Image>, _pts: Duration) -> Result<(), String> {
             self.frames.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -313,8 +380,10 @@ mod tests {
         let slots = multi_window_slots(canvas, &sizes);
         assert_eq!(slots.len(), 1);
         let slot = slots[0];
-        assert_eq!(slot.size, Size::from((1440.0, 1080.0)));
-        assert_eq!(slot.loc, Point::from((240.0, 0.0)));
+        assert_eq!(slot.size, Size::from((800.0, 600.0)));
+        assert_eq!(slot.loc, Point::from((560.0, 240.0)));
+        let shrunk = multi_window_slots((400, 300), &sizes);
+        assert_eq!(shrunk[0].size, Size::from((400.0, 300.0)));
     }
 
     #[test]
@@ -346,15 +415,16 @@ mod tests {
     }
 
     #[test]
-    fn composite_multi_windows_produces_dark_canvas_with_draws() {
-        let canvas = (400, 300);
-        let frame1 = glide_shell::image::Image::from_bgra(100, 100, vec![255; 40000]).unwrap();
-        let frame2 = glide_shell::image::Image::from_bgra(100, 100, vec![200; 40000]).unwrap();
-        let composite = composite_multi_windows(canvas, &[frame1, frame2]);
-        assert_eq!(composite.width, 400);
-        assert_eq!(composite.height, 300);
-        assert_eq!(composite.data.len(), 400 * 300 * 4);
-        assert_eq!(composite.data[0..4], [26, 26, 28, 255]);
+    fn shared_windows_keep_their_own_pixels() {
+        let sizes = [(1920, 1080), (801, 601), (640, 480)];
+        let canvas = multi_window_canvas(&sizes, (3840, 2160));
+        assert_eq!(canvas, (3840, 2160), "too large for the limit");
+        let canvas = multi_window_canvas(&sizes, (8000, 8000));
+        assert_eq!(canvas, (2 * 1920 + 48, 2 * 1080 + 48));
+        for (slot, size) in multi_window_slots(canvas, &sizes).iter().zip(sizes) {
+            assert_eq!(slot.size, Size::from((f64::from(size.0), f64::from(size.1))));
+            assert_eq!((slot.loc.x.fract(), slot.loc.y.fract()), (0.0, 0.0));
+        }
     }
 
     #[test]
@@ -385,6 +455,10 @@ mod tests {
 
         let immediate = now + Duration::from_millis(10);
         assert!(!stream.needs_frame(&output, immediate));
+
+        assert_eq!(stream.next_wake(), None, "nothing changed since the last frame");
+        stream.missed = true;
+        assert!(stream.next_wake().is_some_and(|at| at > immediate));
 
         let later = now + Duration::from_millis(35);
         assert!(stream.needs_frame(&output, later));

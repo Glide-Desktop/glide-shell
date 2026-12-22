@@ -1,6 +1,6 @@
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
-use crate::snap::{SnapZone, zone_rect};
+use crate::snap::{Cell, SnapZone, zone_rect};
 
 type Rect = Rectangle<i32, Logical>;
 
@@ -56,7 +56,8 @@ pub fn tile(window: Rect, area: Rect, side: Side, beyond: Option<Rect>) -> Rect 
 
 #[must_use]
 pub fn still_tiled(window: Rect, area: Rect) -> bool {
-    [Side::Left, Side::Right].into_iter().any(|side| window == zone_rect(side.zone(), area))
+    let cells = Cell::NAMED.iter().map(|(_, cell)| SnapZone::Cell(*cell));
+    [SnapZone::Left, SnapZone::Right].into_iter().chain(cells).any(|zone| window == zone_rect(zone, area))
 }
 
 #[must_use]
@@ -110,11 +111,21 @@ impl crate::GlideState {
         };
         let (output, area) = self.output_of(frame);
         let beyond = neighbour(output, &self.outputs_with_areas(), side).map(|(_, area)| area);
-        let target = tile(frame, area, side, beyond);
+        self.tile_to(id, frame, maximized, tile(frame, area, side, beyond));
+    }
+
+    pub fn tile_focused_to(&mut self, cell: Cell) {
+        if let Some((id, frame, maximized)) = self.focused_frame() {
+            let area = self.output_of(frame).1;
+            self.tile_to(id, frame, maximized, zone_rect(SnapZone::Cell(cell), area));
+        }
+    }
+
+    fn tile_to(&mut self, id: glide_layout::WindowId, frame: Rect, maximized: bool, target: Rect) {
         let untiled =
             self.layout.window_state(id).and_then(|state| state.saved_geometry).unwrap_or_else(|| layout_rect(frame));
         self.session.tiled_from.entry(id).or_insert(untiled);
-        tracing::info!(?id, ?side, "tiling the focused window");
+        tracing::info!(?id, ?target, "tiling the focused window");
         self.place(id, target, maximized);
     }
 
@@ -194,6 +205,7 @@ mod tests {
         let area = rect(0, 32, 1920, 1048);
         assert!(still_tiled(rect(0, 32, 960, 1048), area));
         assert!(still_tiled(rect(960, 32, 960, 1048), area));
+        assert!(still_tiled(rect(640, 32, 640, 1048), area), "the middle third");
         assert!(!still_tiled(rect(40, 80, 960, 1048), area), "moved by hand: Super+Down minimizes instead");
         assert!(!still_tiled(rect(0, 32, 900, 1048), area), "resized by hand");
     }

@@ -176,6 +176,11 @@ fn evaluate_counting(input: &str) -> Option<(f64, usize)> {
 }
 
 #[must_use]
+pub fn value(input: &str) -> Option<f64> {
+    evaluate_counting(input).map(|(value, _)| value)
+}
+
+#[must_use]
 pub fn calculation(input: &str) -> Option<String> {
     let (value, operations) = evaluate_counting(input)?;
     if operations == 0 {

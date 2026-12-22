@@ -37,7 +37,7 @@ impl Launcher {
                 let found = self.provided.get(*index)?;
                 EntryKey::Provided(found.provider.bus.clone(), found.id.clone())
             }
-            Entry::Run(_) | Entry::Calculator { .. } | Entry::Command(_) | Entry::Settings(_) => {
+            Entry::Run(_) | Entry::Emoji(_) | Entry::Calculator { .. } | Entry::Command(_) | Entry::Settings(_) => {
                 EntryKey::Whole(entry.clone())
             }
         })

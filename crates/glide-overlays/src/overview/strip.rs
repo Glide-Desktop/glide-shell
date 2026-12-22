@@ -573,16 +573,16 @@ impl Strip {
 
     pub(super) fn render_wallpapers<R: ShellRenderer>(
         &mut self, renderer: &mut R, (area, output): (Rectangle<i32, Logical>, Rectangle<i32, Logical>),
-        (alpha, rise, fit): (f32, f64, WallpaperFit), (scale, output_scale): (Scale<f64>, i32),
+        (alpha, rise, wallpaper): (f32, f64, super::Wallpaper<'_>), (scale, output_scale): (Scale<f64>, i32),
     ) -> Vec<(WorkspaceId, OverviewElement<R>)> {
         let mut walls = Vec::new();
         if alpha <= 0.0 {
             return walls;
         }
         let thumb = thumb_size(area, output);
-        let wall = WallKey { size: (thumb.w, thumb.h), generation: glide_paint::wallpaper_generation(), fit };
+        let wall = WallKey { size: (thumb.w, thumb.h), generation: wallpaper.generation, fit: wallpaper.fit };
         if self.wallpaper.get(&output_scale).is_none_or(|(cached, _)| *cached != wall)
-            && let Some(memory) = draw_wallpaper(thumb, fit, output_scale).map(|c| c.finish())
+            && let Some(memory) = draw_wallpaper(thumb, wallpaper, output_scale).map(|c| c.finish())
         {
             self.wallpaper.insert(output_scale, (wall, memory));
         }
@@ -677,11 +677,11 @@ fn draw_plus(theme: &OverviewTheme, output_scale: i32) -> Option<Canvas> {
     Some(c)
 }
 
-fn draw_wallpaper(thumb: Size<i32, Logical>, fit: WallpaperFit, output_scale: i32) -> Option<Canvas> {
+fn draw_wallpaper(thumb: Size<i32, Logical>, wallpaper: super::Wallpaper<'_>, output_scale: i32) -> Option<Canvas> {
     let (w, h) = (thumb.w * output_scale, thumb.h * output_scale);
     let len = usize::try_from(w * h * 4).ok()?;
     let mut source = vec![0u8; len];
-    glide_paint::draw_wallpaper_into(&mut source, w, h, fit);
+    (wallpaper.draw)(&mut source, w, h, wallpaper.fit);
     let mut canvas = crate::raster::Canvas::new(thumb.w, thumb.h, output_scale)?;
     let radius = glide_theme::shape::R2 * output_scale as f32;
     glide_paint::blit_rounded_backdrop(&mut canvas.buf, w, h, radius, &source, w, h, (0, 0, w, h)).then_some(())?;
@@ -780,7 +780,7 @@ mod tests {
                 image.draw(&Image::from_bgra(cw, ch, canvas.buf.clone()).expect("layer"), x * scale, y * scale);
             };
             let margin = margin();
-            let wall = draw_wallpaper(thumb, WallpaperFit::default(), scale).expect("wallpaper");
+            let wall = draw_wallpaper(thumb, super::super::tests::wallpaper(), scale).expect("wallpaper");
             let states = [(0, 0), (BUCKETS as u8, 0), (0, BUCKETS as u8)];
             for (index, buckets) in states.into_iter().enumerate() {
                 let x = 40 + i32::try_from(index).unwrap_or(0) * (w + GAP);

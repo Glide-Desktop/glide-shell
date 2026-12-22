@@ -29,6 +29,7 @@ mod force_quit;
 mod framed;
 mod gpu_log;
 mod grabs;
+mod hang;
 mod headset;
 mod identity;
 mod idle;
@@ -45,6 +46,7 @@ mod mirror;
 mod momentum;
 mod netbird;
 mod nm_agent;
+mod ocr;
 mod otp;
 mod overview;
 mod paint;
@@ -72,10 +74,12 @@ mod snapshot;
 mod sound;
 pub mod spawn;
 mod state;
+mod sun;
 mod super_keys;
 mod surface_fade;
 mod tiling;
 mod tray;
+mod wallpapers;
 mod wifi_scan;
 mod window;
 mod window_traits;
@@ -502,6 +506,7 @@ fn init_session_services(
     init_phone(event_loop);
     init_keychain(event_loop, state);
     init_cast(event_loop, state);
+    init_screen_share(event_loop, state);
     if !greeter::pam::available() {
         tracing::warn!("PAM is unavailable: the screen will not lock on idle, and a manual lock cannot be undone");
     }
@@ -643,6 +648,17 @@ fn init_cast(event_loop: &mut EventLoop<'static, GlideState>, state: &mut GlideS
     }
 }
 
+fn init_screen_share(event_loop: &mut EventLoop<'static, GlideState>, state: &mut GlideState) {
+    let (send, receiver) = sink::<screen_share::Update>("a screen sharing event");
+    if watch(event_loop, receiver, "the screen sharing channel", GlideState::handle_screen_share) {
+        state.session.share_report = Some(std::sync::Arc::new(send));
+    }
+    let (send, receiver) = sink::<recording::Finished>("a finished recording");
+    if watch(event_loop, receiver, "the recording channel", |state, finished| state.handle_recording(&finished)) {
+        state.session.recording_report = Some(std::sync::Arc::new(send));
+    }
+}
+
 fn init_disk_space(event_loop: &mut EventLoop<'static, GlideState>) {
     let (send, receiver) = sink::<disk_space::Low>("a low disk space warning");
     disk_space::start(send);
@@ -712,6 +728,7 @@ fn init_topbar_clock(event_loop: &mut EventLoop<'static, GlideState>, state: &mu
             reap_child_processes();
             let clock = state.refresh_topbar();
             let expired = state.notifications.tick();
+            state.tick_wallpaper();
             let night = state.tick_night_light();
             let appearance = state.tick_appearance_schedule();
             let plates = state.tick_icon_plates();

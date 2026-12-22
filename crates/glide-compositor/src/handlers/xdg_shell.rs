@@ -13,6 +13,7 @@ use smithay::{
         },
         wayland_server::{
             WEnum,
+            backend::ClientId,
             protocol::{wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
         },
     },
@@ -40,6 +41,12 @@ use crate::{
 impl XdgShellHandler for GlideState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.protocols.xdg_shell_state
+    }
+
+    fn client_pong(&mut self, client: smithay::wayland::shell::xdg::ShellClient) {
+        if let Ok(Some(client)) = client.with_data(|data| data.get::<ClientId>().cloned()) {
+            self.app_answered(&client);
+        }
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {

@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) fn wallpaper() -> Wallpaper<'static> {
+    Wallpaper { fit: WallpaperFit::default(), generation: 0, draw: &glide_paint::draw_wallpaper_into }
+}
+
 fn theme_with_duration(ms: u64) -> OverviewTheme {
     OverviewTheme { duration_ms: ms, ..OverviewTheme::default() }
 }
@@ -575,7 +579,7 @@ mod strip_stacking {
                 output_scale: 1,
                 painter: &painter,
                 icons: &mut icons,
-                wallpaper: WallpaperFit::default(),
+                wallpaper: wallpaper(),
                 lookup: |_: WindowId| None::<TileInfo>,
             },
         )
@@ -701,7 +705,7 @@ mod add_tile {
                 output_scale: 1,
                 painter: &painter,
                 icons: &mut icons,
-                wallpaper: WallpaperFit::default(),
+                wallpaper: wallpaper(),
                 lookup: |_: WindowId| None::<TileInfo>,
             },
         );
