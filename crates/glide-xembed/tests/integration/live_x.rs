@@ -148,7 +148,7 @@ fn an_embedded_icon_reaches_the_tray_and_takes_its_clicks() {
     });
     let tray = glide_tray::start_on(&daemon.address, sink).expect("the tray host starts");
 
-    let control = zbus::blocking::connection::Builder::address(daemon.address.as_str())
+    let control = glide_bus::connection::Builder::address(daemon.address.as_str())
         .expect("address")
         .build()
         .expect("control connection");

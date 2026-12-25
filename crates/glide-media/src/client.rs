@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use crate::art::ArtFetcher;
 use crate::model::{
@@ -83,11 +83,11 @@ fn seek_arguments(track: &Track, fraction: f32) -> Option<(ObjectPath<'static>, 
     Some((path, micros))
 }
 
-fn player_call<'a>(bus: &'a str, method: &'a str) -> zbus::Result<zbus::message::Builder<'a>> {
-    zbus::message::Message::method_call(OBJECT_PATH, method)?.destination(bus)?.interface(PLAYER_INTERFACE)
+fn player_call<'a>(bus: &'a str, method: &'a str) -> zbus::message::Builder<'a> {
+    zbus::message::Message::method_call(OBJECT_PATH, method).destination(bus).interface(PLAYER_INTERFACE)
 }
 
-fn deliver(connection: &zbus::blocking::Connection, method: &str, message: zbus::Result<zbus::message::Message>) {
+fn deliver(connection: &glide_bus::Connection, method: &str, message: zbus::Result<zbus::message::Message>) {
     match message {
         Ok(message) => {
             if let Err(err) = connection.send(&message) {
@@ -106,7 +106,7 @@ fn pausable(players: Vec<String>) -> Vec<String> {
     players.into_iter().filter(|bus| !is_relay_bus(bus)).collect()
 }
 
-fn playback_status(connection: &zbus::blocking::Connection, bus: &str) -> Playback {
+fn playback_status(connection: &glide_bus::Connection, bus: &str) -> Playback {
     connection
         .call_method(
             Some(bus),
@@ -116,18 +116,18 @@ fn playback_status(connection: &zbus::blocking::Connection, bus: &str) -> Playba
             &(PLAYER_INTERFACE, "PlaybackStatus"),
         )
         .ok()
-        .and_then(|reply| reply.body().deserialize::<OwnedValue>().ok())
+        .and_then(|reply| reply.body().deserialize::<OwnedVariant>().ok())
         .and_then(|value| String::try_from(value).ok())
         .map_or(Playback::Stopped, |status| Playback::from_wire(&status))
 }
 
-fn pause_all(connection: &zbus::blocking::Connection) {
+fn pause_all(connection: &glide_bus::Connection) {
     let statuses = pausable(list_players(connection)).into_iter().map(|bus| {
         let status = playback_status(connection, &bus);
         (bus, status)
     });
     for bus in playing(statuses) {
-        deliver(connection, "Pause", player_call(&bus, "Pause").and_then(|builder| builder.build(&())));
+        deliver(connection, "Pause", player_call(&bus, "Pause").build(&()));
     }
 }
 
@@ -144,9 +144,7 @@ fn command_bus<'a>(current: Option<&'a Track>, remembered: Option<&'a str>, requ
     }
 }
 
-fn perform(
-    connection: &zbus::blocking::Connection, current: Option<&Track>, remembered: Option<&str>, request: Request,
-) {
+fn perform(connection: &glide_bus::Connection, current: Option<&Track>, remembered: Option<&str>, request: Request) {
     if request == Request::PauseAll {
         pause_all(connection);
         return;
@@ -159,40 +157,36 @@ fn perform(
         Request::PauseAll | Request::Refresh | Request::Stop => {}
         Request::Command(command) => {
             let method = format!("{command:?}");
-            deliver(connection, &method, player_call(bus, &method).and_then(|builder| builder.build(&())));
+            deliver(connection, &method, player_call(bus, &method).build(&()));
         }
         Request::Seek(fraction) => {
             let Some(arguments) = current.and_then(|track| seek_arguments(track, fraction)) else {
                 return;
             };
-            deliver(
-                connection,
-                "SetPosition",
-                player_call(bus, "SetPosition").and_then(|builder| builder.build(&arguments)),
-            );
+            deliver(connection, "SetPosition", player_call(bus, "SetPosition").build(&arguments));
         }
         Request::SeekBy(offset) => {
-            deliver(connection, "Seek", player_call(bus, "Seek").and_then(|builder| builder.build(&(offset,))));
+            deliver(connection, "Seek", player_call(bus, "Seek").build(&(offset,)));
         }
     }
 }
 
-fn string_of(map: &HashMap<String, OwnedValue>, key: &str) -> String {
+fn string_of(map: &HashMap<String, OwnedVariant>, key: &str) -> String {
     map.get(key).and_then(|value| String::try_from(value.clone()).ok()).unwrap_or_default()
 }
 
-fn micros_of(map: &HashMap<String, OwnedValue>, key: &str) -> Option<Duration> {
+fn micros_of(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<Duration> {
     let micros = match &**map.get(key)? {
-        Value::I64(inner) => u64::try_from(*inner).ok()?,
-        Value::U64(inner) => *inner,
-        Value::I32(inner) => u64::try_from(*inner).ok()?,
-        Value::U32(inner) => u64::from(*inner),
+        Variant::I64(inner) => u64::try_from(*inner).ok()?,
+        Variant::U64(inner) => *inner,
+        Variant::I32(inner) => u64::try_from(*inner).ok()?,
+        Variant::U32(inner) => u64::from(*inner),
         _ => return None,
     };
     Some(Duration::from_micros(micros))
 }
 
-fn artists_of(map: &HashMap<String, OwnedValue>) -> String {
+fn artists_of(map: &HashMap<String, OwnedVariant>) -> String {
     let Some(value) = map.get("xesam:artist") else {
         return String::new();
     };
@@ -204,9 +198,9 @@ fn artists_of(map: &HashMap<String, OwnedValue>) -> String {
 
 const ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
 
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 
-fn properties(connection: &zbus::blocking::Connection, bus: &str, interface: &str) -> Option<Properties> {
+fn properties(connection: &glide_bus::Connection, bus: &str, interface: &str) -> Option<Properties> {
     connection
         .call_method(Some(bus), OBJECT_PATH, Some("org.freedesktop.DBus.Properties"), "GetAll", &(interface,))
         .ok()?
@@ -221,7 +215,7 @@ enum Reading {
     Unreachable,
 }
 
-fn read_track(connection: &zbus::blocking::Connection, bus: &str) -> Reading {
+fn read_track(connection: &glide_bus::Connection, bus: &str) -> Reading {
     let Some(player) = properties(connection, bus, PLAYER_INTERFACE) else {
         return Reading::Unreachable;
     };
@@ -263,7 +257,7 @@ fn already_described<'a>(last: Option<&'a Track>, bus: &str, described: Option<&
 }
 
 fn describe(
-    connection: &zbus::blocking::Connection, track: &mut Track, last: Option<&Track>, described: &mut Option<String>,
+    connection: &glide_bus::Connection, track: &mut Track, last: Option<&Track>, described: &mut Option<String>,
 ) {
     if let Some(last) = already_described(last, &track.bus, described.as_deref()) {
         track.identity.clone_from(&last.identity);
@@ -277,11 +271,9 @@ fn describe(
     }
 }
 
-fn list_players(connection: &zbus::blocking::Connection) -> Vec<String> {
-    let names = zbus::blocking::fdo::DBusProxy::new(connection)
-        .ok()
-        .and_then(|proxy| proxy.list_names().ok())
-        .unwrap_or_default();
+fn list_players(connection: &glide_bus::Connection) -> Vec<String> {
+    let names =
+        glide_bus::fdo::DBusProxy::new(connection).ok().and_then(|proxy| proxy.list_names().ok()).unwrap_or_default();
     names.into_iter().filter(|name| is_player_bus(name.as_str())).map(|name| name.as_str().to_string()).collect()
 }
 
@@ -293,7 +285,7 @@ fn select_track(tracks: impl IntoIterator<Item = Track>, preferred: Option<&str>
     })
 }
 
-fn choose(connection: &zbus::blocking::Connection, last: Option<&Track>) -> (Option<Track>, Vec<String>) {
+fn choose(connection: &glide_bus::Connection, last: Option<&Track>) -> (Option<Track>, Vec<String>) {
     let listed = list_players(connection);
     let tracks: Vec<Track> = listed
         .iter()
@@ -333,12 +325,12 @@ fn refresh_delay(since_published: Duration) -> Option<Duration> {
     REFRESH_SPACING.checked_sub(since_published).filter(|left| !left.is_zero())
 }
 
-fn watch_signals(connection: &zbus::blocking::Connection, requests: mpsc::Sender<Request>) -> anyhow::Result<()> {
-    let bus = zbus::blocking::fdo::DBusProxy::new(connection)?;
+fn watch_signals(connection: &glide_bus::Connection, requests: mpsc::Sender<Request>) -> anyhow::Result<()> {
+    let bus = glide_bus::fdo::DBusProxy::new(connection)?;
     for rule in SIGNAL_RULES {
         bus.add_match_rule(zbus::MatchRule::try_from(rule)?)?;
     }
-    let messages = zbus::blocking::MessageIterator::from(connection);
+    let messages = glide_bus::MessageIterator::from(connection);
     std::thread::Builder::new().name("glide-mpris-signals".to_string()).spawn(move || {
         for message in messages.map_while(Result::ok) {
             let signal = message.header().message_type() == zbus::message::Type::Signal;
@@ -351,7 +343,7 @@ fn watch_signals(connection: &zbus::blocking::Connection, requests: mpsc::Sender
 }
 
 pub fn start(sink: Sink) -> anyhow::Result<MediaHandle> {
-    let connection = zbus::blocking::connection::Builder::session()?.method_timeout(METHOD_TIMEOUT).build()?;
+    let connection = glide_bus::connection::Builder::session()?.method_timeout(METHOD_TIMEOUT).build()?;
     let (requests, inbox) = mpsc::channel();
     let hooked = watch_signals(&connection, requests.clone())
         .inspect_err(|err| tracing::info!("player signals are unavailable ({err}); players stay polled"))
@@ -365,7 +357,7 @@ pub fn start(sink: Sink) -> anyhow::Result<MediaHandle> {
 }
 
 struct Worker<'a> {
-    connection: &'a zbus::blocking::Connection,
+    connection: &'a glide_bus::Connection,
     sink: &'a Sink,
     art: ArtFetcher,
     last: Option<Track>,
@@ -377,7 +369,7 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn new(connection: &'a zbus::blocking::Connection, sink: &'a Sink, hooked: bool) -> Self {
+    fn new(connection: &'a glide_bus::Connection, sink: &'a Sink, hooked: bool) -> Self {
         Self {
             connection,
             sink,
@@ -596,16 +588,16 @@ mod tests {
         assert_eq!(command_bus(Some(&blind), Some("other"), Request::Command(Command::PlayPause)), Some("other"));
     }
 
-    fn empty_metadata() -> OwnedValue {
-        OwnedValue::try_from(Value::from(HashMap::<String, Value<'static>>::new())).expect("owned")
+    fn empty_metadata() -> OwnedVariant {
+        OwnedVariant::try_from(Variant::from(HashMap::<String, Variant<'static>>::new())).expect("owned")
     }
 
     #[test]
     fn capabilities_are_read_from_the_player_properties() {
         let player = HashMap::from([
             ("Metadata".to_string(), empty_metadata()),
-            ("CanSeek".to_string(), OwnedValue::from(true)),
-            ("CanControl".to_string(), OwnedValue::from(false)),
+            ("CanSeek".to_string(), OwnedVariant::from(true)),
+            ("CanControl".to_string(), OwnedVariant::from(false)),
         ]);
         let track = track_from("org.mpris.MediaPlayer2.io.bassi.Amberol", &player).expect("track");
         assert!(track.can_seek && !track.can_control);
@@ -693,18 +685,18 @@ mod tests {
         }
     }
 
-    fn map(key: &str, value: Value<'_>) -> HashMap<String, OwnedValue> {
-        HashMap::from([(key.to_string(), OwnedValue::try_from(value).expect("owned"))])
+    fn map(key: &str, value: Variant<'_>) -> HashMap<String, OwnedVariant> {
+        HashMap::from([(key.to_string(), OwnedVariant::try_from(value).expect("owned"))])
     }
 
     #[test]
     fn metadata_is_read_leniently() {
         let length = |value| micros_of(&map("mpris:length", value), "mpris:length");
-        assert_eq!(length(Value::I64(2_000_000)), Some(Duration::from_secs(2)));
-        assert_eq!(length(Value::U32(3_000_000)), Some(Duration::from_secs(3)));
-        assert_eq!(length(Value::I64(-5)), None, "negative never wraps");
-        assert_eq!(artists_of(&map("xesam:artist", Value::Str("Solo".into()))), "Solo");
-        assert_eq!(string_of(&map("xesam:title", Value::I32(7)), "xesam:title"), "");
+        assert_eq!(length(Variant::I64(2_000_000)), Some(Duration::from_secs(2)));
+        assert_eq!(length(Variant::U32(3_000_000)), Some(Duration::from_secs(3)));
+        assert_eq!(length(Variant::I64(-5)), None, "negative never wraps");
+        assert_eq!(artists_of(&map("xesam:artist", Variant::Str("Solo".into()))), "Solo");
+        assert_eq!(string_of(&map("xesam:title", Variant::I32(7)), "xesam:title"), "");
         assert_eq!(artists_of(&HashMap::new()), "");
     }
 }

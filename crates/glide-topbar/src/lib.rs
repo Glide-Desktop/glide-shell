@@ -350,6 +350,7 @@ pub enum TopbarAction {
     Polkit(crate::polkit::Control),
     Keychain(crate::keychain_prompt::Control),
     StopRecording,
+    StopSharing,
 }
 
 impl TopbarAction {
@@ -474,6 +475,7 @@ pub enum Slot {
     Polkit(crate::polkit::Control),
     Keychain(crate::keychain_prompt::Control),
     StopRecording,
+    StopSharing,
 }
 
 impl Slot {
@@ -505,6 +507,7 @@ impl Slot {
                 | Self::Phone
                 | Self::Passwords
                 | Self::StopRecording
+                | Self::StopSharing
         )
     }
 
@@ -751,6 +754,7 @@ impl Slot {
             Self::Polkit(control) => TopbarAction::Polkit(control),
             Self::Keychain(control) => TopbarAction::Keychain(control),
             Self::StopRecording => TopbarAction::StopRecording,
+            Self::StopSharing => TopbarAction::StopSharing,
         }
     }
 
@@ -758,6 +762,7 @@ impl Slot {
     pub const fn accessible_key(self) -> Option<Key> {
         match self {
             Self::StopRecording => Some(Key::TbScreenRecording),
+            Self::StopSharing => Some(Key::TbStopSharing),
             _ => None,
         }
     }
@@ -830,6 +835,7 @@ impl<K: PartialEq> Cache<K> {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent on/off states of the bar
 #[derive(Debug, Default)]
 pub struct Topbar {
     theme: TopbarTheme,
@@ -874,6 +880,8 @@ pub struct Topbar {
     recording_started: Option<Instant>,
     recording_anim: Anim,
     recording_last_sec: Option<u64>,
+    sharing: bool,
+    sharing_anim: Anim,
 
     rev: u64,
     layouts_rev: u64,
@@ -1236,7 +1244,8 @@ impl Topbar {
 
     #[must_use]
     pub fn next_wake(&self) -> Option<std::time::Instant> {
-        let mut wake = [self.indicators.next_wake(), self.qs_tip.next_wake()].into_iter().flatten().min();
+        let mut wake =
+            [self.indicators.next_wake(), self.qs_tip.next_wake(), self.island.next_bars()].into_iter().flatten().min();
         if let Some(started) = self.recording_started
             && !self.is_animating()
         {
@@ -1268,6 +1277,7 @@ impl Topbar {
             &self.profile_anim,
             &self.qs_height,
             &self.recording_anim,
+            &self.sharing_anim,
         ]
         .into_iter()
         .any(Anim::is_animating);
@@ -1275,7 +1285,8 @@ impl Topbar {
             || self.tile_anims.values().any(Anim::is_animating)
             || self.menu_births.values().any(Anim::is_animating);
         let qs_shown = self.shown_popup() == Some(OpenPopup::QuickSettings);
-        let detail = (qs_shown && self.qs_panel.is_animating()) || self.qs_meter_running() || self.qs_tip.is_animating();
+        let detail =
+            (qs_shown && self.qs_panel.is_animating()) || self.qs_meter_running() || self.qs_tip.is_animating();
         let extras = self.calendar.is_animating() || self.indicators.is_animating() || self.island.is_animating();
         let tray = self.tray_is_animating() || self.face_tip.is_animating();
         let sliding = self.slides.values().any(|slide| slide.is_animating(motion::t3()));
@@ -1354,6 +1365,7 @@ impl Topbar {
         self.closing_popup.is_some()
             || (self.unread == 0 && self.badge.reserved)
             || (self.recording_started.is_none() && self.indicators.recording_reserved)
+            || (!self.sharing && self.indicators.sharing_reserved)
     }
 
     pub fn set_pressed(&mut self, slot: Option<Slot>) -> bool {
@@ -1367,7 +1379,7 @@ impl Topbar {
         }
         if let Some(slot) = slot {
             self.press_layers.entry(slot).or_default().jump(1.0);
-            if slot == Slot::StopRecording && self.open_popup.is_some() {
+            if matches!(slot, Slot::StopRecording | Slot::StopSharing) && self.open_popup.is_some() {
                 self.close_popup();
             }
         }
@@ -1756,6 +1768,22 @@ impl Topbar {
         self.indicators.recording_reserved = self.recording_active();
         self.indicators.rev = self.indicators.rev.wrapping_add(1);
         self.touch();
+    }
+
+    pub fn set_sharing(&mut self, on: bool) {
+        if self.sharing == on {
+            return;
+        }
+        self.sharing = on;
+        let (level, curve) = if on { (1.0, E_OUT) } else { (0.0, E_IO) };
+        self.sharing_anim.retarget(level, motion::t2(), curve);
+        self.indicators.sharing_reserved = self.sharing_active();
+        self.indicators.rev = self.indicators.rev.wrapping_add(1);
+        self.touch();
+    }
+
+    pub(crate) fn sharing_active(&self) -> bool {
+        self.sharing || self.sharing_anim.value() > 0.0 || self.sharing_anim.is_animating()
     }
 
     #[must_use]
@@ -7257,6 +7285,24 @@ mod tests {
         bar.set_recording(None);
         assert!(!bar.is_recording());
         assert_eq!(bar.recording_elapsed(Instant::now()), None);
+    }
+
+    #[test]
+    fn a_shared_screen_shows_a_pill_that_stops_it() {
+        let mut bar = topbar_with(&["US", "UA"]);
+        assert_eq!(bar.slot_rect(Slot::StopSharing), None);
+        bar.set_sharing(true);
+        bar.layout_slots(&painter(), output());
+        assert!(bar.sharing);
+        let rect = bar.slot_rect(Slot::StopSharing).expect("sharing slot present");
+        assert_eq!(bar.action_at(centre(rect)), Some(TopbarAction::StopSharing));
+        bar.set_recording(Some(Instant::now()));
+        bar.layout_slots(&painter(), output());
+        let recording = bar.slot_rect(Slot::StopRecording).expect("recording slot present");
+        let sharing = bar.slot_rect(Slot::StopSharing).expect("both fit side by side");
+        assert!(!recording.overlaps(sharing));
+        bar.set_sharing(false);
+        assert!(!bar.sharing);
     }
 
     #[test]

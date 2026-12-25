@@ -789,13 +789,26 @@ pub fn save_dock_pins<'a>(items: impl IntoIterator<Item = &'a crate::dock::DockI
 }
 
 fn save_pins(pins: Vec<glide_config::pins::Pin>) {
-    let spawned = std::thread::Builder::new().name("glide-dock-pins".into()).spawn(move || {
+    save_in_order(move || {
         if let Err(err) = glide_config::pins::save(&pins) {
             tracing::error!("failed to save the dock pins: {err}");
         }
     });
-    if let Err(err) = spawned {
-        tracing::error!("the dock pins writer did not start: {err}");
+}
+
+pub(crate) fn save_in_order(job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (sender, jobs) = std::sync::mpsc::channel::<Job>();
+        let work = move || jobs.into_iter().for_each(|job| job());
+        if let Err(err) = std::thread::Builder::new().name("glide-settings-write".into()).spawn(work) {
+            tracing::error!("the settings writer did not start: {err}");
+        }
+        sender
+    });
+    if writer.send(Box::new(job)).is_err() {
+        tracing::error!("the settings writer is gone; a setting was not saved");
     }
 }
 
@@ -1155,16 +1168,13 @@ impl Config {
     }
 
     pub fn persist(values: glide_app::config::Values) {
-        let spawned = std::thread::Builder::new().name("glide-settings-write".to_string()).spawn(move || {
+        save_in_order(move || {
             let written = glide_app::config::Client::session()
                 .and_then(|client| client.set_many(glide_ipc::config::SHELL, &values));
             if let Err(err) = written {
                 tracing::warn!(keys = ?values.keys().collect::<Vec<_>>(), "could not save the settings: {err}");
             }
         });
-        if let Err(err) = spawned {
-            tracing::warn!("the settings writer did not start: {err}");
-        }
     }
 
     fn announce_problems(&self, state: &mut GlideState) {

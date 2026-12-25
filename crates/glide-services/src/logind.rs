@@ -3,10 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zbus::{
-    blocking::{Connection, MessageIterator, Proxy, fdo::DBusProxy},
-    zvariant::{OwnedFd, OwnedObjectPath},
-};
+use glide_bus::{Connection, MessageIterator, Proxy, fdo::DBusProxy};
+use zbus::{OwnedFd, OwnedObjectPath};
 
 const LOGIN1: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";

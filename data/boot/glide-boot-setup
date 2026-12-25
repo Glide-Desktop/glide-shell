@@ -43,6 +43,7 @@ if bootctl is-installed >/dev/null 2>&1; then
     for dir in "$(bootctl -p)" "$(bootctl -x)"; do
         for entry in "$dir"/loader/entries/*.conf; do
             [ -f "$entry" ] || continue
+            grep -q '^linux[[:space:]]' "$entry" || continue # Windows, memtest and the like
             line="$(sed -n 's/^options[[:space:]]\{1,\}//p' "$entry" | head -n1)"
             add="$(missing "$line")"
             [ -n "$add" ] || continue
@@ -61,7 +62,9 @@ if [ -f /etc/default/grub ] && command -v grub-mkconfig >/dev/null; then
     add="$(missing "${GRUB_CMDLINE_LINUX_DEFAULT:-}")"
     if [ -n "$add" ]; then
         if grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub; then
-            sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"${GRUB_CMDLINE_LINUX_DEFAULT:-}$add\"|" /etc/default/grub
+            # Appended inside the quotes that are there, so the value itself is never rewritten.
+            sed -i -e "s|^\(GRUB_CMDLINE_LINUX_DEFAULT=\)\([^\"' ]*\)[[:space:]]*\$|\1\"\2$add\"|" -e t \
+                -e "s|^\(GRUB_CMDLINE_LINUX_DEFAULT=\)\([\"']\)\(.*\)\2|\1\2\3$add\2|" /etc/default/grub
         else
             echo "GRUB_CMDLINE_LINUX_DEFAULT=\"${add# }\"" >> /etc/default/grub
         fi

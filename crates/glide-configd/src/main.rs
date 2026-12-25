@@ -37,7 +37,7 @@ fn main() -> ExitCode {
         }
     }
     let trusted = glide_configd::bus::trusted_next_to(std::env::current_exe().ok().as_deref());
-    let builder = match zbus::blocking::connection::Builder::session() {
+    let builder = match glide_bus::connection::Builder::session() {
         Ok(builder) => builder,
         Err(err) => {
             tracing::error!("no session bus: {err}");

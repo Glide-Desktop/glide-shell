@@ -499,6 +499,7 @@ impl LogStore {
                     params![to_drop],
                 )?;
                 removed_entries += u64::try_from(deleted).unwrap_or(0);
+                self.conn.execute_batch("VACUUM;")?;
             }
         }
 

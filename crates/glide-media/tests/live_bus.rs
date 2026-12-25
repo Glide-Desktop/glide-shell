@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 struct FakePlayer;
 
@@ -14,22 +14,27 @@ struct FakePlayer;
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl FakePlayer {
     #[zbus(property)]
-    fn metadata(&self) -> HashMap<String, OwnedValue> {
+    fn metadata(&self) -> HashMap<String, OwnedVariant> {
         let mut map = HashMap::new();
         map.insert(
             "mpris:trackid".to_string(),
-            OwnedValue::try_from(Value::ObjectPath(ObjectPath::try_from("/org/glide/track/1").expect("a valid path")))
-                .expect("value converts"),
+            OwnedVariant::try_from(Variant::ObjectPath(
+                ObjectPath::try_from("/org/glide/track/1").expect("a valid path"),
+            ))
+            .expect("value converts"),
         );
         map.insert(
             "xesam:title".to_string(),
-            OwnedValue::try_from(Value::Str("Pisnya".into())).expect("value converts"),
+            OwnedVariant::try_from(Variant::Str("Pisnya".into())).expect("value converts"),
         );
         map.insert(
             "xesam:artist".to_string(),
-            OwnedValue::try_from(Value::Array(vec!["Hor".to_string()].into())).expect("value converts"),
+            OwnedVariant::try_from(Variant::Array(vec!["Hor".to_string()].into())).expect("value converts"),
         );
-        map.insert("mpris:length".to_string(), OwnedValue::try_from(Value::I64(200_000_000)).expect("value converts"));
+        map.insert(
+            "mpris:length".to_string(),
+            OwnedVariant::try_from(Variant::I64(200_000_000)).expect("value converts"),
+        );
         map
     }
 
@@ -60,24 +65,19 @@ impl FakePlayer {
 }
 
 fn another_player_is_playing() -> bool {
-    let Ok(connection) = zbus::blocking::Connection::session() else {
+    let Ok(connection) = glide_bus::Connection::session() else {
         return false;
     };
-    let Ok(bus) = zbus::blocking::fdo::DBusProxy::new(&connection) else {
+    let Ok(bus) = glide_bus::fdo::DBusProxy::new(&connection) else {
         return false;
     };
     let Ok(names) = bus.list_names() else {
         return false;
     };
     names.iter().filter(|name| name.as_str().starts_with("org.mpris.MediaPlayer2.")).any(|name| {
-        zbus::blocking::Proxy::new(
-            &connection,
-            name.as_str(),
-            "/org/mpris/MediaPlayer2",
-            "org.mpris.MediaPlayer2.Player",
-        )
-        .and_then(|proxy| proxy.get_property::<String>("PlaybackStatus"))
-        .is_ok_and(|status| status == "Playing")
+        glide_bus::Proxy::new(&connection, name.as_str(), "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player")
+            .and_then(|proxy| proxy.get_property::<String>("PlaybackStatus"))
+            .is_ok_and(|status| status == "Playing")
     })
 }
 
@@ -86,7 +86,7 @@ fn session_bus_available() -> bool {
         eprintln!("a real media player is playing on this session bus and outranks the fake one");
         return false;
     }
-    zbus::blocking::Connection::session().is_ok()
+    glide_bus::Connection::session().is_ok()
 }
 
 fn wait_for_track(
@@ -126,7 +126,7 @@ fn a_player_that_appears_after_we_started_is_still_found() {
     std::thread::sleep(Duration::from_millis(200));
 
     let bus_name = format!("org.mpris.MediaPlayer2.glidelate{}", std::process::id());
-    let _player = zbus::blocking::connection::Builder::session()
+    let _player = glide_bus::connection::Builder::session()
         .expect("session bus")
         .name(bus_name.as_str())
         .expect("a free name")
@@ -147,7 +147,7 @@ fn a_player_on_the_bus_is_found_and_reported() {
     }
 
     let bus_name = format!("org.mpris.MediaPlayer2.glidetest{}", std::process::id());
-    let _player = zbus::blocking::connection::Builder::session()
+    let _player = glide_bus::connection::Builder::session()
         .expect("session bus")
         .name(bus_name.as_str())
         .expect("a free name")

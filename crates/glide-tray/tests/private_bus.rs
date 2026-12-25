@@ -9,9 +9,9 @@ use std::{
 
 use glide_tray::{Status, TrayEvent, TrayItem};
 use zbus::{
+    OwnedVariant,
     fdo::{RequestNameFlags, RequestNameReply},
     names::BusName,
-    zvariant::OwnedValue,
 };
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -122,8 +122,8 @@ fn private_bus() -> Option<Daemon> {
     Some(Daemon { child, address })
 }
 
-fn connect(daemon: &Daemon) -> zbus::blocking::Connection {
-    zbus::blocking::connection::Builder::address(daemon.address.as_str())
+fn connect(daemon: &Daemon) -> glide_bus::Connection {
+    glide_bus::connection::Builder::address(daemon.address.as_str())
         .expect("a bus address")
         .build()
         .expect("private bus")
@@ -166,11 +166,11 @@ fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-fn owned(dbus: &zbus::blocking::fdo::DBusProxy<'_>, name: &str) -> bool {
+fn owned(dbus: &glide_bus::fdo::DBusProxy<'_>, name: &str) -> bool {
     dbus.name_has_owner(BusName::try_from(name).expect("valid name")).unwrap_or(false)
 }
 
-fn watcher_property(observer: &zbus::blocking::Connection, name: &str) -> Option<OwnedValue> {
+fn watcher_property(observer: &glide_bus::Connection, name: &str) -> Option<OwnedVariant> {
     observer
         .call_method(
             Some(glide_tray::WATCHER_NAME),
@@ -179,26 +179,24 @@ fn watcher_property(observer: &zbus::blocking::Connection, name: &str) -> Option
             "Get",
             &(glide_tray::WATCHER_INTERFACE, name),
         )
-        .and_then(|reply| reply.body().deserialize::<OwnedValue>())
+        .and_then(|reply| reply.body().deserialize::<OwnedVariant>())
         .ok()
 }
 
-fn registered_items(observer: &zbus::blocking::Connection) -> Vec<String> {
+fn registered_items(observer: &glide_bus::Connection) -> Vec<String> {
     watcher_property(observer, "RegisteredStatusNotifierItems")
         .and_then(|value| Vec::<String>::try_from(value).ok())
         .expect("the watcher lists its items")
 }
 
-fn announcements(observer: &zbus::blocking::Connection) -> mpsc::Receiver<String> {
+fn announcements(observer: &glide_bus::Connection) -> mpsc::Receiver<String> {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(glide_tray::WATCHER_INTERFACE)
-        .expect("interface")
         .member("StatusNotifierItemRegistered")
-        .expect("member")
-        .build();
-    let messages =
-        zbus::blocking::MessageIterator::for_match_rule(rule, observer, None).expect("the signal subscription");
+        .build()
+        .expect("the match rule");
+    let messages = glide_bus::MessageIterator::for_match_rule(rule, observer, None).expect("the signal subscription");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for message in messages.flatten() {
@@ -212,13 +210,13 @@ fn announcements(observer: &zbus::blocking::Connection) -> mpsc::Receiver<String
     rx
 }
 
-fn host_registered(observer: &zbus::blocking::Connection) -> bool {
+fn host_registered(observer: &glide_bus::Connection) -> bool {
     watcher_property(observer, "IsStatusNotifierHostRegistered")
         .and_then(|value| bool::try_from(value).ok())
         .expect("the watcher reports whether a host exists")
 }
 
-fn register(app: &zbus::blocking::Connection, service: &str) {
+fn register(app: &glide_bus::Connection, service: &str) {
     app.call_method(
         Some(glide_tray::WATCHER_NAME),
         glide_tray::WATCHER_PATH,
@@ -229,7 +227,7 @@ fn register(app: &zbus::blocking::Connection, service: &str) {
     .expect("registration accepted");
 }
 
-fn serve_item(app: &zbus::blocking::Connection, status: &Arc<Mutex<String>>, log: &Log, pixmap: (i32, i32)) {
+fn serve_item(app: &glide_bus::Connection, status: &Arc<Mutex<String>>, log: &Log, pixmap: (i32, i32)) {
     app.object_server()
         .at("/StatusNotifierItem", FakeItem { status: status.clone(), log: log.clone(), pixmap })
         .expect("served item");
@@ -245,7 +243,7 @@ fn an_item_registered_by_path_is_watched_activated_refreshed_and_dropped() {
     let tray = start_tray(&daemon);
 
     let observer = connect(&daemon);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&observer).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&observer).expect("bus proxy");
     wait_until("the watcher name", || owned(&dbus, glide_tray::WATCHER_NAME));
     assert!(host_registered(&observer), "the tray is the watcher's host");
 
@@ -284,7 +282,7 @@ fn an_item_without_activate_asks_for_its_menu_and_an_unexported_one_is_removed()
     let Some(daemon) = private_bus() else { return };
     let tray = start_tray(&daemon);
     let observer = connect(&daemon);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&observer).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&observer).expect("bus proxy");
     wait_until("the watcher name", || owned(&dbus, glide_tray::WATCHER_NAME));
 
     let app = connect(&daemon);
@@ -311,7 +309,7 @@ fn losing_the_bus_reports_that_the_tray_stopped() {
     let Some(mut daemon) = private_bus() else { return };
     let tray = start_tray(&daemon);
     let observer = connect(&daemon);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&observer).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&observer).expect("bus proxy");
     wait_until("the watcher name", || owned(&dbus, glide_tray::WATCHER_NAME));
     let _ = daemon.child.kill();
     let _ = daemon.child.wait();
@@ -331,7 +329,7 @@ fn a_registration_naming_a_bus_nobody_owns_leaves_no_ghost_in_the_watcher() {
     let Some(daemon) = private_bus() else { return };
     let tray = start_tray(&daemon);
     let observer = connect(&daemon);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&observer).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&observer).expect("bus proxy");
     wait_until("the watcher name", || owned(&dbus, glide_tray::WATCHER_NAME));
 
     let announced = announcements(&observer);
@@ -360,7 +358,7 @@ fn an_item_that_exports_its_object_after_registering_appears_without_another_sig
     let Some(daemon) = private_bus() else { return };
     let tray = start_tray(&daemon);
     let observer = connect(&daemon);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&observer).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&observer).expect("bus proxy");
     wait_until("the watcher name", || owned(&dbus, glide_tray::WATCHER_NAME));
 
     let app = connect(&daemon);
@@ -382,7 +380,7 @@ fn oversized_pixmaps_are_dropped_while_the_rest_of_the_item_survives() {
     let Some(daemon) = private_bus() else { return };
     let tray = start_tray(&daemon);
     let observer = connect(&daemon);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&observer).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&observer).expect("bus proxy");
     wait_until("the watcher name", || owned(&dbus, glide_tray::WATCHER_NAME));
 
     let over = glide_tray::MAX_PIXMAP_SIDE + 1;
@@ -405,7 +403,7 @@ fn stopping_the_tray_releases_the_watcher_so_another_tray_can_take_over_and_it_c
     let Some(daemon) = private_bus() else { return };
     let tray = start_tray(&daemon);
     let observer = connect(&daemon);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&observer).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&observer).expect("bus proxy");
     wait_until("the watcher name", || owned(&dbus, glide_tray::WATCHER_NAME));
     let watcher_owner = dbus
         .get_name_owner(BusName::try_from(glide_tray::WATCHER_NAME).expect("valid name"))
@@ -429,7 +427,7 @@ fn stopping_the_tray_releases_the_watcher_so_another_tray_can_take_over_and_it_c
 
     let rival = connect(&daemon);
     let reply = rival
-        .request_name_with_flags(glide_tray::WATCHER_NAME, RequestNameFlags::DoNotQueue.into())
+        .request_name_with_flags(glide_tray::WATCHER_NAME, RequestNameFlags::DO_NOT_QUEUE)
         .expect("the name request is answered");
     assert!(matches!(reply, RequestNameReply::PrimaryOwner), "another tray takes the watcher name");
     rival.release_name(glide_tray::WATCHER_NAME).expect("released");
@@ -458,7 +456,7 @@ fn stopping_a_tray_that_only_joined_another_watcher_leaves_that_watcher_alone() 
 
     let tray = start_tray(&daemon);
     let observer = connect(&daemon);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&observer).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&observer).expect("bus proxy");
     wait_until("the host registration", || hosts.lock().expect("hosts").contains(&host_name()));
     let owner = dbus.get_name_owner(BusName::try_from(glide_tray::WATCHER_NAME).expect("valid name"));
     assert_eq!(owner.expect("still owned").to_string(), rival_unique);

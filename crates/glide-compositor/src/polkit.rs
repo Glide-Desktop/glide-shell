@@ -451,6 +451,8 @@ impl crate::GlideState {
         }
         self.cancel_power_dialog();
         self.power_dialog = None;
+        self.cancel_share_picker();
+        self.session.share_picker = None;
         if self.shot_active() {
             self.cancel_shot();
         }

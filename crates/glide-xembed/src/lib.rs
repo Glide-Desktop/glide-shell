@@ -13,8 +13,8 @@ const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(30);
 
 fn reregister_on_new_watcher(registered: tray::Registered) -> anyhow::Result<()> {
-    let connection = zbus::blocking::Connection::session()?;
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&connection)?;
+    let connection = glide_bus::Connection::session()?;
+    let dbus = glide_bus::fdo::DBusProxy::new(&connection)?;
     let changes = dbus.receive_name_owner_changed_with_args(&[(0, sni::WATCHER)])?;
     std::thread::Builder::new().name("glide-xembed-watcher".into()).spawn(move || {
         for change in changes {
@@ -38,7 +38,7 @@ fn reregister_on_new_watcher(registered: tray::Registered) -> anyhow::Result<()>
 pub fn serve() -> anyhow::Result<()> {
     let registered: tray::Registered = Arc::new(Mutex::new(Vec::new()));
     reregister_on_new_watcher(Arc::clone(&registered))?;
-    let control = zbus::blocking::Connection::session()?;
+    let control = glide_bus::Connection::session()?;
     let mut wait = FIRST_RETRY;
     loop {
         match tray::Host::connect(None, None, control.clone(), Arc::clone(&registered)) {

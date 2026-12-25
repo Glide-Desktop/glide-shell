@@ -47,6 +47,7 @@ pub fn decide(
     match permissions.remembered(access, &Attested::Program(program.clone()).key()) {
         Some(true) => Decision::Allow,
         Some(false) => Decision::Deny,
+        None if access == Access::Clipboard => Decision::Allow,
         None => Decision::Ask,
     }
 }
@@ -195,14 +196,11 @@ fn prompt_for(program: &str, accesses: &[Access], presented: crate::identity::Pr
 }
 
 fn save(permissions: Permissions) {
-    let spawned = std::thread::Builder::new().name("glide-permissions".into()).spawn(move || {
+    crate::config::save_in_order(move || {
         if let Err(err) = Permissions::update(|stored| *stored = permissions) {
             tracing::warn!(%err, "could not save the permissions; the answer lasts until logout");
         }
     });
-    if let Err(err) = spawned {
-        tracing::warn!(%err, "could not start the permissions writer");
-    }
 }
 
 impl GlideState {
@@ -296,29 +294,38 @@ mod tests {
         let permissions = Permissions::default();
         assert_eq!(decide_for(Access::Input, "/usr/bin/fcitx5", &permissions), Decision::Allow);
         assert_eq!(decide_for(Access::Input, "/usr/lib/ibus/ibus-engine-simple", &permissions), Decision::Allow);
-        assert_eq!(decide_for(Access::Clipboard, "/usr/bin/fcitx5", &permissions), Decision::Ask);
+        assert_eq!(decide_for(Access::Screen, "/usr/bin/fcitx5", &permissions), Decision::Ask);
         assert_eq!(decide_for(Access::Input, "/home/me/.local/bin/fcitx5", &permissions), Decision::Ask);
     }
 
     #[test]
     fn a_remembered_answer_decides_and_an_unknown_program_is_asked() {
         let mut permissions = Permissions::default();
-        permissions.remember(Access::Clipboard, "/usr/bin/cliphist", true);
+        permissions.remember(Access::Screen, "/usr/bin/grim", true);
         permissions.remember(Access::Input, "/usr/bin/wtype", false);
-        assert_eq!(decide_for(Access::Clipboard, "/usr/bin/cliphist", &permissions), Decision::Allow);
+        assert_eq!(decide_for(Access::Screen, "/usr/bin/grim", &permissions), Decision::Allow);
         assert_eq!(decide_for(Access::Input, "/usr/bin/wtype", &permissions), Decision::Deny);
-        assert_eq!(decide_for(Access::Clipboard, "/usr/bin/wl-paste", &permissions), Decision::Ask);
+        assert_eq!(decide_for(Access::Screen, "/usr/bin/wf-recorder", &permissions), Decision::Ask);
+    }
+
+    #[test]
+    fn the_clipboard_is_open_to_host_programs_until_refused() {
+        let mut permissions = Permissions::default();
+        assert_eq!(decide_for(Access::Clipboard, "/usr/bin/wl-paste", &permissions), Decision::Allow);
+        assert_eq!(decide_for(Access::Input, "/usr/bin/wl-paste", &permissions), Decision::Ask);
+        permissions.remember(Access::Clipboard, "/usr/bin/wl-paste", false);
+        assert_eq!(decide_for(Access::Clipboard, "/usr/bin/wl-paste", &permissions), Decision::Deny);
     }
 
     #[test]
     fn a_program_is_asked_once_per_session_however_often_it_binds() {
         let gate = Gate::new(Permissions::default(), None);
-        let paste = program("/usr/bin/wl-paste");
+        let grim = program("/usr/bin/grim");
         for _ in 0..3 {
-            assert!(!gate.decide_and_ask(Access::Clipboard, Some(&paste)));
+            assert!(!gate.decide_and_ask(Access::Screen, Some(&grim)));
         }
-        assert_eq!(gate.take_asks(), vec![(Access::Clipboard, "/usr/bin/wl-paste".to_string())]);
-        assert!(!gate.decide_and_ask(Access::Clipboard, Some(&paste)));
+        assert_eq!(gate.take_asks(), vec![(Access::Screen, "/usr/bin/grim".to_string())]);
+        assert!(!gate.decide_and_ask(Access::Screen, Some(&grim)));
         assert!(gate.take_asks().is_empty());
     }
 

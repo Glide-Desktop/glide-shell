@@ -77,7 +77,6 @@ package_glide-shell() {
         'tesseract-data-eng: English text in screenshots'
         'tesseract-data-ukr: Ukrainian text in screenshots'
         'intel-media-driver: hardware video encoding for screen mirroring on Intel graphics'
-        'libva-mesa-driver: hardware video encoding for screen mirroring on AMD graphics'
     )
     backup=(etc/pam.d/glide-lock)
     install=glide-shell.install

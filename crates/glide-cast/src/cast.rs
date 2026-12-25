@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use crate::abort::Abort;
 use crate::formats::{self, AudioSupport, Mode};
@@ -562,7 +562,7 @@ mod tests {
 
     fn display(name: &str) -> Peer {
         Peer {
-            path: zbus::zvariant::OwnedObjectPath::try_from(format!("/peer/{name}")).unwrap(),
+            path: zbus::OwnedObjectPath::try_from(format!("/peer/{name}")).unwrap(),
             name: name.into(),
             address: "aa:bb:cc:dd:ee:ff".into(),
             strength: 50,

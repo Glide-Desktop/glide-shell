@@ -38,6 +38,7 @@ const BTN_MIDDLE: u32 = 0x112;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyAction {
     PickerCancel,
+    SharePicker(crate::share_ui::ShareKey),
     Quit,
     VtSwitch(i32),
     SwitchWorkspace(usize),
@@ -973,7 +974,7 @@ impl GlideState {
     }
 
     fn can_handle_shell_gesture(&self) -> bool {
-        if self.screen_locked() || self.shot_active() {
+        if self.screen_locked() || self.shot_active() || self.share_picker_active() {
             return false;
         }
         if let Some(pointer) = self.seat.get_pointer()
@@ -1735,6 +1736,7 @@ impl GlideState {
         let dock_keys = self.dock.keyboard_active();
         let power_open = self.power_dialog_open();
         let picker_open = self.picker_active();
+        let share_open = self.share_picker_active();
         let shot_open = self.shot_active();
         let shot_typing = self.shot_typing();
         let shot_editing = self.shot_editing();
@@ -1829,6 +1831,12 @@ impl GlideState {
                         }))
                     } else if picker_open {
                         Some(picker_shortcut(syms, sym))
+                    } else if share_open {
+                        Some(
+                            vt_switch_shortcut(syms, sym)
+                                .or_else(|| crate::share_ui::shortcut(modifiers, syms, sym).map(KeyAction::SharePicker))
+                                .unwrap_or(KeyAction::None),
+                        )
                     } else if power_open {
                         Some(power_dialog_shortcut(modifiers, syms, sym))
                     } else if switcher_open {
@@ -1856,7 +1864,7 @@ impl GlideState {
 
                     let action = if shortcuts_inhibited && restores_shortcuts(modifiers, &binding_syms, keysym) {
                         Some(KeyAction::RestoreShortcuts)
-                    } else if (exclusive || shortcuts_inhibited) && !power_open {
+                    } else if (exclusive || shortcuts_inhibited) && !power_open && !share_open {
                         let power_key = is_power_key(&binding_syms, keysym);
                         action.filter(|action| survives_inhibit(action, power_key))
                     } else {
@@ -1902,7 +1910,7 @@ impl GlideState {
                 && !handoff_blocking
                 && !shortcuts_inhibited
                 && !exclusive
-                && !(shot_open || picker_open || power_open)
+                && !(shot_open || picker_open || share_open || power_open)
                 && !polkit_open
                 && !keychain_open
             {
@@ -2080,6 +2088,7 @@ impl GlideState {
             KeyAction::PowerActivate => self.activate_power_dialog(),
             KeyAction::PowerCancel => self.cancel_power_dialog(),
             KeyAction::PickerCancel => self.cancel_picker(),
+            KeyAction::SharePicker(key) => self.share_picker_key(key),
             KeyAction::ToggleOverview => {
                 if self.layout.overview_active() {
                     self.begin_close_overview(None);
@@ -2155,7 +2164,7 @@ impl GlideState {
                 }
             }
             KeyAction::ScreenShare => {
-                self.open_shot_with_kind(None, Some(glide_shot::model::CaptureKind::Share));
+                self.open_share_picker();
             }
             KeyAction::Shot(key) => self.shot_key(key),
             KeyAction::TopbarClosePopup => {
@@ -2467,7 +2476,7 @@ impl GlideState {
             self.clear_shell_hover();
             return None;
         }
-        if self.picker_motion(pos) || self.power_dialog_motion(pos) {
+        if self.picker_motion(pos) || self.share_picker_motion(pos) || self.power_dialog_motion(pos) {
             self.clear_shell_hover();
             return None;
         }
@@ -2813,7 +2822,7 @@ impl GlideState {
         if self.shot_preview_button(pos, button) {
             return true;
         }
-        if self.picker_button(pos) || self.power_dialog_button(pos) {
+        if self.picker_button(pos) || self.share_picker_button(pos, button) || self.power_dialog_button(pos) {
             return true;
         }
         if self.switcher_button(pos) {
@@ -3406,6 +3415,10 @@ impl GlideState {
 
     pub(crate) fn route_scroll(&mut self, scroll: &Scroll) -> bool {
         if self.greeter.is_some() || self.shot_active() || self.picker_active() {
+            return false;
+        }
+        if self.share_picker_active() {
+            self.share_picker_scroll(scroll.delta());
             return false;
         }
         if let Some(coasts) = self.topbar_scroll(scroll) {

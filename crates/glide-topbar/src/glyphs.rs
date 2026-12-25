@@ -27,6 +27,7 @@ pub(super) enum Glyph {
     Headphones,
     Phone,
     StopRecording,
+    ShareScreen,
 }
 
 const SPEAKER: &str = "<path d=\"M3 6.6h2.6L9 3.6v10.8L5.6 11.4H3z\"/>";
@@ -35,7 +36,7 @@ const FAR_WAVE: &str = "<path d=\"M13.8 4.6a6.4 6.4 0 010 9\"/>";
 
 impl Glyph {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 23] = [
+    pub(super) const ALL: [Self; 24] = [
         Self::Bell,
         Self::Quiet,
         Self::Play,
@@ -59,6 +60,7 @@ impl Glyph {
         Self::Headphones,
         Self::Phone,
         Self::StopRecording,
+        Self::ShareScreen,
     ];
 
     fn body(self) -> String {
@@ -95,6 +97,9 @@ impl Glyph {
             Self::Phone => {
                 "<rect x=\"4\" y=\"1.8\" width=\"8\" height=\"12.4\" rx=\"1.8\"/><path d=\"M6.8 3.8h2.4M6.7 12h2.6\"/>"
             }
+            Self::ShareScreen => {
+                "<rect x=\"1.8\" y=\"2.5\" width=\"12.4\" height=\"8.8\" rx=\"1.6\"/><path d=\"M5.2 14h5.6M8 9V5M6.2 6.6L8 4.8l1.8 1.8\"/>"
+            }
             Self::StopRecording => {
                 "<path d=\"M8 1.5A6.5 6.5 0 1 1 7.999 1.5ZM8 3A5 5 0 1 0 8.001 3ZM6.5 5.5h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1Z\"/>"
             }
@@ -119,7 +124,7 @@ impl Glyph {
             Self::SpeakerSilent | Self::SpeakerLow | Self::SpeakerHigh | Self::SpeakerMuted | Self::Bluetooth => {
                 Some("1.4")
             }
-            Self::Moon | Self::Cup | Self::Search | Self::Shield | Self::Headphones => Some("1.5"),
+            Self::Moon | Self::Cup | Self::Search | Self::Shield | Self::Headphones | Self::ShareScreen => Some("1.5"),
             Self::Phone => Some("1.65"),
         }
     }
@@ -165,6 +170,7 @@ impl Glyph {
             Self::Headphones => "audio-headphones",
             Self::Phone => "phone",
             Self::StopRecording => "media-playback-stop",
+            Self::ShareScreen => "screen-shared",
         }
     }
 }
@@ -174,7 +180,9 @@ const fn centred(rect: LocalRect, side: i32) -> (i32, i32) {
 }
 
 pub(super) fn glyph(c: &mut Canvas<'_>, glyph: Glyph, side: i32, rect: LocalRect, colour: Color) {
-    if glyph == Glyph::Phone || glyph == Glyph::StopRecording || !themed(c, glyph.theme_name(), side, rect, colour) {
+    if matches!(glyph, Glyph::Phone | Glyph::StopRecording | Glyph::ShareScreen)
+        || !themed(c, glyph.theme_name(), side, rect, colour)
+    {
         svg_glyph(c, &glyph.svg(), side, rect, colour);
     }
 }

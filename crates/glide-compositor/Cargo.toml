@@ -16,6 +16,7 @@ path = "src/main.rs"
 profile-with-tracy = ["profiling/profile-with-tracy", "dep:tracy-client"]
 
 [dependencies]
+glide-bus.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 bitflags.workspace = true
@@ -27,7 +28,7 @@ serde_json.workspace = true
 toml.workspace = true
 toml_edit = "0.25"
 libc = "0.2"
-rqrr = "0.10"
+rqrr = "0.11"
 glide-appmenu.workspace = true
 glide-cast = { path = "../glide-cast" }
 glide-config.workspace = true
@@ -45,6 +46,7 @@ glide-overlays = { path = "../glide-overlays" }
 glide-paint.workspace = true
 glide-services = { path = "../glide-services" }
 glide-shell = { path = "../glide-shell" }
+glide-share = { path = "../glide-share" }
 glide-shot = { path = "../glide-shot" }
 glide-system = { path = "../glide-system" }
 glide-theme.workspace = true
@@ -55,7 +57,7 @@ profiling = "1.0.18"
 wayland-backend = "0.3"
 wayland-scanner = "0.31"
 wayland-server = "0.31"
-tracy-client = { version = "0.18.4", optional = true }
+tracy-client = { version = "0.19", optional = true }
 zbus.workspace = true
 zeroize = "1"
 libdisplay-info = "0.4"
@@ -77,4 +79,4 @@ features = [
 
 [dev-dependencies]
 glide-services = { path = "../glide-services", features = ["test-bus"] }
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }

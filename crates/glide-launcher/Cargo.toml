@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+glide-bus.workspace = true
 glide-config.workspace = true
 glide-netbird.workspace = true
 glide-paint.workspace = true

@@ -1,9 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
-use zbus::{
-    blocking::{Connection, Proxy, connection::Builder},
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
-};
+use glide_bus::{Connection, Proxy, connection::Builder};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::oneshot;
 
@@ -38,7 +36,7 @@ enum AgentError {
     NotAuthorized(String),
 }
 
-type Identity = (String, HashMap<String, OwnedValue>);
+type Identity = (String, HashMap<String, OwnedVariant>);
 
 fn uid_of(identity: &Identity) -> Option<u32> {
     let (kind, fields) = identity;
@@ -154,7 +152,7 @@ fn register(connection: &Connection) -> zbus::Result<()> {
             "this user has no logind session to register the polkit agent for; password prompts will not appear".into(),
         ));
     };
-    let subject = ("unix-session", HashMap::from([("session-id", Value::from(id.as_str()))]));
+    let subject = ("unix-session", HashMap::from([("session-id", Variant::from(id.as_str()))]));
     let authority = Proxy::new(connection, AUTHORITY, AUTHORITY_PATH, "org.freedesktop.PolicyKit1.Authority")?;
     authority
         .call_method("RegisterAuthenticationAgent", &(subject, locale(), AGENT_PATH))
@@ -182,7 +180,7 @@ mod tests {
 
     fn identity(kind: &str, uid: u32) -> Identity {
         let key = if kind == "unix-user" { "uid" } else { "gid" };
-        (kind.into(), HashMap::from([(key.to_string(), OwnedValue::from(uid))]))
+        (kind.into(), HashMap::from([(key.to_string(), OwnedVariant::from(uid))]))
     }
 
     #[test]

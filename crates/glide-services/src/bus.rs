@@ -13,19 +13,17 @@ fn appeared(message: &zbus::Message, service: &str) -> bool {
             .is_ok_and(|(name, _, owner)| name == service && !owner.is_empty())
 }
 
-fn owner_changes(
-    connection: &zbus::blocking::Connection, service: &str,
-) -> zbus::Result<zbus::blocking::MessageIterator> {
+fn owner_changes(connection: &glide_bus::Connection, service: &str) -> zbus::Result<glide_bus::MessageIterator> {
     let rule = format!(
         "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',\
          arg0='{service}'"
     );
-    zbus::blocking::MessageIterator::for_match_rule(rule.as_str(), connection, None)
+    glide_bus::MessageIterator::for_match_rule(rule.as_str(), connection, None)
 }
 
 pub fn keep_registered(
-    connection: zbus::blocking::Connection, service: &'static str, thread: &str,
-    register: fn(&zbus::blocking::Connection) -> zbus::Result<()>,
+    connection: glide_bus::Connection, service: &'static str, thread: &str,
+    register: fn(&glide_bus::Connection) -> zbus::Result<()>,
 ) -> anyhow::Result<()> {
     let messages = owner_changes(&connection, service)?;
     std::thread::Builder::new().name(thread.into()).spawn(move || {
@@ -81,9 +79,7 @@ mod tests {
     fn only_the_bus_can_announce_a_service_owner() {
         let signal = |sender: &str, interface: &str| {
             zbus::Message::signal("/org/freedesktop/DBus", interface, "NameOwnerChanged")
-                .unwrap()
                 .sender(sender)
-                .unwrap()
                 .build(&("org.example.Service", "", ":1.7"))
                 .unwrap()
         };
@@ -96,7 +92,7 @@ mod tests {
 
     static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-    fn refused_by_a_missing_service(connection: &zbus::blocking::Connection) -> zbus::Result<()> {
+    fn refused_by_a_missing_service(connection: &glide_bus::Connection) -> zbus::Result<()> {
         if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 200 {
             return Ok(());
         }

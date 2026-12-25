@@ -17,10 +17,9 @@ pub enum CaptureKind {
     #[default]
     Screenshot,
     Record,
-    Share,
 }
 
-pub const KINDS: [CaptureKind; 3] = [CaptureKind::Screenshot, CaptureKind::Record, CaptureKind::Share];
+pub const KINDS: [CaptureKind; 2] = [CaptureKind::Screenshot, CaptureKind::Record];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -219,15 +218,6 @@ pub struct RecordRequest {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ShareRequest {
-    pub mode: Mode,
-    pub target: Area,
-    pub windows: Vec<usize>,
-    pub filter_desktop: bool,
-    pub cursor: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Nothing,
     Redraw,
@@ -236,7 +226,6 @@ pub enum Outcome {
     Save,
     Window(usize),
     Record(RecordRequest),
-    Share(ShareRequest),
 }
 
 #[allow(clippy::struct_excessive_bools)] // Independent capture options and editor flags
@@ -270,13 +259,9 @@ impl Shot {
     #[must_use]
     pub fn new(bounds: Size<f64, Logical>, windows: Vec<Area>, memory: &Memory) -> Self {
         let selection = memory.selection.filter(|area| fits(*area, bounds));
-        let mut mode = memory.mode;
-        if memory.kind == CaptureKind::Share && mode == Mode::Area {
-            mode = Mode::Window;
-        }
         Self {
             kind: memory.kind,
-            mode,
+            mode: memory.mode,
             stage: Stage::Choose,
             bounds,
             selection,
@@ -327,9 +312,6 @@ impl Shot {
             return false;
         }
         self.kind = kind;
-        if self.kind == CaptureKind::Share && self.mode == Mode::Area {
-            self.mode = Mode::Window;
-        }
         true
     }
 
@@ -344,9 +326,7 @@ impl Shot {
     pub fn toggle_filter_windows(&mut self) {
         self.filter_windows = !self.filter_windows;
         let window_hoverable = self.mode == Mode::Window
-            || (self.mode == Mode::Screen
-                && self.filter_windows
-                && (self.kind == CaptureKind::Share || self.kind == CaptureKind::Record));
+            || (self.mode == Mode::Screen && self.filter_windows && self.kind == CaptureKind::Record);
         if !window_hoverable {
             self.hovered = None;
         } else if !self.over_bar(self.pointer) {
@@ -385,19 +365,7 @@ impl Shot {
     pub fn target(&self) -> Option<Area> {
         match self.mode {
             Mode::Area => self.selection,
-            Mode::Window => {
-                if self.kind == CaptureKind::Share && !self.selected_windows.is_empty() {
-                    let rects: Vec<Pos> = self
-                        .selected_windows
-                        .iter()
-                        .filter_map(|&i| self.windows.get(i))
-                        .flat_map(|w| [w.loc, Point::from((w.loc.x + w.size.w, w.loc.y + w.size.h))])
-                        .collect();
-                    span(&rects)
-                } else {
-                    self.window.or(self.hovered).and_then(|index| self.windows.get(index).copied())
-                }
-            }
+            Mode::Window => self.window.or(self.hovered).and_then(|index| self.windows.get(index).copied()),
             Mode::Screen => Some(self.full()),
         }
     }
@@ -426,13 +394,6 @@ impl Shot {
 
     #[must_use]
     pub fn can_capture(&self) -> bool {
-        if self.kind == CaptureKind::Share {
-            return match self.mode {
-                Mode::Window => !self.selected_windows.is_empty() || self.hovered.is_some() || !self.windows.is_empty(),
-                Mode::Screen => true,
-                Mode::Area => false,
-            };
-        }
         self.target().is_some_and(|area| area.size.w >= MIN_SIDE && area.size.h >= MIN_SIDE)
     }
 
@@ -450,15 +411,10 @@ impl Shot {
         if self.editing() || self.selecting() || self.mode == mode {
             return false;
         }
-        if self.kind == CaptureKind::Share && mode == Mode::Area {
-            return false;
-        }
         self.mode = mode;
         self.gesture = None;
         let window_hoverable = self.mode == Mode::Window
-            || (self.mode == Mode::Screen
-                && self.filter_windows
-                && (self.kind == CaptureKind::Share || self.kind == CaptureKind::Record));
+            || (self.mode == Mode::Screen && self.filter_windows && self.kind == CaptureKind::Record);
         self.hovered =
             if window_hoverable && !self.over_bar(self.pointer) { self.window_at(self.pointer) } else { None };
         true
@@ -490,46 +446,6 @@ impl Shot {
     pub fn capture(&mut self) -> Outcome {
         if self.editing() || !self.can_capture() {
             return Outcome::Nothing;
-        }
-        if self.kind == CaptureKind::Share {
-            match self.mode {
-                Mode::Window => {
-                    let windows = if !self.selected_windows.is_empty() {
-                        self.selected_windows.clone()
-                    } else if let Some(idx) = self.hovered {
-                        vec![idx]
-                    } else if !self.windows.is_empty() {
-                        vec![0]
-                    } else {
-                        return Outcome::Nothing;
-                    };
-                    let rects: Vec<Pos> = windows
-                        .iter()
-                        .filter_map(|&i| self.windows.get(i))
-                        .flat_map(|w| [w.loc, Point::from((w.loc.x + w.size.w, w.loc.y + w.size.h))])
-                        .collect();
-                    let target = span(&rects).unwrap_or_else(|| self.full());
-                    return Outcome::Share(ShareRequest {
-                        mode: Mode::Window,
-                        target,
-                        windows,
-                        filter_desktop: false,
-                        cursor: self.cursor,
-                    });
-                }
-                Mode::Screen => {
-                    let filter_desktop = self.filter_windows;
-                    let windows = if filter_desktop { self.selected_windows.clone() } else { Vec::new() };
-                    return Outcome::Share(ShareRequest {
-                        mode: Mode::Screen,
-                        target: self.full(),
-                        windows,
-                        filter_desktop,
-                        cursor: self.cursor,
-                    });
-                }
-                Mode::Area => return Outcome::Nothing,
-            }
         }
         if self.kind == CaptureKind::Record {
             let mode = self.mode;
@@ -635,9 +551,7 @@ impl Shot {
             }
             None => {
                 let window_hoverable = self.mode == Mode::Window
-                    || (self.mode == Mode::Screen
-                        && self.filter_windows
-                        && (self.kind == CaptureKind::Share || self.kind == CaptureKind::Record));
+                    || (self.mode == Mode::Screen && self.filter_windows && self.kind == CaptureKind::Record);
                 let hovered = if window_hoverable && !self.editing() && control.is_none() && !self.over_bar(pos) {
                     self.window_at(pos)
                 } else if !window_hoverable {
@@ -732,34 +646,6 @@ impl Shot {
     }
 
     fn press_choose(&mut self, pos: Pos) -> Outcome {
-        if self.kind == CaptureKind::Share {
-            match self.mode {
-                Mode::Window => {
-                    if let Some(index) = self.window_at(pos) {
-                        self.toggle_window_selection(index);
-                        return Outcome::Redraw;
-                    }
-                    return Outcome::Nothing;
-                }
-                Mode::Screen => {
-                    if self.filter_windows {
-                        if let Some(index) = self.window_at(pos) {
-                            self.toggle_window_selection(index);
-                            return Outcome::Redraw;
-                        }
-                        return Outcome::Nothing;
-                    }
-                    return Outcome::Share(ShareRequest {
-                        mode: Mode::Screen,
-                        target: self.full(),
-                        windows: Vec::new(),
-                        filter_desktop: false,
-                        cursor: self.cursor,
-                    });
-                }
-                Mode::Area => return Outcome::Nothing,
-            }
-        }
         if self.kind == CaptureKind::Record {
             match self.mode {
                 Mode::Area => {
@@ -1143,21 +1029,13 @@ pub fn choose_slots(kind: CaptureKind, mode: Mode) -> Vec<Slot> {
         Slot::Control(Control::Kind(CaptureKind::Screenshot), MODE_W),
         Slot::Gap(2.0),
         Slot::Control(Control::Kind(CaptureKind::Record), MODE_W),
-        Slot::Gap(2.0),
-        Slot::Control(Control::Kind(CaptureKind::Share), MODE_W),
         Slot::Rule,
     ];
-    if kind == CaptureKind::Share {
-        slots.push(Slot::Control(Control::Mode(Mode::Window), MODE_W));
-        slots.push(Slot::Gap(2.0));
-        slots.push(Slot::Control(Control::Mode(Mode::Screen), MODE_W));
-    } else {
-        for (index, m) in MODES.into_iter().enumerate() {
-            if index > 0 {
-                slots.push(Slot::Gap(2.0));
-            }
-            slots.push(Slot::Control(Control::Mode(m), MODE_W));
+    for (index, m) in MODES.into_iter().enumerate() {
+        if index > 0 {
+            slots.push(Slot::Gap(2.0));
         }
+        slots.push(Slot::Control(Control::Mode(m), MODE_W));
     }
     slots.push(Slot::Rule);
     match kind {
@@ -1171,13 +1049,6 @@ pub fn choose_slots(kind: CaptureKind, mode: Mode) -> Vec<Slot> {
             }
             slots.push(Slot::Control(Control::Audio, TOGGLE_W));
             slots.push(Slot::Gap(2.0));
-            slots.push(Slot::Control(Control::Cursor, TOGGLE_W));
-        }
-        CaptureKind::Share => {
-            if mode == Mode::Screen {
-                slots.push(Slot::Control(Control::FilterWindows, TOGGLE_W));
-                slots.push(Slot::Gap(2.0));
-            }
             slots.push(Slot::Control(Control::Cursor, TOGGLE_W));
         }
     }
@@ -1787,7 +1658,6 @@ mod tests {
         for bar in [
             choose_bar(bounds, CaptureKind::Screenshot, Mode::Area),
             choose_bar(bounds, CaptureKind::Record, Mode::Area),
-            choose_bar(bounds, CaptureKind::Share, Mode::Window),
             edit_bar(bounds, Rectangle::new(p(400.0, 100.0), Size::from((600.0, 300.0)))),
             edit_bar(narrow, capture),
         ] {
@@ -1934,107 +1804,5 @@ mod tests {
         assert!(rec_slots.iter().any(|s| matches!(s, Slot::Control(Control::FilterWindows, _))));
         assert!(rec_slots.iter().any(|s| matches!(s, Slot::Control(Control::Audio, _))));
         assert!(rec_slots.iter().any(|s| matches!(s, Slot::Control(Control::Cursor, _))));
-    }
-
-    #[test]
-    fn capture_kind_share_multi_window_selection() {
-        let mut shot = shot().with_kind(CaptureKind::Share);
-        assert_eq!(shot.kind, CaptureKind::Share);
-        assert_eq!(shot.mode, Mode::Window);
-        assert!(shot.selected_windows().is_empty());
-
-        let win0 = shot.windows[0];
-        let win1 = shot.windows[1];
-
-        assert_eq!(shot.press(p(win0.loc.x + 10.0, win0.loc.y + 10.0), None), Outcome::Redraw);
-        assert_eq!(shot.selected_windows(), &[0]);
-
-        assert_eq!(shot.press(p(win1.loc.x + 10.0, win1.loc.y + 10.0), None), Outcome::Redraw);
-        assert_eq!(shot.selected_windows(), &[0, 1]);
-
-        let rects = [
-            win0.loc,
-            Point::from((win0.loc.x + win0.size.w, win0.loc.y + win0.size.h)),
-            win1.loc,
-            Point::from((win1.loc.x + win1.size.w, win1.loc.y + win1.size.h)),
-        ];
-        let bounding_target = span(&rects).expect("bounding target");
-
-        let outcome = shot.capture();
-        assert_eq!(
-            outcome,
-            Outcome::Share(ShareRequest {
-                mode: Mode::Window,
-                target: bounding_target,
-                windows: vec![0, 1],
-                filter_desktop: false,
-                cursor: true,
-            })
-        );
-    }
-
-    #[test]
-    fn deselecting_a_window_by_clicking_again() {
-        let mut shot = shot().with_kind(CaptureKind::Share);
-        let win0 = shot.windows[0];
-        let p0 = p(win0.loc.x + 10.0, win0.loc.y + 10.0);
-
-        assert_eq!(shot.press(p0, None), Outcome::Redraw);
-        assert_eq!(shot.selected_windows(), &[0]);
-
-        assert_eq!(shot.press(p0, None), Outcome::Redraw);
-        assert!(shot.selected_windows().is_empty());
-    }
-
-    #[test]
-    fn share_filtered_desktop_mode() {
-        let mut shot = shot().with_kind(CaptureKind::Share);
-        assert!(shot.set_mode(Mode::Screen));
-        assert!(!shot.filter_windows());
-
-        shot.activate(Control::FilterWindows);
-        assert!(shot.filter_windows());
-
-        let win0 = shot.windows[0];
-        let win1 = shot.windows[1];
-
-        shot.motion(p(win0.loc.x + 10.0, win0.loc.y + 10.0), None);
-        assert_eq!(shot.hovered, Some(0));
-
-        assert_eq!(shot.press(p(win0.loc.x + 10.0, win0.loc.y + 10.0), None), Outcome::Redraw);
-        assert_eq!(shot.selected_windows(), &[0]);
-
-        assert_eq!(shot.press(p(win1.loc.x + 10.0, win1.loc.y + 10.0), None), Outcome::Redraw);
-        assert_eq!(shot.selected_windows(), &[0, 1]);
-
-        let outcome = shot.capture();
-        assert_eq!(
-            outcome,
-            Outcome::Share(ShareRequest {
-                mode: Mode::Screen,
-                target: shot.full(),
-                windows: vec![0, 1],
-                filter_desktop: true,
-                cursor: true,
-            })
-        );
-    }
-
-    #[test]
-    fn share_slots_configuration() {
-        let share_screen_slots = choose_slots(CaptureKind::Share, Mode::Screen);
-        assert!(share_screen_slots.iter().any(|s| matches!(s, Slot::Control(Control::FilterWindows, _))));
-        assert!(share_screen_slots.iter().any(|s| matches!(s, Slot::Control(Control::Cursor, _))));
-        assert!(!share_screen_slots.iter().any(|s| matches!(s, Slot::Control(Control::Audio, _))));
-        assert!(!share_screen_slots.iter().any(|s| matches!(s, Slot::Control(Control::Shadow, _))));
-
-        let share_win_slots = choose_slots(CaptureKind::Share, Mode::Window);
-        assert!(!share_win_slots.iter().any(|s| matches!(s, Slot::Control(Control::FilterWindows, _))));
-        assert!(share_win_slots.iter().any(|s| matches!(s, Slot::Control(Control::Cursor, _))));
-
-        let rec_screen_slots = choose_slots(CaptureKind::Record, Mode::Screen);
-        assert!(rec_screen_slots.iter().any(|s| matches!(s, Slot::Control(Control::FilterWindows, _))));
-        assert!(rec_screen_slots.iter().any(|s| matches!(s, Slot::Control(Control::Audio, _))));
-        assert!(rec_screen_slots.iter().any(|s| matches!(s, Slot::Control(Control::Cursor, _))));
     }
 }

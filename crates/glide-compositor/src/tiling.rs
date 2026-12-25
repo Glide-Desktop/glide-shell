@@ -124,7 +124,11 @@ impl crate::GlideState {
     fn tile_to(&mut self, id: glide_layout::WindowId, frame: Rect, maximized: bool, target: Rect) {
         let untiled =
             self.layout.window_state(id).and_then(|state| state.saved_geometry).unwrap_or_else(|| layout_rect(frame));
-        self.session.tiled_from.entry(id).or_insert(untiled);
+        if still_tiled(frame, self.output_of(frame).1) {
+            self.session.tiled_from.entry(id).or_insert(untiled);
+        } else {
+            self.session.tiled_from.insert(id, untiled);
+        }
         tracing::info!(?id, ?target, "tiling the focused window");
         self.place(id, target, maximized);
     }

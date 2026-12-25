@@ -50,7 +50,9 @@ impl SeatHandler for GlideState {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         self.session.text_field = None;
-        self.session.autofill = None;
+        if self.session.autofill.take().is_some() {
+            self.notifications.dismiss(crate::autofill::FILL_ID);
+        }
         self.note_login_offer(false);
         let dh = &self.display_handle;
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());

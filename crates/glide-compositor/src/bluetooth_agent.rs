@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
-use zbus::{
-    blocking::{Connection, Proxy, connection::Builder},
-    zvariant::{ObjectPath, OwnedObjectPath},
-};
+use glide_bus::{Connection, Proxy, connection::Builder};
+use zbus::{ObjectPath, OwnedObjectPath};
 
 use crate::{
     agent_prompt::{Answer, Prompt, fill},

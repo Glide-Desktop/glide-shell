@@ -26,18 +26,25 @@ pub struct PendingCapture {
     pub output: Output,
     pub region: Rectangle<i32, Physical>,
     pub with_damage: bool,
+    pub cursor: bool,
 }
 
 #[derive(Debug)]
 pub struct FrameState {
     output: Option<Output>,
     region: Rectangle<i32, Physical>,
+    cursor: bool,
     used: std::sync::atomic::AtomicBool,
 }
 
 impl FrameState {
     fn orphan() -> Self {
-        Self { output: None, region: Rectangle::default(), used: std::sync::atomic::AtomicBool::new(true) }
+        Self {
+            output: None,
+            region: Rectangle::default(),
+            cursor: false,
+            used: std::sync::atomic::AtomicBool::new(true),
+        }
     }
 }
 
@@ -111,8 +118,8 @@ impl ScreencopyState {
     }
 
     #[must_use]
-    pub fn has_pending_for(&self, output: &Output) -> bool {
-        self.pending.iter().any(|pending| &pending.output == output)
+    pub fn has_pending_for(&self, output: &Output, cursor: bool) -> bool {
+        self.pending.iter().any(|pending| &pending.output == output && pending.cursor == cursor)
     }
 
     pub fn fail_for(&mut self, output: &Output) {
@@ -141,19 +148,19 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for GlideState {
         request: zwlr_screencopy_manager_v1::Request, _data: &(), _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        let (frame, output, region) = match request {
-            zwlr_screencopy_manager_v1::Request::CaptureOutput { frame, overlay_cursor: _, output } => {
+        let (frame, output, region, cursor) = match request {
+            zwlr_screencopy_manager_v1::Request::CaptureOutput { frame, overlay_cursor, output } => {
                 let Some(output) = state.output_for_resource(&output) else {
                     let frame = data_init.init(frame, FrameState::orphan());
                     frame.failed();
                     return;
                 };
                 let region = output_rect(&output);
-                (frame, output, region)
+                (frame, output, region, overlay_cursor != 0)
             }
             zwlr_screencopy_manager_v1::Request::CaptureOutputRegion {
                 frame,
-                overlay_cursor: _,
+                overlay_cursor,
                 output,
                 x,
                 y,
@@ -176,7 +183,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for GlideState {
                     frame.failed();
                     return;
                 };
-                (frame, output, region)
+                (frame, output, region, overlay_cursor != 0)
             }
             _ => return,
         };
@@ -187,8 +194,10 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for GlideState {
             return;
         }
 
-        let frame = data_init
-            .init(frame, FrameState { output: Some(output), region, used: std::sync::atomic::AtomicBool::new(false) });
+        let frame = data_init.init(
+            frame,
+            FrameState { output: Some(output), region, cursor, used: std::sync::atomic::AtomicBool::new(false) },
+        );
 
         let stride = (region.size.w * 4) as u32;
         frame.buffer(wl_shm::Format::Argb8888, region.size.w as u32, region.size.h as u32, stride);
@@ -237,6 +246,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for GlideState {
             output,
             region: data.region,
             with_damage,
+            cursor: data.cursor,
         });
         if let Ok(credentials) = client.get_credentials(dh) {
             state.screencopy.record_copy(credentials.pid, std::time::Instant::now());
@@ -291,7 +301,8 @@ impl GlideState {
     }
 
     pub fn serve_screencopy(
-        &mut self, output: &Output, pixels: &[u8], size: smithay::utils::Size<i32, Physical>, presented: Duration,
+        &mut self, output: &Output, (with_cursor, without): (Option<&[u8]>, Option<&[u8]>),
+        size: smithay::utils::Size<i32, Physical>, presented: Duration,
     ) {
         let captures = self.screencopy.take_for(output);
         if captures.is_empty() {
@@ -300,7 +311,8 @@ impl GlideState {
 
         let transform = output.current_transform();
         for capture in captures {
-            let copied = copy_region(&capture, pixels, size);
+            let pixels = if capture.cursor { with_cursor } else { without };
+            let copied = pixels.is_some_and(|pixels| copy_region(&capture, pixels, size));
             if !copied {
                 capture.frame.failed();
                 continue;

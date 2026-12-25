@@ -191,6 +191,9 @@ impl Protocols {
 
 pub struct SessionLock {
     pub surfaces: HashMap<Output, smithay::wayland::session_lock::LockSurface>,
+    pub locker: Option<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1,
+    >,
     pub confirmation: Option<smithay::wayland::session_lock::SessionLocker>,
     pub queued: HashSet<Output>,
     pub presented: HashSet<Output>,
@@ -202,6 +205,7 @@ impl SessionLock {
     pub fn new(confirmation: smithay::wayland::session_lock::SessionLocker) -> Self {
         Self {
             surfaces: HashMap::new(),
+            locker: Some(confirmation.ext_session_lock().clone()),
             confirmation: Some(confirmation),
             queued: HashSet::new(),
             presented: HashSet::new(),
@@ -424,6 +428,7 @@ pub struct SessionServices {
     pub share_report: Option<crate::screen_share::Report>,
     pub next_share_id: u64,
     pub share_waiters: Vec<crate::screen_share::ShareWaiter>,
+    pub share_picker: Option<crate::share_ui::SharePicker>,
     pub shot_preview: Option<crate::shot::FloatingPreview>,
     pub last_shot_output: Option<Output>,
     pub search_providers: Option<crate::launcher::providers::Handle>,
@@ -453,7 +458,6 @@ pub struct SessionServices {
     pub arrangement: crate::config::Arrangement,
     pub primary_output: Option<String>,
     pub mirrors: Vec<Output>,
-    pub shortcuts: crate::shortcut_guard::ShortcutGuard,
     pub netbird: crate::netbird::Session,
     pub headset: crate::headset::Session,
     pub virtual_keymaps: crate::handlers::virtual_keyboard::VirtualKeymaps,
@@ -971,6 +975,7 @@ impl GlideState {
             self.protocols.foreign_toplevel_list_state.remove_toplevel(&handle);
         }
         self.ipc_subscribers.broadcast(&glide_ipc::Event::WindowClosed { id: id.as_u64() });
+        self.refresh_share_picker();
     }
 
     pub fn on_window_mapped(&mut self, id: glide_layout::WindowId) {
@@ -983,6 +988,7 @@ impl GlideState {
         }
         self.layout.set_app(id, self.dock_key(id));
         self.apply_window_traits(id);
+        self.refresh_share_picker();
         let focused = self.layout.focused_window().filter(|&focused| focused != id && self.layout.is_mapped(focused));
         let client = |window: &GlideWindow| {
             window
@@ -1714,6 +1720,7 @@ impl GlideState {
         for stream in &self.session.screen_shares {
             recording.push(stream.options.app_id.as_deref().unwrap_or("Screen Share").to_string());
         }
+        self.topbar.set_sharing(!self.session.screen_shares.is_empty() || self.session.cast.label().is_some());
         self.topbar.set_screen_capture(recording)
     }
 
@@ -1890,7 +1897,8 @@ impl GlideState {
         let preview = self.session.shot_preview.as_ref().and_then(|preview| preview.next_wake(now));
         let recording = self.session.recording.as_ref().and_then(crate::recording::Session::next_wake);
         let share = self.session.screen_shares.iter().filter_map(crate::screen_share::Stream::next_wake).min();
-        let wanted = [self.topbar.next_wake(), self.dock.next_wake(), shot, preview, share, recording]
+        let cursor = self.next_cursor_frame().map(|left| now + left.max(std::time::Duration::from_millis(1)));
+        let wanted = [self.topbar.next_wake(), self.dock.next_wake(), shot, preview, share, recording, cursor]
             .into_iter()
             .flatten()
             .min();
@@ -1928,7 +1936,7 @@ impl GlideState {
         animating
     }
 
-    fn paint_night_light(&mut self) {
+    pub(crate) fn paint_night_light(&mut self) {
         let mix = self.night_light_fade.0.value(night_light_fade_duration(), glide_theme::motion::ease_io);
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         let tint = crate::config::night_light_mix(crate::config::night_light_tint(self.night_light.temperature), mix);
@@ -2306,6 +2314,12 @@ impl GlideState {
             | TopbarAction::PeekNotice => self.run_notification_topbar_action(action),
             TopbarAction::StopRecording => {
                 self.stop_recording();
+            }
+            TopbarAction::StopSharing => {
+                self.stop_all_screen_shares();
+                if self.session.cast.label().is_some() {
+                    self.toggle_screen_mirroring();
+                }
             }
             TopbarAction::OpenInputSettings => {
                 self.topbar.close_popup();
@@ -3620,7 +3634,7 @@ impl GlideState {
             return;
         }
         self.sync_ext_workspaces();
-        let live: Vec<u64> = snapshot.0.iter().map(|id| id.as_u64()).collect();
+        let live: Vec<u64> = self.layout.workspaces().map(|desktop| desktop.id.as_u64()).collect();
         self.layout_memory.retain(|key| match key {
             crate::layout_scope::ScopeKey::Desktop(id) => live.contains(id),
             _ => true,
@@ -4093,6 +4107,8 @@ impl GlideState {
         self.begin_close_overview(None);
         self.cancel_power_dialog();
         self.power_dialog = None;
+        self.cancel_share_picker();
+        self.session.share_picker = None;
         self.switcher = None;
         self.topbar.close_popup();
         self.dock.close_menu();
@@ -4974,27 +4990,9 @@ impl GlideState {
         }
     }
 
-    pub fn start_screen_share_request(
-        &mut self, waiter: std::os::unix::net::UnixStream, app_id: Option<String>, cursor: Option<bool>,
-    ) {
-        if self.screen_locked() || self.greeter.is_some() || self.picker_active() || self.handoff_blocks_input() {
-            crate::shot::refuse(&waiter, "the screen cannot be captured right now");
-            return;
-        }
-        if self.shot_active() {
-            crate::shot::refuse(&waiter, "another capture tool is already open");
-            return;
-        }
-        self.session.share_waiters.push(crate::screen_share::ShareWaiter { stream: waiter, app_id, cursor });
-        if let Some(cursor) = cursor {
-            self.session.shot_memory.cursor = cursor;
-        }
-        self.open_shot_with_kind(None, Some(glide_shot::model::CaptureKind::Share));
-    }
-
     pub fn stop_screen_share(&mut self, stream_id: Option<u64>) {
         if stream_id.is_none() && !self.session.share_waiters.is_empty() {
-            self.cancel_shot();
+            self.cancel_share_picker();
             return;
         }
         let starting =
@@ -5263,7 +5261,9 @@ impl ClientData for ClientState {
 }
 
 pub fn client_is_unrestricted(client: &smithay::reexports::wayland_server::Client) -> bool {
-    client.get_data::<ClientState>().is_none_or(|state| state.security_context.is_none())
+    client
+        .get_data::<ClientState>()
+        .is_none_or(|state| state.security_context.is_none() && state.identity.flatpak.is_none())
 }
 
 impl FractionalScaleHandler for GlideState {

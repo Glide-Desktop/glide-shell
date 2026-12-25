@@ -73,7 +73,7 @@ pub enum Indicator {
     Battery,
 }
 
-type ClusterKey = (u64, u64, Option<OpenPopup>, Option<Slot>, [u8; 3], i32, (bool, bool), (Option<u64>, u8));
+type ClusterKey = (u64, u64, Option<OpenPopup>, Option<Slot>, [u8; 3], i32, (bool, bool), (Option<u64>, u8, u8));
 
 #[derive(Debug, Default)]
 pub(super) struct Indicators {
@@ -82,6 +82,7 @@ pub(super) struct Indicators {
     screen_clients: Vec<String>,
     pub(super) rev: u64,
     pub(super) recording_reserved: bool,
+    pub(super) sharing_reserved: bool,
     cluster_cache: Cache<ClusterKey>,
     privacy_cache: Cache<(u64, u64, i32)>,
     swap: ClusterSwap,
@@ -173,7 +174,8 @@ pub fn privacy_entries(status: &SystemStatus, screen_clients: &[String]) -> Vec<
 }
 
 #[must_use]
-pub fn cluster_order(privacy_dots: bool, headset: bool, recording: bool) -> Vec<Slot> {
+#[allow(clippy::fn_params_excessive_bools)] // one flag per optional indicator
+pub fn cluster_order(privacy_dots: bool, headset: bool, sharing: bool, recording: bool) -> Vec<Slot> {
     let mut order = vec![Slot::Status];
     if headset {
         order.push(Slot::Headset);
@@ -182,6 +184,9 @@ pub fn cluster_order(privacy_dots: bool, headset: bool, recording: bool) -> Vec<
     order.push(Slot::Passwords);
     if privacy_dots {
         order.push(Slot::Privacy);
+    }
+    if sharing {
+        order.push(Slot::StopSharing);
     }
     if recording {
         order.push(Slot::StopRecording);
@@ -276,6 +281,7 @@ impl Topbar {
     #[must_use]
     pub fn sharing_screen(&self) -> bool {
         self.is_recording()
+            || self.sharing
             || !self.system_status.privacy.screen.is_empty()
             || !self.indicators.screen_clients.is_empty()
     }
@@ -323,6 +329,11 @@ impl Topbar {
             }
             changed = true;
         }
+        let sharing_in_cluster = self.sharing_active();
+        if self.indicators.sharing_reserved != sharing_in_cluster {
+            self.indicators.sharing_reserved = sharing_in_cluster;
+            changed = true;
+        }
         if !changed {
             return;
         }
@@ -347,6 +358,7 @@ impl Topbar {
                     self.recording_started.map(|started| glide_ui::clock::now().saturating_duration_since(started));
                 recording_pill_width(painter, elapsed)
             }
+            Slot::StopSharing => pill_width(painter, crate::i18n::t(Key::ShareIndicator)),
             Slot::Headset => {
                 self.headset().map_or(CONTROL_W, |headset| super::headset_view::applet_width(painter, headset))
             }
@@ -363,6 +375,7 @@ impl Topbar {
         let mut order = cluster_order(
             self.indicators.reserved_count() > 0,
             self.headset().is_some(),
+            self.indicators.sharing_reserved,
             self.indicators.recording_reserved,
         );
         if self.phone().is_some() {
@@ -408,6 +421,7 @@ struct ClusterPaint<'a> {
     passwords: &'a super::passwords_view::Applet,
     recording_progress: f64,
     recording_elapsed: Option<Duration>,
+    sharing_progress: f64,
 }
 
 pub(super) fn push_cluster<R>(
@@ -442,7 +456,11 @@ pub(super) fn push_cluster<R>(
         levels.map(|level| quantize(level, MOTION_QUANTUM)),
         width,
         (topbar.passwords.locked, topbar.passwords.offer),
-        (topbar.recording_last_sec, quantize(topbar.recording_anim.value(), MOTION_QUANTUM)),
+        (
+            topbar.recording_last_sec,
+            quantize(topbar.recording_anim.value(), MOTION_QUANTUM),
+            quantize(topbar.sharing_anim.value(), MOTION_QUANTUM),
+        ),
     );
     let ctx = ClusterPaint {
         painter,
@@ -461,6 +479,7 @@ pub(super) fn push_cluster<R>(
         recording_elapsed: topbar
             .recording_started
             .map(|started| glide_ui::clock::now().saturating_duration_since(started)),
+        sharing_progress: topbar.sharing_anim.value().clamp(0.0, 1.0),
     };
     let local: Vec<(Slot, i32, i32)> =
         items.iter().map(|(slot, rect)| (*slot, rect.loc.x - left, rect.size.w)).collect();
@@ -472,7 +491,10 @@ pub(super) fn push_cluster<R>(
     let buffer = buffer.clone();
     let height = items.first().map_or(HEIGHT, |(_, rect)| rect.size.h);
     let area = Rectangle::new(Point::from((left, y)), Size::from((width, height)));
-    let count = items.iter().filter(|(slot, _)| *slot != Slot::Privacy && *slot != Slot::StopRecording).count();
+    let count = items
+        .iter()
+        .filter(|(slot, _)| !matches!(slot, Slot::Privacy | Slot::StopRecording | Slot::StopSharing))
+        .count();
     let swap = &mut topbar.indicators.swap;
     if let Some((seen, old_area, old)) = swap.seen.take()
         && seen != count
@@ -603,7 +625,16 @@ fn draw_cluster(
                 }
             }
             Slot::Passwords => super::passwords_view::draw_applet(&mut c, ctx.theme, ctx.passwords, x, fg),
-            Slot::StopRecording => draw_stop_recording(&mut c, ctx, x, width),
+            Slot::StopRecording => {
+                let elapsed = ctx.recording_elapsed.map_or_else(|| "00:00".to_string(), format_recording_elapsed);
+                let colours = (ctx.theme.danger_soft, ctx.theme.danger);
+                draw_pill(&mut c, ctx, (x, width), ctx.recording_progress, (Glyph::StopRecording, &elapsed), colours);
+            }
+            Slot::StopSharing => {
+                let ink = ctx.theme.privacy_screen;
+                let label = (Glyph::ShareScreen, crate::i18n::t(Key::ShareIndicator));
+                draw_pill(&mut c, ctx, (x, width), ctx.sharing_progress, label, (ink.with_alpha(0.18), ink));
+            }
             _ => {}
         }
     }
@@ -631,9 +662,11 @@ fn format_recording_elapsed(elapsed: Duration) -> String {
 }
 
 fn recording_pill_width(painter: &crate::paint::Painter, elapsed: Option<Duration>) -> i32 {
-    let time_str = elapsed.map_or_else(|| "00:00".to_string(), format_recording_elapsed);
-    let text_w = numeric_label_width(painter, &time_str, &REC_TIME_STYLE);
-    REC_PAD_X * 2 + REC_ICON_SIZE + REC_GAP + text_w
+    pill_width(painter, &elapsed.map_or_else(|| "00:00".to_string(), format_recording_elapsed))
+}
+
+fn pill_width(painter: &crate::paint::Painter, text: &str) -> i32 {
+    REC_PAD_X * 2 + REC_ICON_SIZE + REC_GAP + numeric_label_width(painter, text, &REC_TIME_STYLE)
 }
 
 fn scaled_about_centre(rect: Rectangle<i32, Logical>, scale: f64) -> Rectangle<i32, Logical> {
@@ -644,8 +677,10 @@ fn scaled_about_centre(rect: Rectangle<i32, Logical>, scale: f64) -> Rectangle<i
     local_rect(rect.loc.x + dx, rect.loc.y + dy, w, h)
 }
 
-fn draw_stop_recording(c: &mut Canvas<'_>, ctx: &ClusterPaint<'_>, x: i32, width: i32) {
-    let progress = ctx.recording_progress;
+fn draw_pill(
+    c: &mut Canvas<'_>, ctx: &ClusterPaint<'_>, (x, width): (i32, i32), progress: f64, (icon, text): (Glyph, &str),
+    (fill, ink): (Color, Color),
+) {
     if progress <= 0.0 {
         return;
     }
@@ -655,21 +690,19 @@ fn draw_stop_recording(c: &mut Canvas<'_>, ctx: &ClusterPaint<'_>, x: i32, width
     let base_rect = local_rect(x, travel_y, width, BUTTON_HEIGHT);
     let pill_rect = scaled_about_centre(base_rect, scale);
 
-    let bg = ctx.theme.danger_soft.with_alpha(ctx.theme.danger_soft.0[3] * alpha);
-    c.fill(pill_rect, bg, BUTTON_RADIUS);
+    c.fill(pill_rect, fill.with_alpha(fill.0[3] * alpha), BUTTON_RADIUS);
 
     let icon_rect = local_rect(pill_rect.loc.x + REC_PAD_X, pill_rect.loc.y, REC_ICON_SIZE, pill_rect.size.h);
-    glyph(c, Glyph::StopRecording, REC_ICON_SIZE, icon_rect, ctx.theme.danger.with_alpha(alpha));
+    glyph(c, icon, REC_ICON_SIZE, icon_rect, ink.with_alpha(alpha));
 
-    let time_str = ctx.recording_elapsed.map_or_else(|| "00:00".to_string(), format_recording_elapsed);
     let text_start = icon_rect.loc.x + icon_rect.size.w + REC_GAP;
     let text_end = pill_rect.loc.x + pill_rect.size.w - REC_PAD_X;
     c.text(
         ctx.painter,
         (text_start, text_end, pill_rect.loc.y, pill_rect.loc.y + pill_rect.size.h),
         TextAlign::Left,
-        &time_str,
-        ctx.theme.danger.with_alpha(alpha),
+        text,
+        ink.with_alpha(alpha),
         &REC_TIME_STYLE,
     );
 }
@@ -842,19 +875,26 @@ mod tests {
 
     #[test]
     fn the_cluster_is_the_status_block_then_search_then_passwords_then_privacy() {
-        assert_eq!(cluster_order(true, false, false), vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::Privacy]);
-        assert_eq!(cluster_order(false, false, false), vec![Slot::Status, Slot::Search, Slot::Passwords]);
         assert_eq!(
-            cluster_order(false, true, false),
+            cluster_order(true, false, false, false),
+            vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::Privacy]
+        );
+        assert_eq!(cluster_order(false, false, false, false), vec![Slot::Status, Slot::Search, Slot::Passwords]);
+        assert_eq!(
+            cluster_order(false, true, false, false),
             vec![Slot::Status, Slot::Headset, Slot::Search, Slot::Passwords],
             "a connected headset sits beside the status block"
         );
         assert_eq!(
-            cluster_order(false, false, true),
+            cluster_order(false, false, false, true),
             vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::StopRecording]
         );
         assert_eq!(
-            cluster_order(true, false, true),
+            cluster_order(true, false, true, false),
+            vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::Privacy, Slot::StopSharing]
+        );
+        assert_eq!(
+            cluster_order(true, false, false, true),
             vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::Privacy, Slot::StopRecording]
         );
     }
@@ -963,6 +1003,7 @@ mod tests {
                     headset: None,
                     phone: None,
                     passwords: &passwords,
+                    sharing_progress: 0.0,
                     recording_progress: 0.0,
                     recording_elapsed: None,
                 };

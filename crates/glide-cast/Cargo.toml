@@ -7,10 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+glide-bus.workspace = true
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"
-pipewire = { version = "0.9", features = ["v0_3_34"] }
+pipewire = { version = "0.10", features = ["v0_3_34"] }
 zbus.workspace = true
 
 [lints]

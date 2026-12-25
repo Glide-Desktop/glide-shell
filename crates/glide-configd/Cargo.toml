@@ -7,9 +7,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+glide-bus.workspace = true
 glide-config.workspace = true
 glide-ipc.workspace = true
-rusqlite = "0.41"
+rusqlite = "0.44"
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

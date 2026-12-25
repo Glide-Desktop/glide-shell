@@ -148,12 +148,11 @@ pub fn create_crash_bundle(
     let mut primary_bytes = 0_u64;
 
     for base in bundle_dirs {
-        if let Ok((bdir, archive, bytes)) = write_bundle_to_dir(base, &id, &payload)
-            && primary_dir.is_none()
-        {
+        if let Ok((bdir, archive, bytes)) = write_bundle_to_dir(base, &id, &payload) {
             primary_dir = Some(bdir);
             primary_archive = Some(archive);
             primary_bytes = bytes;
+            break;
         }
     }
 
@@ -175,6 +174,26 @@ pub fn create_crash_bundle(
         total_bytes: primary_bytes,
         files: file_names,
     })
+}
+
+pub fn prune_bundles(bundle_dirs: &[PathBuf], keep: usize) {
+    for base in bundle_dirs {
+        let Ok(entries) = fs::read_dir(base) else {
+            continue;
+        };
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .map(|name| name.strip_suffix(".tar.gz").map_or(name.clone(), str::to_owned))
+            .filter(|id| id.starts_with("glide-bundle-") && is_valid_bundle_id(id))
+            .collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids.dedup();
+        for id in ids.into_iter().skip(keep.max(1)) {
+            let _ = fs::remove_dir_all(base.join(&id));
+            let _ = fs::remove_file(base.join(format!("{id}.tar.gz")));
+        }
+    }
 }
 
 fn write_bundle_to_dir(base: &Path, id: &str, payload: &[(&str, &[u8])]) -> Result<(PathBuf, PathBuf, u64)> {
@@ -407,6 +426,25 @@ fn hostname() -> String {
 mod tests {
     use super::*;
     use flate2::read::GzDecoder;
+
+    #[test]
+    fn pruning_keeps_the_newest_bundles_and_foreign_files() {
+        let dir = std::env::temp_dir().join(format!("glide-prune-{}", std::process::id()));
+        let id = |day: u32| format!("glide-bundle-202601{day:02}T000000Z-test");
+        for day in 1..=4 {
+            assert!(is_valid_bundle_id(&id(day)));
+            fs::create_dir_all(dir.join(id(day))).unwrap();
+            fs::write(dir.join(format!("{}.tar.gz", id(day))), b"x").unwrap();
+        }
+        fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        prune_bundles(std::slice::from_ref(&dir), 2);
+        for day in 1..=4 {
+            assert_eq!(dir.join(id(day)).exists(), day > 2);
+            assert_eq!(dir.join(format!("{}.tar.gz", id(day))).exists(), day > 2);
+        }
+        assert!(dir.join("notes.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn creates_reads_and_validates_tar_gz_bundle() {

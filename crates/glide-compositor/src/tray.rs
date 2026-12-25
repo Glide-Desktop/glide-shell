@@ -88,16 +88,23 @@ pub fn retry_delay(previous: Option<Duration>) -> Duration {
     previous.map_or(RETRY_FIRST, |previous| previous.saturating_mul(2).clamp(RETRY_FIRST, RETRY_MAX))
 }
 
-fn find_in_theme_dir(dir: &Path, name: &str, depth: usize) -> Vec<PathBuf> {
+const MAX_LABEL: usize = 128;
+const MAX_THEME_ENTRIES: usize = 4096;
+
+fn find_in_theme_dir(dir: &Path, name: &str, depth: usize, left: &mut usize) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut found = Vec::new();
     for entry in entries.flatten() {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
         let path = entry.path();
         if path.is_dir() {
             if depth > 0 {
-                found.extend(find_in_theme_dir(&path, name, depth - 1));
+                found.extend(find_in_theme_dir(&path, name, depth - 1, left));
             }
             continue;
         }
@@ -114,7 +121,7 @@ fn themed_icon(dir: &str, name: &str) -> Option<PathBuf> {
     if dir.trim().is_empty() || name.is_empty() || name.contains('/') {
         return None;
     }
-    let found = find_in_theme_dir(Path::new(dir), name, THEME_DIR_DEPTH);
+    let found = find_in_theme_dir(Path::new(dir), name, THEME_DIR_DEPTH, &mut MAX_THEME_ENTRIES.clone());
     let svg = found.iter().find(|path| path.extension().is_some_and(|ext| ext == "svg"));
     svg.cloned().or_else(|| found.into_iter().max_by_key(|path| std::fs::metadata(path).map_or(0, |meta| meta.len())))
 }
@@ -163,7 +170,7 @@ pub fn build_icon(item: &glide_tray::TrayItem, loader: &mut IconLoader) -> TrayI
     TrayIcon {
         key: item.key.clone(),
         bus: item.address.bus.clone(),
-        label: props.label().to_string(),
+        label: props.label().chars().take(MAX_LABEL).collect(),
         menu: props.menu.clone(),
         item_is_menu: props.item_is_menu,
         status: props.status,

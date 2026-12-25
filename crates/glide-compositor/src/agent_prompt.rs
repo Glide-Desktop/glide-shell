@@ -240,7 +240,6 @@ impl crate::GlideState {
                 self.queue_redraw();
             }
         }
-        self.settle_shortcut_requests();
         self.settle_permission_requests();
         self.settle_asks();
     }

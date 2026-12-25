@@ -4,12 +4,12 @@ use std::{
 };
 
 use glide_app::{BUS_NAME, INTERFACE, PATH};
+use glide_bus::{Connection, connection::Builder};
 use zbus::{
-    blocking::{Connection, connection::Builder},
+    Variant,
     fdo::{RequestNameFlags, RequestNameReply},
     message::Header,
     names::BusName,
-    zvariant::Value,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,18 +42,18 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
-    fn properties(&self) -> Vec<(&'static str, Value<'static>)> {
+    fn properties(&self) -> Vec<(&'static str, Variant<'static>)> {
         vec![
-            ("Appearance", Value::from(self.appearance.key())),
-            ("Accent", Value::from(self.accent.key())),
-            ("Language", Value::from(self.language)),
-            ("AnimationScale", Value::from(self.animation_scale)),
-            ("ReducedMotion", Value::from(self.reduced_motion)),
-            ("FontFamily", Value::from(self.font_family.clone())),
-            ("IconTheme", Value::from(self.icon_theme.clone())),
-            ("Locked", Value::from(self.locked)),
-            ("ActiveWorkspace", Value::from(self.active_workspace)),
-            ("Tokens", Value::from(self.tokens())),
+            ("Appearance", Variant::from(self.appearance.key())),
+            ("Accent", Variant::from(self.accent.key())),
+            ("Language", Variant::from(self.language)),
+            ("AnimationScale", Variant::from(self.animation_scale)),
+            ("ReducedMotion", Variant::from(self.reduced_motion)),
+            ("FontFamily", Variant::from(self.font_family.clone())),
+            ("IconTheme", Variant::from(self.icon_theme.clone())),
+            ("Locked", Variant::from(self.locked)),
+            ("ActiveWorkspace", Variant::from(self.active_workspace)),
+            ("Tokens", Variant::from(self.tokens())),
         ]
     }
 
@@ -63,7 +63,7 @@ impl Snapshot {
     }
 
     #[must_use]
-    pub fn changed_since(&self, before: &Self) -> Vec<(&'static str, Value<'static>)> {
+    pub fn changed_since(&self, before: &Self) -> Vec<(&'static str, Variant<'static>)> {
         let old = before.properties();
         self.properties().into_iter().zip(old).filter(|(new, old)| new.1 != old.1).map(|(new, _)| new).collect()
     }
@@ -288,7 +288,7 @@ impl Handle {
 fn announce(connection: &Connection, shared: &Mutex<Snapshot>, changes: mpsc::Receiver<Snapshot>) {
     for snapshot in changes {
         let before = std::mem::replace(&mut *shared.lock().unwrap_or_else(PoisonError::into_inner), snapshot.clone());
-        let properties: HashMap<&str, Value<'_>> = snapshot.changed_since(&before).into_iter().collect();
+        let properties: HashMap<&str, Variant<'_>> = snapshot.changed_since(&before).into_iter().collect();
         if properties.is_empty() {
             continue;
         }
@@ -312,7 +312,7 @@ pub fn start(initial: Snapshot, sink: impl Fn(Event) + Send + Sync + 'static) ->
 fn serve(builder: Builder<'_>, initial: Snapshot, sink: Sink) -> anyhow::Result<Handle> {
     let snapshot = Arc::new(Mutex::new(initial.clone()));
     let connection = builder.serve_at(PATH, Shell { snapshot: snapshot.clone(), sink })?.build()?;
-    match connection.request_name_with_flags(BUS_NAME, RequestNameFlags::DoNotQueue.into())? {
+    match connection.request_name_with_flags(BUS_NAME, RequestNameFlags::DO_NOT_QUEUE)? {
         RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => {}
         _ => anyhow::bail!("another service already owns the name"),
     }
@@ -448,11 +448,11 @@ mod tests {
 
     mod erased_body {
         pub trait Body {
-            fn call(&self, client: &zbus::blocking::Connection, member: &str);
+            fn call(&self, client: &glide_bus::Connection, member: &str);
         }
 
-        impl<T: serde::Serialize + zbus::zvariant::DynamicType> Body for T {
-            fn call(&self, client: &zbus::blocking::Connection, member: &str) {
+        impl<T: serde::Serialize + zbus::DynamicType> Body for T {
+            fn call(&self, client: &glide_bus::Connection, member: &str) {
                 client
                     .call_method(Some(super::BUS_NAME), super::PATH, Some(super::INTERFACE), member, self)
                     .expect("call");
@@ -472,10 +472,10 @@ mod tests {
         });
         let mut handle = serve(bus.builder(), Snapshot::default(), sink).expect("serve");
         let client = bus.client();
-        let properties = zbus::blocking::fdo::PropertiesProxy::builder(&client)
+        let properties = glide_bus::fdo::PropertiesProxy::builder(&client)
             .destination(BUS_NAME)
             .and_then(|builder| builder.path(PATH))
-            .and_then(zbus::blocking::proxy::Builder::build)
+            .and_then(glide_bus::proxy::Builder::build)
             .expect("proxy");
         let interface = zbus::names::InterfaceName::try_from(INTERFACE).expect("name");
         let all = properties.get_all(interface.clone()).expect("properties");

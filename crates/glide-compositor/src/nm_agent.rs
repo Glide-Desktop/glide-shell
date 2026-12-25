@@ -1,9 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
-use zbus::{
-    blocking::{Connection, Proxy, connection::Builder},
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
-};
+use glide_bus::{Connection, Proxy, connection::Builder};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::{
     agent_prompt::{Answer, Prompt, fill},
@@ -18,7 +16,7 @@ const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
 const ALLOW_INTERACTION: u32 = 0x1;
 const REQUEST_NEW: u32 = 0x2;
 
-type Settings = HashMap<String, HashMap<String, OwnedValue>>;
+type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -102,11 +100,11 @@ fn wanted(setting: &str, connection: &Settings, hints: &[String]) -> Option<Want
 
 fn secrets(wanted: &Wanted, secret: String) -> zbus::Result<Settings> {
     let (key, value) = if wanted.kind == Kind::Vpn {
-        ("secrets".to_string(), Value::from(HashMap::from([(wanted.key.clone(), secret)])))
+        ("secrets".to_string(), Variant::from(HashMap::from([(wanted.key.clone(), secret)])))
     } else {
-        (wanted.key.clone(), Value::from(secret))
+        (wanted.key.clone(), Variant::from(secret))
     };
-    let value = OwnedValue::try_from(value).map_err(zbus::Error::Variant)?;
+    let value = OwnedVariant::try_from(value)?;
     Ok(HashMap::from([(wanted.setting.clone(), HashMap::from([(key, value)]))]))
 }
 
@@ -217,13 +215,13 @@ mod tests {
         time::Duration,
     };
 
-    fn owned(value: Value<'_>) -> OwnedValue {
-        OwnedValue::try_from(value).expect("plain values convert")
+    fn owned(value: Variant<'_>) -> OwnedVariant {
+        OwnedVariant::try_from(value).expect("plain values convert")
     }
 
-    fn connection(setting: &str, pairs: &[(&str, Value<'static>)]) -> Settings {
+    fn connection(setting: &str, pairs: &[(&str, Variant<'static>)]) -> Settings {
         let mut settings: Settings = HashMap::new();
-        settings.insert("connection".into(), HashMap::from([("id".to_string(), owned(Value::from("Home")))]));
+        settings.insert("connection".into(), HashMap::from([("id".to_string(), owned(Variant::from("Home")))]));
         settings.insert(
             setting.into(),
             pairs.iter().map(|(key, value)| ((*key).to_string(), owned(value.clone()))).collect(),
@@ -233,16 +231,16 @@ mod tests {
 
     #[test]
     fn the_secret_follows_the_kind_of_network() {
-        let psk = connection("802-11-wireless-security", &[("key-mgmt", Value::from("wpa-psk"))]);
+        let psk = connection("802-11-wireless-security", &[("key-mgmt", Variant::from("wpa-psk"))]);
         assert_eq!(wanted("802-11-wireless-security", &psk, &[]).map(|w| w.key), Some("psk".into()));
-        let wep = connection("802-11-wireless-security", &[("key-mgmt", Value::from("none"))]);
+        let wep = connection("802-11-wireless-security", &[("key-mgmt", Variant::from("none"))]);
         assert_eq!(wanted("802-11-wireless-security", &wep, &[]).map(|w| w.key), Some("wep-key0".into()));
-        let owe = connection("802-11-wireless-security", &[("key-mgmt", Value::from("owe"))]);
+        let owe = connection("802-11-wireless-security", &[("key-mgmt", Variant::from("owe"))]);
         assert_eq!(wanted("802-11-wireless-security", &owe, &[]), None, "an open network has nothing to ask");
-        let peap = connection("802-1x", &[("eap", Value::from(vec!["peap"]))]);
+        let peap = connection("802-1x", &[("eap", Variant::from(vec!["peap"]))]);
         let w = wanted("802-1x", &peap, &[]).expect("enterprise");
         assert_eq!((w.key.as_str(), w.kind), ("password", Kind::Enterprise));
-        let tls = connection("802-1x", &[("eap", Value::from(vec!["tls"]))]);
+        let tls = connection("802-1x", &[("eap", Variant::from(vec!["tls"]))]);
         assert_eq!(wanted("802-1x", &tls, &[]).map(|w| w.key), Some("private-key-password".into()));
         let vpn = connection("vpn", &[]);
         assert_eq!(
@@ -284,7 +282,7 @@ mod tests {
         let agent = serve(daemon.builder(), sink).expect("served");
         let destination = agent.unique_name().expect("a unique name").to_string();
         let network_manager = daemon.client();
-        let settings = connection("802-11-wireless-security", &[("key-mgmt", Value::from("wpa-psk"))]);
+        let settings = connection("802-11-wireless-security", &[("key-mgmt", Variant::from("wpa-psk"))]);
         let call = |flags: u32| {
             let (client, destination, settings) = (network_manager.clone(), destination.clone(), settings.clone());
             std::thread::spawn(move || {

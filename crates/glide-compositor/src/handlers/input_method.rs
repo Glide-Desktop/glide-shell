@@ -72,6 +72,6 @@ impl KeyboardShortcutsInhibitHandler for GlideState {
     }
 
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
-        self.request_shortcut_inhibit(inhibitor);
+        inhibitor.activate();
     }
 }

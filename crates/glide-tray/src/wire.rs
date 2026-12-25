@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fmt};
 
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use zbus::zvariant::{OwnedValue, Signature, Type, as_value};
+use zbus::{OwnedVariant, Signature, Type, as_variant};
 
 use crate::model::{ItemProps, WirePixmaps, admit_pixmaps, assemble};
 
@@ -13,7 +13,7 @@ pub(crate) const TOOLTIP: &str = "ToolTip";
 
 #[derive(Debug, Default)]
 pub(crate) struct Wire {
-    pub(crate) light: HashMap<String, OwnedValue>,
+    pub(crate) light: HashMap<String, OwnedVariant>,
     pub(crate) icon: WirePixmaps,
     pub(crate) attention: WirePixmaps,
     pub(crate) tooltip: Option<ToolTip>,
@@ -31,7 +31,7 @@ impl Wire {
 }
 
 impl Type for Wire {
-    const SIGNATURE: &'static Signature = <HashMap<String, OwnedValue> as Type>::SIGNATURE;
+    const SIGNATURE: &'static Signature = <HashMap<String, OwnedVariant> as Type>::SIGNATURE;
 }
 
 struct WireVisitor;
@@ -47,11 +47,11 @@ impl<'de> Visitor<'de> for WireVisitor {
         let mut wire = Wire::default();
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
-                ICON_PIXMAP => wire.icon = map.next_value::<as_value::Deserialize<'de, WirePixmaps>>()?.0,
-                ATTENTION_PIXMAP => wire.attention = map.next_value::<as_value::Deserialize<'de, WirePixmaps>>()?.0,
-                TOOLTIP => wire.tooltip = Some(map.next_value::<as_value::Deserialize<'de, ToolTip>>()?.0),
+                ICON_PIXMAP => wire.icon = map.next_value::<as_variant::Deserialize<'de, WirePixmaps>>()?.0,
+                ATTENTION_PIXMAP => wire.attention = map.next_value::<as_variant::Deserialize<'de, WirePixmaps>>()?.0,
+                TOOLTIP => wire.tooltip = Some(map.next_value::<as_variant::Deserialize<'de, ToolTip>>()?.0),
                 _ => {
-                    let value = map.next_value::<OwnedValue>()?;
+                    let value = map.next_value::<OwnedVariant>()?;
                     wire.light.insert(key, value);
                 }
             }
@@ -68,28 +68,29 @@ impl<'de> Deserialize<'de> for Wire {
 
 #[cfg(test)]
 mod tests {
-    use zbus::zvariant::{LE, Value, serialized::Context, to_bytes};
+    use zbus::Variant;
+    use zbus::wire::{LE, serialized::Context, to_bytes};
 
     use super::*;
 
-    fn encode(entries: Vec<(&str, Value<'_>)>) -> zbus::zvariant::serialized::Data<'static, 'static> {
-        let dict: HashMap<String, Value<'_>> = entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        to_bytes(Context::new_dbus(LE, 0), &dict).expect("encodes")
+    fn encode(entries: Vec<(&str, Variant<'_>)>) -> zbus::wire::serialized::Data<'static, 'static> {
+        let dict: HashMap<String, Variant<'_>> = entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        to_bytes(Context::new(LE, 0), &dict).expect("encodes")
     }
 
-    fn decode(data: &zbus::zvariant::serialized::Data<'_, '_>) -> Wire {
+    fn decode(data: &zbus::wire::serialized::Data<'_, '_>) -> Wire {
         data.deserialize::<Wire>().expect("decodes").0
     }
 
     #[test]
     fn pixmaps_and_tooltip_are_decoded_typed_and_the_rest_stays_loose() {
         let data = encode(vec![
-            ("Id", Value::from("app")),
-            ("Menu", Value::from("/not/an/object/path")),
-            (ICON_PIXMAP, Value::from(vec![(1i32, 1i32, vec![255u8, 1, 2, 3])])),
+            ("Id", Variant::from("app")),
+            ("Menu", Variant::from("/not/an/object/path")),
+            (ICON_PIXMAP, Variant::from(vec![(1i32, 1i32, vec![255u8, 1, 2, 3])])),
             (
                 TOOLTIP,
-                Value::from((
+                Variant::from((
                     String::new(),
                     Vec::<(i32, i32, Vec<u8>)>::new(),
                     String::from("Title"),
@@ -111,7 +112,7 @@ mod tests {
 
     #[test]
     fn a_mistyped_pixmap_is_an_error_so_the_caller_can_fall_back_to_single_gets() {
-        let data = encode(vec![("Id", Value::from("app")), (ICON_PIXMAP, Value::from("not a pixmap"))]);
+        let data = encode(vec![("Id", Variant::from("app")), (ICON_PIXMAP, Variant::from("not a pixmap"))]);
         assert!(data.deserialize::<Wire>().is_err());
     }
 

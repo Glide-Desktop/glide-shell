@@ -143,7 +143,7 @@ impl DaemonContext {
         };
         recent.reverse();
 
-        bundle::create_crash_bundle(
+        let summary = bundle::create_crash_bundle(
             &self.bundle_dirs,
             &self.state_dir,
             reason,
@@ -151,7 +151,12 @@ impl DaemonContext {
             version,
             gpu_summary,
             &recent,
-        )
+        )?;
+        let keep = self.store.lock().ok().and_then(|store| store.get_retention().ok());
+        if let Some(config) = keep {
+            bundle::prune_bundles(&self.bundle_dirs, usize::try_from(config.crash_bundle_keep).unwrap_or(usize::MAX));
+        }
+        Ok(summary)
     }
 }
 

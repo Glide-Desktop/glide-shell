@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use glide_bus::{Connection, MessageIterator, fdo::DBusProxy};
 use smithay::reexports::rustix::event::{PollFd, PollFlags, poll};
 use smithay::reexports::rustix::fs::inotify;
 use smithay::reexports::rustix::io::Errno;
 use smithay::reexports::udev;
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 use crate::system_info::{self, Privacy, Topics};
 
@@ -467,7 +467,7 @@ fn announced_by_the_bus(message: &zbus::Message) -> bool {
 }
 
 fn system_signal(message: &zbus::Message) -> Topics {
-    type Added = (OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>);
+    type Added = (OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>);
     let header = message.header();
     let interface = header.interface().map(|name| name.as_str().to_string()).unwrap_or_default();
     let member = header.member().map(|member| member.as_str().to_string()).unwrap_or_default();
@@ -488,7 +488,7 @@ fn system_signal(message: &zbus::Message) -> Topics {
         }
         "PropertiesChanged" if interface == PROPERTIES => {
             let Ok((name, changed, invalidated)) =
-                body.deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                body.deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
             else {
                 return Topics::empty();
             };
@@ -715,9 +715,7 @@ mod tests {
     fn only_the_bus_says_who_owns_a_name() {
         let signal = |sender: &str| {
             zbus::Message::signal("/org/freedesktop/DBus", BUS, "NameOwnerChanged")
-                .unwrap()
                 .sender(sender)
-                .unwrap()
                 .build(&(BLUEZ, "", ":1.7"))
                 .unwrap()
         };

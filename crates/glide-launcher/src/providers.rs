@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 const INTERFACE: &str = "org.gnome.Shell.SearchProvider2";
 const QUERY_TIMEOUT: Duration = Duration::from_millis(600);
@@ -34,11 +34,11 @@ pub fn terms(query: &str) -> Vec<String> {
     query.split_whitespace().map(str::to_lowercase).collect()
 }
 
-fn text(meta: &HashMap<String, OwnedValue>, key: &str) -> String {
+fn text(meta: &HashMap<String, OwnedVariant>, key: &str) -> String {
     meta.get(key).and_then(|value| String::try_from(value.try_clone().ok()?).ok()).unwrap_or_default()
 }
 
-fn ask(connection: &zbus::blocking::Connection, provider: &Provider, terms: &[String]) -> zbus::Result<Vec<Found>> {
+fn ask(connection: &glide_bus::Connection, provider: &Provider, terms: &[String]) -> zbus::Result<Vec<Found>> {
     let reply = connection.call_method(
         Some(provider.bus.as_str()),
         provider.path.as_str(),
@@ -58,7 +58,7 @@ fn ask(connection: &zbus::blocking::Connection, provider: &Provider, terms: &[St
         "GetResultMetas",
         &(ids,),
     )?;
-    let metas: Vec<HashMap<String, OwnedValue>> = reply.body().deserialize()?;
+    let metas: Vec<HashMap<String, OwnedVariant>> = reply.body().deserialize()?;
     Ok(metas
         .iter()
         .map(|meta| Found {
@@ -100,7 +100,7 @@ impl Handle {
     }
 }
 
-fn run_query(connection: &zbus::blocking::Connection, providers: &Arc<Vec<Provider>>, terms: &[String]) -> Vec<Found> {
+fn run_query(connection: &glide_bus::Connection, providers: &Arc<Vec<Provider>>, terms: &[String]) -> Vec<Found> {
     let (sender, receiver) = mpsc::channel();
     for index in 0..providers.len() {
         let (connection, providers, terms, sender) =
@@ -123,11 +123,11 @@ fn run_query(connection: &zbus::blocking::Connection, providers: &Arc<Vec<Provid
     answers.into_iter().flat_map(|(_, found)| found).collect()
 }
 
-fn connect(builder: zbus::blocking::connection::Builder<'_>) -> zbus::Result<zbus::blocking::Connection> {
+fn connect(builder: glide_bus::connection::Builder<'_>) -> zbus::Result<glide_bus::Connection> {
     builder.method_timeout(METHOD_TIMEOUT).build()
 }
 
-fn activate(connection: zbus::blocking::Connection, provider: Provider, id: String, terms: Vec<String>) {
+fn activate(connection: glide_bus::Connection, provider: Provider, id: String, terms: Vec<String>) {
     let _ = std::thread::Builder::new().name("glide-search-activate".into()).spawn(move || {
         let _ = connection.call_method(
             Some(provider.bus.as_str()),
@@ -140,7 +140,7 @@ fn activate(connection: zbus::blocking::Connection, provider: Provider, id: Stri
 }
 
 fn spawn(
-    connection: zbus::blocking::Connection, find: impl Fn() -> Vec<Provider> + Send + 'static,
+    connection: glide_bus::Connection, find: impl Fn() -> Vec<Provider> + Send + 'static,
     sink: impl Fn(u64, Vec<Found>) + Send + 'static,
 ) -> Option<Handle> {
     let (jobs, inbox) = mpsc::channel::<Job>();
@@ -173,7 +173,7 @@ fn spawn(
 }
 
 pub fn start(sink: impl Fn(u64, Vec<Found>) + Send + 'static) -> Option<Handle> {
-    let connection = connect(zbus::blocking::connection::Builder::session().ok()?).ok()?;
+    let connection = connect(glide_bus::connection::Builder::session().ok()?).ok()?;
     spawn(connection, discover, sink)
 }
 
@@ -232,10 +232,10 @@ mod tests {
             vec![terms.into_iter().collect()]
         }
 
-        fn get_result_metas(&self, ids: Vec<String>) -> Vec<HashMap<String, OwnedValue>> {
+        fn get_result_metas(&self, ids: Vec<String>) -> Vec<HashMap<String, OwnedVariant>> {
             ids.into_iter()
                 .map(|id| {
-                    let text = |text: &str| OwnedValue::try_from(zbus::zvariant::Value::from(text)).expect("a string");
+                    let text = |text: &str| OwnedVariant::try_from(zbus::Variant::from(text)).expect("a string");
                     HashMap::from([("id".to_string(), text(&id)), ("name".to_string(), text("Result"))])
                 })
                 .collect()
@@ -251,8 +251,8 @@ mod tests {
 
     struct Served {
         _bus: PrivateBus,
-        _service: zbus::blocking::Connection,
-        client: zbus::blocking::Connection,
+        _service: glide_bus::Connection,
+        client: glide_bus::Connection,
         provider: Provider,
         address: String,
     }
@@ -260,7 +260,7 @@ mod tests {
     fn serve(delay: Duration) -> Option<Served> {
         let bus = private_bus()?;
         let name = format!("org.glide.test.Provider{}", std::process::id());
-        let service = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        let service = glide_bus::connection::Builder::address(bus.address.as_str())
             .ok()?
             .name(name.as_str())
             .ok()?
@@ -268,7 +268,7 @@ mod tests {
             .ok()?
             .build()
             .ok()?;
-        let client = connect(zbus::blocking::connection::Builder::address(bus.address.as_str()).ok()?).ok()?;
+        let client = connect(glide_bus::connection::Builder::address(bus.address.as_str()).ok()?).ok()?;
         let provider = Provider { desktop_id: "test.desktop".into(), bus: name, path: BUS_PATH.into() };
         let address = bus.address.clone();
         Some(Served { _bus: bus, _service: service, client, provider, address })
@@ -304,10 +304,9 @@ mod tests {
         let Some(served) = serve(Duration::from_secs(5)) else {
             return;
         };
-        let connection = connect(
-            zbus::blocking::connection::Builder::address(served.address.as_str()).expect("the private bus address"),
-        )
-        .expect("a client connection");
+        let connection =
+            connect(glide_bus::connection::Builder::address(served.address.as_str()).expect("the private bus address"))
+                .expect("a client connection");
         let provider = served.provider;
         let (answers, received) = mpsc::channel();
         let handle = spawn(connection, Vec::new, move |generation, found| {

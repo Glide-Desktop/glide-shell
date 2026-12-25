@@ -3,7 +3,10 @@ use smithay::{
     desktop::PopupManager,
     reexports::calloop::timer::{TimeoutAction, Timer},
     reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1,
-    reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+    reexports::wayland_server::{
+        Resource,
+        protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+    },
     utils::Size,
     wayland::session_lock::{
         LockSurface, LockSurfaceConfigure, SessionLockHandler, SessionLockManagerState, SessionLocker,
@@ -20,6 +23,10 @@ impl SessionLockHandler for GlideState {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
+        if self.session_lock.as_ref().is_some_and(|lock| lock.locker.as_ref().is_some_and(Resource::is_alive)) {
+            tracing::warn!("another program asked to lock a session that is already locked");
+            return;
+        }
         tracing::info!("session locked");
         let mut lock = SessionLock::new(confirmation);
         if self.outputs_blanked || !self.backend_data.session_active() || self.space.outputs().next().is_none() {
@@ -83,7 +90,10 @@ impl SessionLockHandler for GlideState {
         self.queue_redraw();
     }
 
-    fn lock_destroyed(&mut self, _lock: &ExtSessionLockV1) {
+    fn lock_destroyed(&mut self, lock: &ExtSessionLockV1) {
+        if self.session_lock.as_ref().is_none_or(|held| held.locker.as_ref() != Some(lock)) {
+            return;
+        }
         tracing::info!("the locker gave up before the lock took hold");
         SessionLockHandler::unlock(self);
     }

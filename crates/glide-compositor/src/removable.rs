@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 
-use zbus::{
-    blocking::{Connection, MessageIterator, Proxy, fdo::DBusProxy},
-    zvariant::{OwnedObjectPath, OwnedValue},
-};
+use glide_bus::{Connection, MessageIterator, Proxy, fdo::DBusProxy};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 const UDISKS: &str = "org.freedesktop.UDisks2";
 const BLOCK: &str = "org.freedesktop.UDisks2.Block";
@@ -94,8 +92,10 @@ fn event(connection: &Connection, message: &zbus::Message) -> Option<Event> {
     }
     match header.member()?.as_str() {
         "InterfacesAdded" => {
-            let (path, interfaces) =
-                message.body().deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>().ok()?;
+            let (path, interfaces) = message
+                .body()
+                .deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>)>()
+                .ok()?;
             if !interfaces.contains_key(FILESYSTEM) {
                 return None;
             }
@@ -134,7 +134,7 @@ fn mount(path: &str) -> zbus::Result<String> {
     if let Some(first) = mounts.first() {
         return Ok(mount_point(first));
     }
-    let options: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+    let options: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
     filesystem.call_method("Mount", &(options,))?.body().deserialize::<String>()
 }
 

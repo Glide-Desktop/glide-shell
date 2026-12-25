@@ -18,7 +18,7 @@ use smithay::{
             protocol::{wl_buffer, wl_surface::WlSurface},
         },
     },
-    utils::{Logical, Point},
+    utils::{Logical, Point, Rectangle},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -67,6 +67,11 @@ impl CompositorHandler for GlideState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let bounds_before = self.window_bounds(&root);
         let unmapping = self.window_id_for_surface(surface).filter(|_| {
             with_states(surface, |states| {
                 matches!(
@@ -85,7 +90,6 @@ impl CompositorHandler for GlideState {
         if let Some(id) = unmapping {
             self.on_window_unmapped(id);
         }
-        self.queue_redraw();
         if self.drag.icon.as_ref() == Some(surface)
             && let Some(delta) = with_states(surface, |states| {
                 states.cached_state.get::<SurfaceAttributes>().current().buffer_delta.take()
@@ -93,17 +97,14 @@ impl CompositorHandler for GlideState {
         {
             self.drag.move_icon(delta);
         }
-        if !is_sync_subsurface(surface) {
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-            if let Some(window) = self.window_id_for_surface(&root).and_then(|id| self.window_map.get(&id)) {
-                window.on_commit();
-            }
+        if !is_sync_subsurface(surface)
+            && let Some(window) = self.window_id_for_surface(&root).and_then(|id| self.window_map.get(&id))
+        {
+            window.on_commit();
         }
 
         if super::layer_shell::handle_commit(self, surface) {
+            self.queue_redraw();
             return;
         }
 
@@ -116,10 +117,36 @@ impl CompositorHandler for GlideState {
             let moved_to = location_after.filter(|_| location_after != location_before);
             self.record_window_resize(&window, moved_to);
         }
+        self.redraw_after_commit(&root, bounds_before);
     }
 }
 
+#[must_use]
+fn only_outputs_showing<T>(
+    before: Option<Rectangle<i32, Logical>>, after: Option<Rectangle<i32, Logical>>, shown_elsewhere: bool,
+    outputs: Vec<T>,
+) -> Option<Vec<T>> {
+    (before.is_some() && before == after && !shown_elsewhere && !outputs.is_empty()).then_some(outputs)
+}
+
 impl GlideState {
+    fn window_bounds(&self, surface: &WlSurface) -> Option<Rectangle<i32, Logical>> {
+        self.mapped_window(surface).and_then(|window| self.space.element_bbox(&window))
+    }
+
+    fn redraw_after_commit(&mut self, root: &WlSurface, bounds_before: Option<Rectangle<i32, Logical>>) {
+        let shown_elsewhere = self.overview.is_some()
+            || self.session_lock.is_some()
+            || self.dock.preview_index().is_some()
+            || !self.session.screen_shares.is_empty();
+        let outputs =
+            self.mapped_window(root).map(|window| self.space.outputs_for_element(&window)).unwrap_or_default();
+        match only_outputs_showing(bounds_before, self.window_bounds(root), shown_elsewhere, outputs) {
+            Some(outputs) => outputs.iter().for_each(|output| self.queue_redraw_output(output)),
+            None => self.queue_redraw(),
+        }
+    }
+
     fn wait_for_buffer(&mut self, surface: &WlSurface) {
         let mut acquire = None;
         let dmabuf = with_states(surface, |states| {
@@ -231,5 +258,22 @@ impl BufferHandler for GlideState {
 impl ShmHandler for GlideState {
     fn shm_state(&self) -> &ShmState {
         &self.protocols.shm_state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_outputs_showing;
+    use smithay::utils::Rectangle;
+
+    #[test]
+    fn only_a_settled_window_redraws_just_its_own_monitors() {
+        let at = |x: i32| Some(Rectangle::new((x, 0).into(), (100, 100).into()));
+        assert_eq!(only_outputs_showing(at(0), at(0), false, vec!["left"]), Some(vec!["left"]));
+        assert_eq!(only_outputs_showing(at(0), at(50), false, vec!["left"]), None, "it moved or changed size");
+        assert_eq!(only_outputs_showing(None, at(0), false, vec!["left"]), None, "it has just appeared");
+        assert_eq!(only_outputs_showing(None, None, false, vec!["left"]), None, "not a mapped window");
+        assert_eq!(only_outputs_showing(at(0), at(0), true, vec!["left"]), None, "a preview shows it elsewhere");
+        assert_eq!(only_outputs_showing::<&str>(at(0), at(0), false, Vec::new()), None, "no monitor is known");
     }
 }

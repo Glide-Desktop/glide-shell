@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
+use glide_bus::{Connection, Proxy};
+use zbus::{ObjectPath, OwnedObjectPath, Variant};
 
 use crate::abort::Abort;
 use crate::wfd;
@@ -66,21 +66,21 @@ impl Subnet {
     }
 }
 
-type Settings<'a> = HashMap<&'static str, HashMap<&'static str, Value<'a>>>;
+type Settings<'a> = HashMap<&'static str, HashMap<&'static str, Variant<'a>>>;
 
 #[must_use]
 pub(crate) fn connection_settings(peer_address: &str) -> Settings<'static> {
     let connection = HashMap::from([
-        ("type", Value::from("wifi-p2p")),
-        ("id", Value::from(CONNECTION_ID)),
-        ("autoconnect", Value::from(false)),
+        ("type", Variant::from("wifi-p2p")),
+        ("id", Variant::from(CONNECTION_ID)),
+        ("autoconnect", Variant::from(false)),
     ]);
     let p2p = HashMap::from([
-        ("peer", Value::from(peer_address.to_string())),
-        ("wfd-ies", Value::from(wfd::source_subelements())),
+        ("peer", Variant::from(peer_address.to_string())),
+        ("wfd-ies", Variant::from(wfd::source_subelements())),
     ]);
-    let ipv4 = HashMap::from([("method", Value::from("auto"))]);
-    let ipv6 = HashMap::from([("method", Value::from("ignore"))]);
+    let ipv4 = HashMap::from([("method", Variant::from("auto"))]);
+    let ipv6 = HashMap::from([("method", Variant::from("ignore"))]);
     HashMap::from([("connection", connection), ("wifi-p2p", p2p), ("ipv4", ipv4), ("ipv6", ipv6)])
 }
 
@@ -125,7 +125,7 @@ pub(crate) const fn no_device(iwd: bool) -> &'static str {
 }
 
 fn iwd_running(bus: &Connection) -> bool {
-    let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(bus) else {
+    let Ok(dbus) = glide_bus::fdo::DBusProxy::new(bus) else {
         return false;
     };
     let Ok(name) = zbus::names::BusName::try_from(IWD) else {
@@ -179,7 +179,7 @@ impl P2p {
     }
 
     pub(crate) fn start_find(&self, seconds: i32) -> Result<(), String> {
-        let options = HashMap::from([("timeout", Value::from(seconds.clamp(1, 600)))]);
+        let options = HashMap::from([("timeout", Variant::from(seconds.clamp(1, 600)))]);
         self.p2p()?.call::<_, _, ()>("StartFind", &(options,)).map_err(failed)
     }
 
@@ -209,9 +209,9 @@ impl P2p {
         &self, peer: &Peer, timeout: Duration, stopped: &std::sync::mpsc::Receiver<()>,
     ) -> Result<OwnedObjectPath, Abort> {
         let nm = Proxy::new(&self.bus, NM, NM_PATH, NM).map_err(failed)?;
-        let options = HashMap::from([("persist", Value::from("volatile"))]);
+        let options = HashMap::from([("persist", Variant::from("volatile"))]);
         let specific = ObjectPath::try_from(peer.path.as_str()).map_err(failed)?;
-        let (_, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, zbus::zvariant::OwnedValue>) = nm
+        let (_, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, zbus::OwnedVariant>) = nm
             .call(
                 "AddAndActivateConnection2",
                 &(connection_settings(&peer.address), self.device.as_ref(), specific, options),
@@ -242,7 +242,7 @@ impl P2p {
     pub(crate) fn local_address(&self, active: &OwnedObjectPath) -> Option<Subnet> {
         let config: OwnedObjectPath =
             Proxy::new(&self.bus, NM, active.as_str(), ACTIVE).ok()?.get_property("Ip4Config").ok()?;
-        let addresses: Vec<HashMap<String, zbus::zvariant::OwnedValue>> =
+        let addresses: Vec<HashMap<String, zbus::OwnedVariant>> =
             Proxy::new(&self.bus, NM, config.as_str(), IP4_CONFIG).ok()?.get_property("AddressData").ok()?;
         addresses.iter().find_map(|entry| {
             let address = String::try_from(entry.get("address")?.try_clone().ok()?).ok()?;
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(connection_state(fdo(zbus::fdo::Error::NoReply("slow".into()))), None);
         assert_eq!(connection_state(Err(zbus::Error::Failure("busy".into()))), None);
 
-        let reply = zbus::Message::method_call("/", "Get").unwrap().build(&()).unwrap();
+        let reply = zbus::Message::method_call("/", "Get").build(&()).unwrap();
         let method_error = |name: &str| {
             Err(zbus::Error::MethodError(zbus::names::OwnedErrorName::try_from(name).unwrap(), None, reply.clone()))
         };
@@ -324,10 +324,10 @@ mod tests {
     #[test]
     fn the_connection_carries_glides_wfd_ies_and_is_never_saved_as_autoconnect() {
         let settings = connection_settings("aa:bb:cc:dd:ee:ff");
-        assert_eq!(settings["connection"]["type"], Value::from("wifi-p2p"));
-        assert_eq!(settings["connection"]["autoconnect"], Value::from(false));
-        assert_eq!(settings["wifi-p2p"]["peer"], Value::from("aa:bb:cc:dd:ee:ff"));
-        assert_eq!(settings["wifi-p2p"]["wfd-ies"], Value::from(wfd::source_subelements()));
-        assert_eq!(settings["ipv6"]["method"], Value::from("ignore"));
+        assert_eq!(settings["connection"]["type"], Variant::from("wifi-p2p"));
+        assert_eq!(settings["connection"]["autoconnect"], Variant::from(false));
+        assert_eq!(settings["wifi-p2p"]["peer"], Variant::from("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(settings["wifi-p2p"]["wfd-ies"], Variant::from(wfd::source_subelements()));
+        assert_eq!(settings["ipv6"]["method"], Variant::from("ignore"));
     }
 }

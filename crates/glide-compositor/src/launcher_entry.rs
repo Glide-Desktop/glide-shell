@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use glide_appmenu::strip_mnemonic;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 pub const INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
 const RULE: &str = "type='signal',interface='com.canonical.Unity.LauncherEntry',member='Update'";
@@ -43,10 +43,10 @@ pub fn gone(bus: String) -> EntryUpdate {
     EntryUpdate { quicklist: Some(Quicklist { bus, path: String::new(), items: Vec::new() }), ..EntryUpdate::default() }
 }
 
-type MenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+type MenuNode = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
 #[must_use]
-pub fn quick_items(children: Vec<OwnedValue>) -> Vec<(i32, String)> {
+pub fn quick_items(children: Vec<OwnedVariant>) -> Vec<(i32, String)> {
     children
         .into_iter()
         .filter_map(|child| {
@@ -63,7 +63,7 @@ pub fn quick_items(children: Vec<OwnedValue>) -> Vec<(i32, String)> {
         .collect()
 }
 
-fn fetch_quicklist(connection: &zbus::blocking::Connection, bus: &str, path: &str) -> Option<Vec<(i32, String)>> {
+fn fetch_quicklist(connection: &glide_bus::Connection, bus: &str, path: &str) -> Option<Vec<(i32, String)>> {
     let reply = connection
         .call_method(Some(bus), path, Some(DBUSMENU), "GetLayout", &(0_i32, 1_i32, Vec::<String>::new()))
         .ok()?;
@@ -71,22 +71,22 @@ fn fetch_quicklist(connection: &zbus::blocking::Connection, bus: &str, path: &st
     Some(quick_items(root.2))
 }
 
-fn quicklist_path(props: &HashMap<String, OwnedValue>) -> Option<String> {
+fn quicklist_path(props: &HashMap<String, OwnedVariant>) -> Option<String> {
     let value = props.get("quicklist")?;
-    String::try_from(value.try_clone().ok()?).ok().or_else(|| {
-        zbus::zvariant::OwnedObjectPath::try_from(value.try_clone().ok()?).ok().map(|path| path.to_string())
-    })
+    String::try_from(value.try_clone().ok()?)
+        .ok()
+        .or_else(|| zbus::OwnedObjectPath::try_from(value.try_clone().ok()?).ok().map(|path| path.to_string()))
 }
 
 pub fn click(bus: String, path: String, id: i32) {
     let _ = std::thread::Builder::new().name("glide-quicklist".into()).spawn(move || {
-        if let Ok(connection) = zbus::blocking::Connection::session() {
+        if let Ok(connection) = glide_bus::Connection::session() {
             let _ = connection.call_method(
                 Some(bus.as_str()),
                 path.as_str(),
                 Some(DBUSMENU),
                 "Event",
-                &(id, "clicked", zbus::zvariant::Value::from(0_i32), 0_u32),
+                &(id, "clicked", zbus::Variant::from(0_i32), 0_u32),
             );
         }
     });
@@ -127,7 +127,7 @@ pub fn desktop_id(app_uri: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-fn integer(value: &OwnedValue) -> Option<i64> {
+fn integer(value: &OwnedVariant) -> Option<i64> {
     i64::try_from(value)
         .ok()
         .or_else(|| i32::try_from(value).ok().map(i64::from))
@@ -136,7 +136,7 @@ fn integer(value: &OwnedValue) -> Option<i64> {
 }
 
 #[must_use]
-pub fn parse_update(props: &HashMap<String, OwnedValue>) -> EntryUpdate {
+pub fn parse_update(props: &HashMap<String, OwnedVariant>) -> EntryUpdate {
     let boolean = |key: &str| props.get(key).and_then(|v| bool::try_from(v).ok());
     EntryUpdate {
         count: props.get("count").and_then(integer),
@@ -149,12 +149,12 @@ pub fn parse_update(props: &HashMap<String, OwnedValue>) -> EntryUpdate {
 }
 
 pub fn start(sink: impl Fn(String, EntryUpdate) + Send + 'static) -> anyhow::Result<()> {
-    let connection = zbus::blocking::Connection::session()?;
-    let bus = zbus::blocking::fdo::DBusProxy::new(&connection)?;
+    let connection = glide_bus::Connection::session()?;
+    let bus = glide_bus::fdo::DBusProxy::new(&connection)?;
     bus.add_match_rule(zbus::MatchRule::try_from(RULE)?)?;
     bus.add_match_rule(zbus::MatchRule::try_from(OWNER_RULE)?)?;
     std::thread::Builder::new().name("glide-launcher-entry".into()).spawn(move || {
-        for message in zbus::blocking::MessageIterator::from(&connection) {
+        for message in glide_bus::MessageIterator::from(&connection) {
             let Ok(message) = message else {
                 continue;
             };
@@ -169,7 +169,7 @@ pub fn start(sink: impl Fn(String, EntryUpdate) + Send + 'static) -> anyhow::Res
             if !relevant {
                 continue;
             }
-            let Ok((uri, props)) = message.body().deserialize::<(String, HashMap<String, OwnedValue>)>() else {
+            let Ok((uri, props)) = message.body().deserialize::<(String, HashMap<String, OwnedVariant>)>() else {
                 continue;
             };
             let Some(id) = desktop_id(&uri) else {
@@ -204,16 +204,16 @@ mod tests {
         let server = bus
             .builder()
             .serve_at(glide_app::quicklist::PATH, menu)
-            .and_then(zbus::blocking::connection::Builder::build)
+            .and_then(glide_bus::connection::Builder::build)
             .expect("serve");
         let owner = server.unique_name().expect("unique name").to_string();
         let client = bus.client();
         let items = fetch_quicklist(&client, &owner, glide_app::quicklist::PATH).expect("layout");
         assert_eq!(items, [(1, "_New Tab".to_string()), (2, "New Window".to_string())]);
     }
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
-    fn owned(value: &Value<'_>) -> OwnedValue {
+    fn owned(value: &Variant<'_>) -> OwnedVariant {
         value.try_to_owned().expect("plain values convert")
     }
 
@@ -227,16 +227,16 @@ mod tests {
     #[test]
     fn a_partial_update_only_touches_the_keys_it_carries() {
         let mut props = HashMap::new();
-        props.insert("count".to_string(), owned(&Value::I64(7)));
-        props.insert("count-visible".to_string(), owned(&Value::Bool(true)));
+        props.insert("count".to_string(), owned(&Variant::I64(7)));
+        props.insert("count-visible".to_string(), owned(&Variant::Bool(true)));
         let mut state = EntryState::default();
         state.merge(&parse_update(&props));
         assert_eq!(state.badge().count, Some(7));
         assert_eq!(state.badge().progress, None);
 
         let mut props = HashMap::new();
-        props.insert("progress".to_string(), owned(&Value::F64(0.25)));
-        props.insert("progress-visible".to_string(), owned(&Value::Bool(true)));
+        props.insert("progress".to_string(), owned(&Variant::F64(0.25)));
+        props.insert("progress-visible".to_string(), owned(&Variant::Bool(true)));
         state.merge(&parse_update(&props));
         assert_eq!(state.badge().count, Some(7), "the count survives");
         assert_eq!(state.badge().progress, Some(0.25));
@@ -254,8 +254,8 @@ mod tests {
     #[test]
     fn counts_sent_as_narrower_integers_are_still_read() {
         let mut props = HashMap::new();
-        props.insert("count".to_string(), owned(&Value::I32(3)));
-        props.insert("urgent".to_string(), owned(&Value::Bool(true)));
+        props.insert("count".to_string(), owned(&Variant::I32(3)));
+        props.insert("urgent".to_string(), owned(&Variant::Bool(true)));
         let update = parse_update(&props);
         assert_eq!(update.count, Some(3));
         assert_eq!(update.urgent, Some(true));

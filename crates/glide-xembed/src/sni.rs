@@ -169,15 +169,14 @@ impl Item {
 }
 
 pub struct Exported {
-    connection: zbus::blocking::Connection,
+    connection: glide_bus::Connection,
     name: String,
     look: Arc<Mutex<Look>>,
 }
 
 impl Exported {
     pub fn on(
-        builder: zbus::blocking::connection::Builder<'_>, name: String, window: u32, look: Look,
-        clicker: Arc<dyn Clicker>,
+        builder: glide_bus::connection::Builder<'_>, name: String, window: u32, look: Look, clicker: Arc<dyn Clicker>,
     ) -> zbus::Result<Self> {
         let look = Arc::new(Mutex::new(look));
         let item = Item { window, look: Arc::clone(&look), clicker };
@@ -186,7 +185,7 @@ impl Exported {
     }
 
     pub fn session(name: String, window: u32, look: Look, clicker: Arc<dyn Clicker>) -> zbus::Result<Self> {
-        Self::on(zbus::blocking::connection::Builder::session()?, name, window, look, clicker)
+        Self::on(glide_bus::connection::Builder::session()?, name, window, look, clicker)
     }
 
     #[must_use]
@@ -203,17 +202,17 @@ impl Exported {
         let item = self.connection.object_server().interface::<_, Item>(PATH)?;
         let emitter = item.signal_emitter();
         if before.icon != look.icon {
-            zbus::block_on(Item::new_icon(emitter))?;
+            glide_bus::block_on(Item::new_icon(emitter))?;
         }
         if before.title != look.title {
-            zbus::block_on(Item::new_title(emitter))?;
-            zbus::block_on(Item::new_tool_tip(emitter))?;
+            glide_bus::block_on(Item::new_title(emitter))?;
+            glide_bus::block_on(Item::new_tool_tip(emitter))?;
         }
         Ok(())
     }
 }
 
-pub fn register(connection: &zbus::blocking::Connection, service: &str) -> zbus::Result<()> {
+pub fn register(connection: &glide_bus::Connection, service: &str) -> zbus::Result<()> {
     connection.call_method(Some(WATCHER), WATCHER_PATH, Some(WATCHER), "RegisterStatusNotifierItem", &(service,))?;
     Ok(())
 }

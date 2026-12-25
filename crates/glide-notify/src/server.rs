@@ -4,12 +4,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 use crate::{
     hints,
     model::{
-        CloseReason, Notification, NotifyEvent, Reply, capabilities, plain_text, resolve_timeout, sanitize_body,
+        CloseReason, Notification, NotifyEvent, Reply, capabilities, plain_text, resolve_timeout, sanitize_body, short,
         split_actions,
     },
 };
@@ -207,7 +207,7 @@ impl Service {
     }
 }
 
-fn first_string(hint_map: &HashMap<String, OwnedValue>, keys: &[&str]) -> String {
+fn first_string(hint_map: &HashMap<String, OwnedVariant>, keys: &[&str]) -> String {
     keys.iter().map(|key| hints::string(hint_map, key)).find(|value| !value.is_empty()).unwrap_or_default()
 }
 
@@ -226,15 +226,15 @@ fn release_owner(inner: &Shared, sink: &Sink, owner: &str) -> bool {
 impl Service {
     fn notify(
         &self, app_name: String, replaces_id: u32, app_icon: String, summary: String, body: String,
-        actions: Vec<String>, hint_map: HashMap<String, OwnedValue>, expire_timeout: i32,
+        actions: Vec<String>, hint_map: HashMap<String, OwnedVariant>, expire_timeout: i32,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<u32> {
         let urgency = hints::urgency(&hint_map);
         let (buttons, has_default, has_settings, reply_label) = split_actions(&actions);
         let reply = reply_label.map(|label| Reply {
             key: crate::model::ACTION_INLINE_REPLY.to_string(),
-            label,
-            placeholder: hints::string(&hint_map, "x-kde-reply-placeholder-text"),
+            label: short(label),
+            placeholder: short(hints::string(&hint_map, "x-kde-reply-placeholder-text")),
             secret: false,
         });
 
@@ -253,7 +253,7 @@ impl Service {
         let mut notification = Notification {
             id: replaces_id,
             sender: Self::sender(&header),
-            app_name,
+            app_name: short(app_name),
             desktop_entry: hints::string(&hint_map, "desktop-entry"),
             origin_device: hints::string(&hint_map, "x-glide-origin-device"),
             app_icon,
@@ -294,7 +294,8 @@ impl Service {
         if revoked {
             let reason = CloseReason::Revoked;
             let signal = zbus::message::Message::signal(OBJECT_PATH, BUS_NAME, "NotificationClosed")
-                .and_then(|builder| builder.destination(sender.as_str())?.build(&(id, reason.as_wire())));
+                .destination(sender.as_str())
+                .build(&(id, reason.as_wire()));
             match signal {
                 Ok(signal) => {
                     if let Err(err) = emitter.connection().send(&signal).await {
@@ -317,7 +318,7 @@ impl Service {
     }
 
     async fn inhibit(
-        &self, desktop_entry: String, reason: String, hints: HashMap<String, OwnedValue>,
+        &self, desktop_entry: String, reason: String, hints: HashMap<String, OwnedVariant>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
     ) -> zbus::fdo::Result<u32> {
@@ -362,10 +363,9 @@ impl std::fmt::Debug for NotifyHandle {
 impl NotifyHandle {
     fn emit<B>(&self, member: &str, destination: &str, body: &B)
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
+        B: serde::Serialize + zbus::DynamicType,
     {
-        let built = zbus::message::Message::signal(OBJECT_PATH, BUS_NAME, member)
-            .and_then(|builder| builder.destination(destination)?.build(body));
+        let built = zbus::message::Message::signal(OBJECT_PATH, BUS_NAME, member).destination(destination).build(body);
         match built {
             Ok(message) => {
                 if self.outbox.send(message).is_err() {
@@ -416,7 +416,7 @@ pub fn start(sink: Sink) -> anyhow::Result<NotifyHandle> {
     let inner: Shared = Arc::new(Mutex::new(Inner::new()));
     let service = Service { sink: Arc::clone(&sink), inner: Arc::clone(&inner) };
 
-    let connection = zbus::blocking::connection::Builder::session()?.serve_at(OBJECT_PATH, service)?.build()?;
+    let connection = glide_bus::connection::Builder::session()?.serve_at(OBJECT_PATH, service)?.build()?;
     claim_name(&connection)?;
 
     watch_owners(&connection, Arc::clone(&inner), sink);
@@ -426,9 +426,9 @@ pub fn start(sink: Sink) -> anyhow::Result<NotifyHandle> {
     Ok(NotifyHandle { outbox, inner })
 }
 
-fn claim_name(connection: &zbus::blocking::Connection) -> anyhow::Result<()> {
+fn claim_name(connection: &glide_bus::Connection) -> anyhow::Result<()> {
     use zbus::fdo::{RequestNameFlags, RequestNameReply};
-    let flags = RequestNameFlags::ReplaceExisting | RequestNameFlags::DoNotQueue;
+    let flags = RequestNameFlags::REPLACE_EXISTING | RequestNameFlags::DO_NOT_QUEUE;
     match connection.request_name_with_flags(BUS_NAME, flags) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
         Ok(_) | Err(zbus::Error::NameTaken) => anyhow::bail!("another notification daemon owns {BUS_NAME}"),
@@ -436,9 +436,7 @@ fn claim_name(connection: &zbus::blocking::Connection) -> anyhow::Result<()> {
     }
 }
 
-fn start_sender(
-    connection: zbus::blocking::Connection,
-) -> anyhow::Result<std::sync::mpsc::Sender<zbus::message::Message>> {
+fn start_sender(connection: glide_bus::Connection) -> anyhow::Result<std::sync::mpsc::Sender<zbus::message::Message>> {
     let (outbox, messages) = std::sync::mpsc::channel::<zbus::message::Message>();
     std::thread::Builder::new().name("glide-notify-signals".into()).spawn(move || {
         for message in messages {
@@ -450,8 +448,8 @@ fn start_sender(
     Ok(outbox)
 }
 
-fn watch_owners(connection: &zbus::blocking::Connection, inner: Shared, sink: Sink) {
-    let signals = zbus::blocking::fdo::DBusProxy::new(connection).and_then(|proxy| proxy.receive_name_owner_changed());
+fn watch_owners(connection: &glide_bus::Connection, inner: Shared, sink: Sink) {
+    let signals = glide_bus::fdo::DBusProxy::new(connection).and_then(|proxy| proxy.receive_name_owner_changed());
     let signals = match signals {
         Ok(signals) => signals,
         Err(err) => {
@@ -484,8 +482,8 @@ fn watch_owners(connection: &zbus::blocking::Connection, inner: Shared, sink: Si
             if release_owner(&inner, &sink, args.name().as_str())
                 && let Ok(interface) = interface.as_ref()
             {
-                let service = interface.get();
-                if let Err(err) = zbus::block_on(service.inhibited_changed(interface.signal_emitter())) {
+                let service = glide_bus::block_on(interface.get());
+                if let Err(err) = glide_bus::block_on(service.inhibited_changed(interface.signal_emitter())) {
                     tracing::debug!("failed to emit Inhibited change: {err}");
                 }
             }

@@ -115,6 +115,7 @@ impl Dispatch<ZwlrGammaControlV1, GlobalData> for GlideState {
         gamma.controls.retain(|(control, _)| control != resource);
         if let Some(output) = output {
             state.reset_gamma(&output);
+            state.paint_night_light();
         }
     }
 }

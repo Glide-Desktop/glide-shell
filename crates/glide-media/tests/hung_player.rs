@@ -9,7 +9,7 @@ struct HungPlayer;
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl HungPlayer {
     #[zbus(property)]
-    fn metadata(&self) -> std::collections::HashMap<String, zbus::zvariant::OwnedValue> {
+    fn metadata(&self) -> std::collections::HashMap<String, zbus::OwnedVariant> {
         std::thread::sleep(Duration::from_secs(10));
         std::collections::HashMap::new()
     }
@@ -17,13 +17,13 @@ impl HungPlayer {
 
 #[test]
 fn a_hung_player_never_blocks_the_calling_thread() {
-    if zbus::blocking::Connection::session().is_err() {
+    if glide_bus::Connection::session().is_err() {
         eprintln!("no session bus; skipping");
         return;
     }
 
     let bus_name = format!("org.mpris.MediaPlayer2.glidehung{}", std::process::id());
-    let _player = zbus::blocking::connection::Builder::session()
+    let _player = glide_bus::connection::Builder::session()
         .expect("session bus")
         .name(bus_name.as_str())
         .expect("a free name")

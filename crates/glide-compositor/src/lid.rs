@@ -48,6 +48,12 @@ impl GlideState {
             for panel in panels {
                 tracing::info!(output = %panel.name(), "lid closed with another display, switching the panel off");
                 self.space.unmap_output(&panel);
+                let on_panel = self.layer_focus.as_ref().is_some_and(|focus| {
+                    smithay::desktop::layer_map_for_output(&panel).layers().any(|layer| layer == focus)
+                });
+                if on_panel {
+                    self.layer_focus = None;
+                }
                 self.session.lid_hidden.push(panel);
                 changed = true;
             }

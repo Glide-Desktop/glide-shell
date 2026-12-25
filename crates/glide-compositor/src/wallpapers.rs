@@ -132,19 +132,25 @@ impl GlideState {
             return;
         };
         let step = step(SystemTime::now(), general.wallpaper_interval_minutes);
-        let picture = slide(pictures_in(&folder), step).or_else(|| general.wallpaper.clone());
         self.session.wallpapers.slide = Some((folder, step));
-        show(picture, self.redraw_when_loaded());
+        self.load_slide(step);
     }
 
     pub fn tick_wallpaper(&mut self) {
         let general = &self.session.config.general;
         let step = step(SystemTime::now(), general.wallpaper_interval_minutes);
-        let Some((folder, shown)) = self.session.wallpapers.slide.as_mut().filter(|(_, shown)| *shown != step) else {
+        let Some((_, shown)) = self.session.wallpapers.slide.as_mut().filter(|(_, shown)| *shown != step) else {
             return;
         };
         *shown = step;
-        let (folder, fallback) = (folder.clone(), general.wallpaper.clone());
+        self.load_slide(step);
+    }
+
+    fn load_slide(&self, step: u64) {
+        let Some((folder, _)) = self.session.wallpapers.slide.as_ref() else {
+            return;
+        };
+        let (folder, fallback) = (folder.clone(), self.session.config.general.wallpaper.clone());
         let sender = self.redraw_when_loaded();
         let work = move || show(slide(pictures_in(&folder), step).or(fallback), sender);
         if let Err(err) = std::thread::Builder::new().name("glide-slideshow".into()).spawn(work) {

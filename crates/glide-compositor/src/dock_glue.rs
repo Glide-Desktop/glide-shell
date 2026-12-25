@@ -239,6 +239,7 @@ impl GlideState {
             }
             let title = self.window_title(id).filter(|title| !title.trim().is_empty());
             let name = index_name.or(title).unwrap_or_else(|| key.clone());
+            let name: String = name.chars().take(128).collect();
             apps.push(crate::dock::RunningApp { name, app_id: key, focused: is_focused, windows: 1 });
         }
 

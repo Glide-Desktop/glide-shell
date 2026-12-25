@@ -39,14 +39,28 @@ impl Owned {
     }
 }
 
+const MAX_WRITERS: usize = 64;
+
 pub fn write(selection: Owned, mime: String, fd: std::os::fd::OwnedFd) {
-    std::thread::spawn(move || {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WRITERS: AtomicUsize = AtomicUsize::new(0);
+    if WRITERS.fetch_add(1, Ordering::Relaxed) >= MAX_WRITERS {
+        WRITERS.fetch_sub(1, Ordering::Relaxed);
+        tracing::warn!("too many unfinished clipboard transfers, refusing another");
+        return;
+    }
+    let work = move || {
         use std::io::Write;
         let mut file = std::fs::File::from(fd);
         if let Err(err) = file.write_all(selection.bytes(&mime)) {
             tracing::debug!(?err, "a clipboard reader went away mid-transfer");
         }
-    });
+        WRITERS.fetch_sub(1, Ordering::Relaxed);
+    };
+    if let Err(err) = std::thread::Builder::new().name("glide-clipboard".into()).spawn(work) {
+        WRITERS.fetch_sub(1, Ordering::Relaxed);
+        tracing::warn!(?err, "could not start a clipboard transfer");
+    }
 }
 
 #[cfg(test)]

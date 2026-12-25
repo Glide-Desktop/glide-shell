@@ -65,6 +65,7 @@ mod screen_share;
 mod screencopy;
 mod screenshot_ui;
 mod session_end;
+mod share_ui;
 mod shell_bus;
 mod shortcut_guard;
 mod shot;
@@ -250,7 +251,7 @@ fn tick_event_loop(state: &mut GlideState) {
     let launcher_animating = state.tick_launcher();
     let switcher_animating = state.tick_switcher();
     let power_dialog_animating = state.tick_power_dialog();
-    let cursor_animating = state.is_cursor_animating();
+    let share_picker_animating = state.tick_share_picker();
     let toasts_animating = state.notifications.settle();
     let snap_animating = state.settle_snap_preview();
     let topbar_animating = state.topbar.is_animating();
@@ -288,7 +289,7 @@ fn tick_event_loop(state: &mut GlideState) {
         || launcher_animating
         || switcher_animating
         || power_dialog_animating
-        || cursor_animating
+        || share_picker_animating
         || find_cursor_animating
         || flash_animating
         || login_animating

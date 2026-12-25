@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 pub const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
 pub const WATCHER_PATH: &str = "/StatusNotifierWatcher";
@@ -36,7 +36,7 @@ impl Address {
             return None;
         }
         if service.starts_with('/') {
-            zbus::zvariant::ObjectPath::try_from(service).ok()?;
+            zbus::ObjectPath::try_from(service).ok()?;
             let bus = sender.filter(|bus| plausible_bus(bus))?;
             return Some(Self { bus: bus.to_string(), path: service.to_string() });
         }
@@ -45,7 +45,7 @@ impl Address {
             Some((bus, rest)) => (bus, format!("/{rest}")),
             None => (service, DEFAULT_ITEM_PATH.to_string()),
         };
-        zbus::zvariant::ObjectPath::try_from(path.as_str()).ok()?;
+        zbus::ObjectPath::try_from(path.as_str()).ok()?;
         plausible_bus(bus).then(|| Self { bus: bus.to_string(), path })
     }
 
@@ -276,34 +276,34 @@ impl ItemProps {
     }
 }
 
-fn text(value: &Value<'_>) -> Option<String> {
+fn text(value: &Variant<'_>) -> Option<String> {
     match value {
-        Value::Str(text) => Some(text.to_string()),
-        Value::ObjectPath(path) => Some(path.to_string()),
-        Value::Value(inner) => text(inner),
+        Variant::Str(text) => Some(text.to_string()),
+        Variant::ObjectPath(path) => Some(path.to_string()),
+        Variant::Variant(inner) => text(inner),
         _ => None,
     }
 }
 
-fn unwrap_variant<'a>(value: &'a Value<'a>) -> &'a Value<'a> {
+fn unwrap_variant<'a>(value: &'a Variant<'a>) -> &'a Variant<'a> {
     match value {
-        Value::Value(inner) => inner,
+        Variant::Variant(inner) => inner,
         other => other,
     }
 }
 
-fn pixmaps(value: &Value<'_>) -> Vec<Pixmap> {
-    let Value::Array(array) = unwrap_variant(value) else {
+fn pixmaps(value: &Variant<'_>) -> Vec<Pixmap> {
+    let Variant::Array(array) = unwrap_variant(value) else {
         return Vec::new();
     };
     let raw = array
         .iter()
         .filter_map(|entry| {
-            let Value::Structure(structure) = entry else {
+            let Variant::Structure(structure) = entry else {
                 return None;
             };
             let fields = structure.fields();
-            let (Some(Value::I32(width)), Some(Value::I32(height)), Some(Value::Array(data))) =
+            let (Some(Variant::I32(width)), Some(Variant::I32(height)), Some(Variant::Array(data))) =
                 (fields.first(), fields.get(1), fields.get(2))
             else {
                 return None;
@@ -314,7 +314,7 @@ fn pixmaps(value: &Value<'_>) -> Vec<Pixmap> {
             let argb = data
                 .iter()
                 .map(|byte| match byte {
-                    Value::U8(byte) => Some(*byte),
+                    Variant::U8(byte) => Some(*byte),
                     _ => None,
                 })
                 .collect::<Option<Vec<u8>>>()?;
@@ -324,8 +324,8 @@ fn pixmaps(value: &Value<'_>) -> Vec<Pixmap> {
     admit_pixmaps(raw)
 }
 
-fn tooltip(value: &Value<'_>) -> (String, String) {
-    let Value::Structure(structure) = unwrap_variant(value) else {
+fn tooltip(value: &Variant<'_>) -> (String, String) {
+    let Variant::Structure(structure) = unwrap_variant(value) else {
         return Default::default();
     };
     let field = |index| structure.fields().get(index).and_then(text);
@@ -333,14 +333,14 @@ fn tooltip(value: &Value<'_>) -> (String, String) {
 }
 
 #[must_use]
-pub fn parse_props<S: std::hash::BuildHasher>(map: &HashMap<String, OwnedValue, S>) -> ItemProps {
+pub fn parse_props<S: std::hash::BuildHasher>(map: &HashMap<String, OwnedVariant, S>) -> ItemProps {
     let pixmaps = |key: &str| map.get(key).map(|value| pixmaps(value)).unwrap_or_default();
     let tooltip = map.get("ToolTip").map(|v| tooltip(v)).unwrap_or_default();
     assemble(map, pixmaps("IconPixmap"), pixmaps("AttentionIconPixmap"), tooltip)
 }
 
 pub(crate) fn assemble<S: std::hash::BuildHasher>(
-    map: &HashMap<String, OwnedValue, S>, icon_pixmaps: Vec<Pixmap>, attention_pixmaps: Vec<Pixmap>,
+    map: &HashMap<String, OwnedVariant, S>, icon_pixmaps: Vec<Pixmap>, attention_pixmaps: Vec<Pixmap>,
     (tooltip_title, tooltip_body): (String, String),
 ) -> ItemProps {
     let text = |key: &str| map.get(key).and_then(|value| text(value));
@@ -357,7 +357,7 @@ pub(crate) fn assemble<S: std::hash::BuildHasher>(
         tooltip_title,
         tooltip_body,
         menu: text("Menu").filter(|path| path.starts_with('/') && path != "/" && path != NO_DBUSMENU),
-        item_is_menu: map.get("ItemIsMenu").is_some_and(|value| matches!(&**value, Value::Bool(true))),
+        item_is_menu: map.get("ItemIsMenu").is_some_and(|value| matches!(&**value, Variant::Bool(true))),
     }
 }
 
@@ -596,21 +596,21 @@ mod tests {
 
     #[test]
     fn properties_are_read_from_the_variant_map() {
-        let mut map: HashMap<String, OwnedValue> = HashMap::new();
-        let put = |map: &mut HashMap<String, OwnedValue>, key: &str, value: Value<'_>| {
+        let mut map: HashMap<String, OwnedVariant> = HashMap::new();
+        let put = |map: &mut HashMap<String, OwnedVariant>, key: &str, value: Variant<'_>| {
             map.insert(key.into(), value.try_to_owned().expect("owned"));
         };
-        put(&mut map, "Id", Value::from("nm-applet"));
-        put(&mut map, "Title", Value::from("Network"));
-        put(&mut map, "Status", Value::from("NeedsAttention"));
-        put(&mut map, "IconName", Value::from("nm-signal-75"));
-        put(&mut map, "Menu", Value::from(zbus::zvariant::ObjectPath::try_from("/MenuBar").expect("path")));
-        put(&mut map, "ItemIsMenu", Value::from(true));
-        put(&mut map, "IconPixmap", Value::from(vec![(2i32, 1i32, vec![255u8, 1, 2, 3, 255, 4, 5, 6])]));
+        put(&mut map, "Id", Variant::from("nm-applet"));
+        put(&mut map, "Title", Variant::from("Network"));
+        put(&mut map, "Status", Variant::from("NeedsAttention"));
+        put(&mut map, "IconName", Variant::from("nm-signal-75"));
+        put(&mut map, "Menu", Variant::from(zbus::ObjectPath::try_from("/MenuBar").expect("path")));
+        put(&mut map, "ItemIsMenu", Variant::from(true));
+        put(&mut map, "IconPixmap", Variant::from(vec![(2i32, 1i32, vec![255u8, 1, 2, 3, 255, 4, 5, 6])]));
         put(
             &mut map,
             "ToolTip",
-            Value::from((
+            Variant::from((
                 String::new(),
                 Vec::<(i32, i32, Vec<u8>)>::new(),
                 String::from("Wi-Fi"),
@@ -630,10 +630,10 @@ mod tests {
 
     #[test]
     fn a_root_menu_path_means_no_menu() {
-        let mut map: HashMap<String, OwnedValue> = HashMap::new();
+        let mut map: HashMap<String, OwnedVariant> = HashMap::new();
         map.insert(
             "Menu".into(),
-            Value::from(zbus::zvariant::ObjectPath::try_from("/").expect("path")).try_to_owned().expect("owned"),
+            Variant::from(zbus::ObjectPath::try_from("/").expect("path")).try_to_owned().expect("owned"),
         );
         assert_eq!(parse_props(&map).menu, None);
         assert_eq!(parse_props(&HashMap::new()), ItemProps::default());
@@ -642,8 +642,8 @@ mod tests {
     #[test]
     fn the_qt_no_menu_sentinel_means_no_menu() {
         let menu = |path: &str| {
-            let mut map: HashMap<String, OwnedValue> = HashMap::new();
-            let value = Value::from(zbus::zvariant::ObjectPath::try_from(path).expect("path"));
+            let mut map: HashMap<String, OwnedVariant> = HashMap::new();
+            let value = Variant::from(zbus::ObjectPath::try_from(path).expect("path"));
             map.insert("Menu".into(), value.try_to_owned().expect("owned"));
             parse_props(&map).menu
         };
@@ -695,10 +695,10 @@ mod tests {
 
     #[test]
     fn decoded_variant_pixmaps_above_the_limits_never_reach_the_props() {
-        let mut map: HashMap<String, OwnedValue> = HashMap::new();
+        let mut map: HashMap<String, OwnedVariant> = HashMap::new();
         let side = MAX_PIXMAP_SIDE + 1;
         let data = vec![0u8; usize::try_from(side).expect("positive") * 4];
-        let value = Value::from(vec![(side, 1i32, data), (1i32, 1i32, vec![9u8; 4])]);
+        let value = Variant::from(vec![(side, 1i32, data), (1i32, 1i32, vec![9u8; 4])]);
         map.insert("IconPixmap".into(), value.try_to_owned().expect("owned"));
         let props = parse_props(&map);
         assert_eq!(props.icon_pixmaps.len(), 1);

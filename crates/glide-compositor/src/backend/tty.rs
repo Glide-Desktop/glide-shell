@@ -393,6 +393,7 @@ pub fn init_tty(
                 for crtc in crtcs {
                     state.render_surface(crtc);
                 }
+                state.device_changed();
             }
         })
         .map_err(|e| e.error)
@@ -837,6 +838,28 @@ fn capture_window_frame(
     }
 }
 
+fn window_elements_on(
+    gles_renderer: &mut GlesRenderer, space: &Space<GlideWindow>, windows: &[GlideWindow],
+    output_geometry: Rectangle<i32, Logical>, scale: Scale<f64>,
+) -> Vec<GlideRenderElements> {
+    let mut drawn = Vec::new();
+    for window in windows {
+        let Some(loc) = space.element_location(window) else {
+            continue;
+        };
+        let render_loc = loc - window.geometry().loc;
+        let bbox = Rectangle::new(loc - window.geometry().loc + window.bbox().loc, window.bbox().size);
+        if !output_geometry.overlaps(bbox) {
+            continue;
+        }
+        let physical_loc = (render_loc - output_geometry.loc).to_physical_precise_round(scale);
+        let elements: Vec<GlideRenderElements> =
+            AsRenderElements::render_elements(window, gles_renderer, physical_loc, scale, 1.0);
+        drawn.extend(elements);
+    }
+    drawn
+}
+
 #[allow(clippy::too_many_arguments)] // filtered desktop capture aggregates layers, masks, geometry, and rendering targets
 fn capture_filtered_desktop(
     gles_renderer: &mut GlesRenderer, surface: &mut SurfaceData, space: &Space<GlideWindow>, windows: &[GlideWindow],
@@ -875,20 +898,7 @@ fn capture_filtered_desktop(
 
     let space_windows: Vec<GlideWindow> = space.elements().rev().cloned().collect();
     let selected = crate::screen_share::filter_desktop_windows(&space_windows, windows);
-    for window in &selected {
-        if let Some(loc) = space.element_location(window) {
-            let render_loc = loc - window.geometry().loc;
-            let bbox = smithay::utils::Rectangle::new(render_loc, window.bbox().size);
-            if !output_geometry.overlaps(bbox) {
-                continue;
-            }
-            let local = render_loc - output_geometry.loc;
-            let physical_loc = local.to_physical_precise_round(scale);
-            let window_elements: Vec<GlideRenderElements> =
-                AsRenderElements::render_elements(window, gles_renderer, physical_loc, scale, 1.0);
-            filtered_elements.extend(window_elements);
-        }
-    }
+    filtered_elements.extend(window_elements_on(gles_renderer, space, &selected, output_geometry, scale));
 
     push_wallpaper_elements(gles_renderer, surface, buffer_size, logical_size, 0.0, &mut filtered_elements);
 
@@ -1431,7 +1441,6 @@ impl GlideState {
         self.sync_layout_outputs();
         self.apply_output_configs();
         self.apply_lid();
-        // Nothing else places the pointer, which starts at the origin: put it mid-screen once.
         if let Some(pointer) = self.seat.get_pointer()
             && pointer.current_location() == Point::default()
             && let Some(screen) = self.space.outputs().next().and_then(|o| self.space.output_geometry(o))
@@ -1439,7 +1448,10 @@ impl GlideState {
             pointer.set_location((screen.loc + screen.size.downscale(2).to_point()).to_f64());
         }
 
-        self.loop_handle.insert_idle(move |state| state.render_surface(crtc));
+        self.loop_handle.insert_idle(move |state| {
+            state.paint_night_light();
+            state.render_surface(crtc);
+        });
 
         Ok(())
     }
@@ -1745,6 +1757,7 @@ impl GlideState {
         let dock_suppressed = self.dock_suppressed();
         let overview_apps = self.overview_apps();
         let strangers = surface_output.as_ref().map(|output| self.sliding_strangers(output)).unwrap_or_default();
+        let shown_in_shares = surface_output.as_ref().map(|output| self.windows_shown_in_shares(output));
 
         let Some(device) = self.backend_data.device.as_mut() else {
             return;
@@ -1843,6 +1856,12 @@ impl GlideState {
                 }
                 self.screencopy.fail_for(&output);
                 surface.switched_off = true;
+                self.loop_handle.insert_idle(move |state| {
+                    if state.session.recording.as_ref().is_some_and(|recording| recording.output() == &output) {
+                        state.stop_recording();
+                    }
+                    state.stop_screen_shares_for_output(&output);
+                });
             }
             return;
         }
@@ -2072,10 +2091,12 @@ impl GlideState {
                 dock_backdrop.as_ref(),
             )
         };
+        let before = elements.len();
         prepend(
             &mut elements,
             dock.into_iter().map(|element| GlideRenderElements::RelocatedMemory(relocate(element, shell_offset))),
         );
+        let mut public_shell = vec![(before, elements.len())];
         if !locked && !dock_hidden_here && dock_hidden <= 0.0 {
             let mut group = Vec::new();
             if let Some((preview, theme, layout, revision)) = self.dock.preview_parts(dock_area) {
@@ -2126,10 +2147,12 @@ impl GlideState {
             );
             let rise = if sliding { (f64::from(crate::topbar::HEIGHT) * slid * scale.y).round() as i32 } else { 0 };
             let offset = shell_offset + Point::<i32, smithay::utils::Physical>::from((0, -rise));
+            let before = elements.len();
             prepend(
                 &mut elements,
                 topbar.into_iter().map(|element| GlideRenderElements::RelocatedMemory(relocate(element, offset))),
             );
+            public_shell.push((before, elements.len()));
         }
 
         if let Some(switcher) = self.switcher.as_mut().filter(|_| !locked && primary) {
@@ -2200,6 +2223,23 @@ impl GlideState {
             }
         } else {
             surface.power_blur = None;
+        }
+
+        if let Some(open) = self.session.share_picker.as_mut().filter(|open| !locked && open.output == output) {
+            let tokens = glide_theme::Tokens::new(self.shell_palette.0, self.shell_palette.1);
+            let panel = glide_share::render::render(
+                &mut open.cache,
+                &open.picker,
+                gles_renderer,
+                &mut self.launcher_icons,
+                &painter,
+                &tokens,
+                self.launcher_theme.revision(),
+                output_rect,
+                scale,
+                integer_scale,
+            );
+            prepend(&mut elements, panel.into_iter().map(GlideRenderElements::Switcher));
         }
 
         if let Some(session) = self.session.shot.as_mut().filter(|session| session.shows_on(&output)) {
@@ -2383,6 +2423,7 @@ impl GlideState {
             elements.splice(cursor_count..cursor_count, [scrim]);
         }
 
+        let above_backdrop = elements.len();
         if let Some(buffer) = surface.wallpaper_blur_buf.as_mut() {
             for rect in blur_patches {
                 let local = Rectangle::new(rect.loc - output_geometry.loc, rect.size);
@@ -2405,6 +2446,7 @@ impl GlideState {
                 }
             }
         }
+        let wallpaper_at = elements.len();
         push_wallpaper_elements(gles_renderer, surface, (phys_w, phys_h), logical_size, backdrop_t, &mut elements);
 
         if mirroring {
@@ -2670,27 +2712,44 @@ impl GlideState {
                         .is_some_and(|state| state.maximized || state.fullscreen);
                     capture_window_frame(gles_renderer, window, is_locked, scale, fractional)
                 }
-                crate::screen_share::ShareTarget::FilteredDesktop { ref windows, .. } => {
-                    let upright = output_mode;
-                    capture_filtered_desktop(
+                crate::screen_share::ShareTarget::Screen { hidden: Some(_), .. } if !locked => {
+                    let stream_id = self.session.screen_shares[idx].id;
+                    let shown = shown_in_shares.as_ref().and_then(|all| all.get(&stream_id));
+                    let windows = window_elements_on(
                         gles_renderer,
-                        surface,
                         &self.space,
-                        windows,
-                        cursor,
-                        pointer_element,
-                        local_pointer,
-                        cursor_hotspot,
-                        magnify,
-                        &masks,
-                        self.shell_palette,
+                        shown.map_or(&[][..], Vec::as_slice),
                         output_geometry,
-                        upright,
-                        logical_size,
-                        (phys_w, phys_h),
                         scale,
+                    );
+                    let front = cursor_count + masks.len();
+                    let above = above_backdrop + masks.len();
+                    let mut frame: Vec<&GlideRenderElements> = Vec::new();
+                    frame.extend(&elements[if cursor { 0 } else { cursor_count }..front]);
+                    for (from, to) in public_shell.iter().rev() {
+                        frame.extend(&elements[above - to..above - from]);
+                    }
+                    frame.extend(&windows);
+                    frame.extend(&elements[wallpaper_at + masks.len()..]);
+                    let clear = [0.0, 0.0, 0.0, 1.0];
+                    match super::screenshot::capture_elements(
+                        gles_renderer,
+                        &frame,
+                        output_mode,
                         fractional,
-                    )
+                        Transform::Normal,
+                        clear,
+                    ) {
+                        Ok(pixels) => glide_shell::image::Image::from_bgra(
+                            output_mode.0.max(0) as u32,
+                            output_mode.1.max(0) as u32,
+                            pixels,
+                        ),
+                        Err(err) => {
+                            tracing::error!(?err, "failed to capture screen share frame without hidden windows");
+                            None
+                        }
+                    }
                 }
                 crate::screen_share::ShareTarget::MultiWindow { ref windows, .. } => {
                     let is_locked = |w: &GlideWindow| {
@@ -2727,10 +2786,21 @@ impl GlideState {
             }
         }
 
-        let captured = self.screencopy.has_pending_for(&output).then(|| capture_frame(gles_renderer, &elements));
+        let mut capture_for = |cursor: bool| {
+            let shown = &elements[if cursor { 0 } else { cursor_count }..];
+            self.screencopy.has_pending_for(&output, cursor).then(|| match capture_frame(gles_renderer, shown) {
+                Ok(pixels) => Some(pixels),
+                Err(err) => {
+                    tracing::error!(?err, "screen capture failed");
+                    None
+                }
+            })
+        };
+        let captured = capture_for(true);
+        let captured_bare = capture_for(false);
 
         if self.session.cast.frame_due(&output) {
-            let shared = captured.as_ref().and_then(|res| res.as_ref().ok()).filter(|_| transform == Transform::Normal);
+            let shared = captured.as_ref().and_then(Option::as_ref).filter(|_| transform == Transform::Normal);
             match shared.cloned() {
                 Some(pixels) => self.session.cast.push_frame(pixels),
                 None => match super::screenshot::capture_frame(
@@ -2840,18 +2910,10 @@ impl GlideState {
             lock.frame_queued(&output);
         }
 
-        match captured {
-            Some(Ok(pixels)) => {
-                let presented = self.clock.now().into();
-                self.serve_screencopy(&output, &pixels, panel_mode.into(), presented);
-            }
-            Some(Err(err)) => {
-                tracing::error!(?err, "screen capture failed");
-                for capture in self.screencopy.take_for(&output) {
-                    capture.frame.failed();
-                }
-            }
-            None => {}
+        if captured.is_some() || captured_bare.is_some() {
+            let presented = self.clock.now().into();
+            let pixels = (captured.flatten(), captured_bare.flatten());
+            self.serve_screencopy(&output, (pixels.0.as_deref(), pixels.1.as_deref()), panel_mode.into(), presented);
         }
 
         self.finish_frame(&outcome, crtc, &output);
@@ -2901,7 +2963,8 @@ impl GlideState {
 
         let now = self.start_time.elapsed();
         let throttle = Some(Duration::ZERO);
-        self.space.elements_for_output(output).for_each(|window| {
+        let windows = self.space.elements_for_output(output).filter(|_| self.session_lock.is_none());
+        windows.for_each(|window| {
             window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         });
         let overview_here = self
@@ -2913,6 +2976,11 @@ impl GlideState {
                 if self.space.element_location(window).is_none() {
                     window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
                 }
+            }
+        }
+        for stream in self.session.screen_shares.iter().filter(|stream| stream.output() == output) {
+            for window in stream.windows().iter().filter(|window| self.space.element_location(window).is_none()) {
+                window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
             }
         }
         for layer in layer_map_for_output(output).layers() {
@@ -2978,13 +3046,13 @@ impl GlideState {
         }
     }
 
-    pub fn is_cursor_animating(&mut self) -> bool {
+    pub fn next_cursor_frame(&mut self) -> Option<Duration> {
         if self.outputs_blanked {
-            return false;
+            return None;
         }
         let icon = match &self.cursor_status {
             CursorImageStatus::Named(icon) => *icon,
-            _ => return false,
+            _ => return None,
         };
         let elapsed = self.start_time.elapsed();
         let scale = self
@@ -2993,10 +3061,8 @@ impl GlideState {
             .map(|output| output.current_scale().integer_scale().cast_unsigned())
             .max()
             .unwrap_or(1);
-        let Some(device) = self.backend_data.device.as_mut() else {
-            return false;
-        };
-        device.cursor.time_to_next_frame(icon, scale, elapsed).is_some()
+        let device = self.backend_data.device.as_mut()?;
+        device.cursor.time_to_next_frame(icon, scale, elapsed)
     }
 
     fn reset_dead_cursor_surface(&mut self) {

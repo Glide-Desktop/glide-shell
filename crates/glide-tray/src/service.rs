@@ -6,9 +6,9 @@ use std::{
 };
 
 use zbus::{
+    OwnedVariant, Type, as_variant,
     fdo::{RequestNameFlags, RequestNameReply},
     names::BusName,
-    zvariant::{OwnedValue, Type, as_value},
 };
 
 use crate::{
@@ -161,8 +161,8 @@ fn launch(address: Option<&str>, sink: Sink) -> anyhow::Result<TrayHandle> {
     Ok(TrayHandle { link: Arc::new(Link { tx }) })
 }
 
-fn watcher_owner(connection: &zbus::blocking::Connection) -> Option<String> {
-    let bus = zbus::blocking::fdo::DBusProxy::new(connection).ok()?;
+fn watcher_owner(connection: &glide_bus::Connection) -> Option<String> {
+    let bus = glide_bus::fdo::DBusProxy::new(connection).ok()?;
     let owner = bus.get_name_owner(BusName::try_from(WATCHER_NAME).ok()?).ok()?;
     Some(owner.to_string())
 }
@@ -176,8 +176,7 @@ fn trusted(sender: Option<&str>, interface: Option<&str>, watcher: Option<&str>,
 }
 
 fn listen(
-    messages: zbus::blocking::MessageIterator, connection: &zbus::blocking::Connection, tx: &mpsc::Sender<Request>,
-    unique: &str,
+    messages: glide_bus::MessageIterator, connection: &glide_bus::Connection, tx: &mpsc::Sender<Request>, unique: &str,
 ) {
     forward_signals(messages, connection, tx, unique);
     if tx.send(Request::Disconnected).is_err() {
@@ -186,13 +185,12 @@ fn listen(
 }
 
 fn forward_signals(
-    messages: zbus::blocking::MessageIterator, connection: &zbus::blocking::Connection, tx: &mpsc::Sender<Request>,
-    unique: &str,
+    messages: glide_bus::MessageIterator, connection: &glide_bus::Connection, tx: &mpsc::Sender<Request>, unique: &str,
 ) {
     let mut watcher = watcher_owner(connection);
     for message in messages {
         let Ok(message) = message else {
-            if connection.is_closed() {
+            if connection.inner().is_closed() {
                 return;
             }
             continue;
@@ -463,7 +461,7 @@ impl Tracked {
 }
 
 struct Worker {
-    connection: zbus::blocking::Connection,
+    connection: glide_bus::Connection,
     sink: Sink,
     registry: Arc<Mutex<Registry>>,
     host: String,
@@ -479,8 +477,8 @@ struct Worker {
 impl Worker {
     fn connect(address: Option<&str>, sink: Sink, tx: mpsc::Sender<Request>) -> anyhow::Result<Self> {
         let builder = match address {
-            Some(address) => zbus::blocking::connection::Builder::address(address)?,
-            None => zbus::blocking::connection::Builder::session()?,
+            Some(address) => glide_bus::connection::Builder::address(address)?,
+            None => glide_bus::connection::Builder::session()?,
         };
         let connection = builder.method_timeout(METHOD_TIMEOUT).build()?;
         let unique = connection.unique_name().map(ToString::to_string).unwrap_or_default();
@@ -491,8 +489,8 @@ impl Worker {
         if let Err(err) = connection.request_name(host.as_str()) {
             tracing::debug!("could not own {host}: {err}");
         }
-        let messages = zbus::blocking::MessageIterator::from(&connection);
-        let bus = zbus::blocking::fdo::DBusProxy::new(&connection)?;
+        let messages = glide_bus::MessageIterator::from(&connection);
+        let bus = glide_bus::fdo::DBusProxy::new(&connection)?;
         for rule in SIGNAL_RULES {
             if let Ok(rule) = zbus::MatchRule::try_from(rule)
                 && let Err(err) = bus.add_match_rule(rule)
@@ -722,7 +720,7 @@ impl Worker {
     }
 
     fn claim(&mut self) -> bool {
-        let reply = self.connection.request_name_with_flags(WATCHER_NAME, RequestNameFlags::DoNotQueue.into());
+        let reply = self.connection.request_name_with_flags(WATCHER_NAME, RequestNameFlags::DO_NOT_QUEUE);
         match reply {
             Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
                 self.watcher = true;
@@ -791,7 +789,7 @@ impl Worker {
         if let Some(sender) = sender.filter(|sender| sender.starts_with(':')) {
             return sender.to_string();
         }
-        zbus::blocking::fdo::DBusProxy::new(&self.connection)
+        glide_bus::fdo::DBusProxy::new(&self.connection)
             .ok()
             .and_then(|proxy| {
                 let name = BusName::try_from(bus).ok()?;
@@ -931,7 +929,7 @@ impl Worker {
         }
     }
 
-    fn get(&self, bus: &str, path: &str, interface: &str, name: &str) -> zbus::Result<OwnedValue> {
+    fn get(&self, bus: &str, path: &str, interface: &str, name: &str) -> zbus::Result<OwnedVariant> {
         self.connection
             .call_method(Some(bus), path, Some(PROPERTIES_INTERFACE), "Get", &(interface, name))
             .and_then(|reply| reply.body().deserialize())
@@ -971,8 +969,10 @@ impl Worker {
                 "Get",
                 &(ITEM_INTERFACE, name),
             );
-            let Ok(reply) = reply else {
-                continue;
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(zbus::Error::InputOutput(err)) if err.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(_) => continue,
             };
             if let Err(size) = read_property(&mut wire, name, &reply.body(), MAX_PROPERTY_REPLY) {
                 tracing::debug!(key = %address.key(), name, size, "tray item sent an oversized property");
@@ -1047,15 +1047,13 @@ impl Worker {
     }
 }
 
-fn item_proxy<'a>(
-    connection: &zbus::blocking::Connection, address: &'a Address,
-) -> zbus::Result<zbus::blocking::Proxy<'a>> {
-    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(connection)
+fn item_proxy<'a>(connection: &glide_bus::Connection, address: &'a Address) -> zbus::Result<glide_bus::Proxy<'a>> {
+    glide_bus::proxy::Builder::<glide_bus::Proxy<'_>>::new(connection)
         .destination(address.bus.as_str())
         .and_then(|b| b.path(address.path.as_str()))
         .and_then(|b| b.interface(ITEM_INTERFACE))
         .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
-        .and_then(zbus::blocking::proxy::Builder::build)
+        .and_then(glide_bus::proxy::Builder::build)
 }
 
 fn read_all(body: &zbus::message::Body, cap: usize) -> zbus::Result<Result<Wire, usize>> {
@@ -1076,7 +1074,7 @@ fn read_property(wire: &mut Wire, name: &str, body: &zbus::message::Body, cap: u
         ATTENTION_PIXMAP => wire.attention = typed_variant::<WirePixmaps>(body).unwrap_or_default(),
         TOOLTIP => wire.tooltip = typed_variant::<ToolTip>(body),
         _ => {
-            if let Ok(value) = body.deserialize::<OwnedValue>() {
+            if let Ok(value) = body.deserialize::<OwnedVariant>() {
                 wire.light.insert(name.to_string(), value);
             }
         }
@@ -1088,7 +1086,7 @@ fn typed_variant<T>(body: &zbus::message::Body) -> Option<T>
 where
     T: Type + serde::de::DeserializeOwned,
 {
-    body.deserialize::<as_value::Deserialize<'_, T>>().ok().map(|variant| variant.0)
+    body.deserialize::<as_variant::Deserialize<'_, T>>().ok().map(|variant| variant.0)
 }
 
 fn get_all_unsupported(err: &zbus::Error) -> bool {
@@ -1109,7 +1107,13 @@ fn get_all_unsupported(err: &zbus::Error) -> bool {
                 | zbus::fdo::Error::UnknownProperty(_)
                 | zbus::fdo::Error::InvalidArgs(_)
         ),
-        zbus::Error::Variant(_) => true,
+        zbus::Error::IncorrectType
+        | zbus::Error::SignatureMismatch(..)
+        | zbus::Error::OutOfBounds
+        | zbus::Error::ExcessData
+        | zbus::Error::Utf8(_)
+        | zbus::Error::PaddingNot0(_)
+        | zbus::Error::UnknownFd => true,
         _ => false,
     }
 }
@@ -1173,14 +1177,14 @@ mod tests {
         assert_eq!(stall.backoff, Some(Duration::from_secs(5)));
     }
 
-    fn message_with<B: serde::Serialize + zbus::zvariant::DynamicType>(body: &B) -> zbus::Message {
-        zbus::Message::signal("/item", "org.example.Item", "Props").expect("names").build(body).expect("builds")
+    fn message_with<B: serde::Serialize + zbus::DynamicType>(body: &B) -> zbus::Message {
+        zbus::Message::signal("/item", "org.example.Item", "Props").build(body).expect("builds")
     }
 
     #[test]
     fn a_get_all_reply_over_its_cap_is_not_decoded_and_reports_its_size() {
-        let dict: std::collections::HashMap<String, zbus::zvariant::Value<'_>> =
-            [("Id".to_string(), zbus::zvariant::Value::from("app"))].into();
+        let dict: std::collections::HashMap<String, zbus::Variant<'_>> =
+            [("Id".to_string(), zbus::Variant::from("app"))].into();
         let message = message_with(&dict);
         let body = message.body();
         let size = body.data().len();
@@ -1193,7 +1197,7 @@ mod tests {
 
     #[test]
     fn an_oversized_single_property_is_skipped_and_the_others_are_kept() {
-        let pixmaps = zbus::zvariant::Value::from(vec![(1i32, 1i32, vec![0u8; 4])]);
+        let pixmaps = zbus::Variant::from(vec![(1i32, 1i32, vec![0u8; 4])]);
         let message = message_with(&pixmaps);
         let body = message.body();
         let size = body.data().len();
@@ -1202,7 +1206,7 @@ mod tests {
         assert!(wire.icon.is_empty(), "an oversized pixmap is never decoded");
         assert_eq!(read_property(&mut wire, ICON_PIXMAP, &body, size), Ok(()));
         assert_eq!(wire.icon, vec![(1, 1, vec![0; 4])]);
-        let title = message_with(&zbus::zvariant::Value::from("Title text"));
+        let title = message_with(&zbus::Variant::from("Title text"));
         let title_body = title.body();
         assert_eq!(read_property(&mut wire, "Title", &title_body, size), Ok(()));
         assert!(wire.light.contains_key("Title"), "text properties stay loose values");

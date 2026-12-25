@@ -971,7 +971,6 @@ pub(crate) fn bar_margin() -> i32 {
 pub enum Glyph {
     Screenshot,
     Record,
-    Share,
     Audio,
     Cursor,
     FilterWindows,
@@ -998,7 +997,6 @@ const fn glyph_of(control: Control) -> Option<Glyph> {
     Some(match control {
         Control::Kind(model::CaptureKind::Screenshot) => Glyph::Screenshot,
         Control::Kind(model::CaptureKind::Record) => Glyph::Record,
-        Control::Kind(model::CaptureKind::Share) => Glyph::Share,
         Control::Audio => Glyph::Audio,
         Control::Cursor => Glyph::Cursor,
         Control::FilterWindows => Glyph::FilterWindows,
@@ -1029,7 +1027,6 @@ pub const fn label_key_for(control: Control, kind: model::CaptureKind) -> Option
         return match kind {
             model::CaptureKind::Screenshot => Some(Key::ShotCapture),
             model::CaptureKind::Record => Some(Key::ShotStartRecord),
-            model::CaptureKind::Share => Some(Key::ShotStartShare),
         };
     }
     label_key(control)
@@ -1040,7 +1037,6 @@ pub const fn label_key(control: Control) -> Option<Key> {
     Some(match control {
         Control::Kind(model::CaptureKind::Screenshot) => Key::ShotCaptureMode,
         Control::Kind(model::CaptureKind::Record) => Key::ShotRecordMode,
-        Control::Kind(model::CaptureKind::Share) => Key::ShotShareMode,
         Control::Audio => Key::ShotAudio,
         Control::Cursor => Key::ShotCursor,
         Control::FilterWindows => Key::ShotFilterWindows,
@@ -1245,13 +1241,6 @@ fn recording_outline(glyph: Glyph, outline: &mut Outline) -> bool {
             rounded(lines, (3.0, 6.0, 15.5, 18.0), 2.0);
             polyline(lines, &[(15.5, 9.5), (21.0, 6.5), (21.0, 17.5), (15.5, 14.5)]);
             circle(lines, 9.25, 12.0, 2.0);
-        }
-        Glyph::Share => {
-            rounded(lines, (2.5, 3.5, 21.5, 16.5), 2.5);
-            polyline(lines, &[(8.0, 20.5), (16.0, 20.5)]);
-            polyline(lines, &[(12.0, 16.5), (12.0, 20.5)]);
-            polyline(lines, &[(12.0, 13.5), (12.0, 7.0)]);
-            polyline(lines, &[(9.0, 10.0), (12.0, 7.0), (15.0, 10.0)]);
         }
         Glyph::Audio => {
             rounded(lines, (9.0, 3.0, 15.0, 13.0), 3.0);
@@ -1475,14 +1464,6 @@ fn decorate(
                 palette.accent.with_alpha(alpha)
             };
             decor.discs.push(disc(half - 6.5, inner_color, None));
-            if shot.kind == model::CaptureKind::Share {
-                decor.glyphs.push(GlyphMark {
-                    glyph: Glyph::Share,
-                    at: centred(18.0),
-                    color: palette.accent_fg.with_alpha(alpha),
-                    backdrop: inner_color,
-                });
-            }
         }
         Control::Swatch(index) => {
             if active {

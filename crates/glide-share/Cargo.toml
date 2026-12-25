@@ -1,0 +1,17 @@
+[package]
+name = "glide-share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+glide-paint.workspace = true
+glide-shell = { path = "../glide-shell" }
+glide-theme.workspace = true
+glide-ui.workspace = true
+smithay = { workspace = true, features = ["wayland_frontend"] }
+
+[lints]
+workspace = true

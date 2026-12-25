@@ -1,11 +1,11 @@
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
+use glide_bus::{Connection, MessageIterator, fdo::DBusProxy};
 use glide_topbar::phone::{PhoneNotification, PhonePairState, PhoneState};
 use smithay::backend::input::KeyState;
 use smithay::input::keyboard::{FilterResult, KeyboardSource};
 use smithay::utils::SERIAL_COUNTER;
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
 
 const BUS_NAME: &str = "org.glide.Phone";
 const OBJECT_PATH: &str = "/org/glide/Phone";

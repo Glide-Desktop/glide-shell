@@ -4,8 +4,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use zbus::blocking::{Connection, MessageIterator, Proxy, fdo::DBusProxy};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use glide_bus::{Connection, MessageIterator, Proxy, fdo::DBusProxy};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 const BLUEZ: &str = "org.bluez";
 const TRANSPORT: &str = "org.bluez.MediaTransport1";
@@ -68,7 +68,7 @@ pub fn volume_pct(raw: u16) -> u8 {
     u8::try_from((u32::from(raw.min(127)) * 100 + 63) / 127).unwrap_or(100)
 }
 
-fn transport_volume(properties: &HashMap<String, OwnedValue>) -> Option<u8> {
+fn transport_volume(properties: &HashMap<String, OwnedVariant>) -> Option<u8> {
     properties.get("Volume").and_then(|value| u16::try_from(value.clone()).ok()).map(volume_pct)
 }
 
@@ -82,7 +82,7 @@ fn is_audio(icon: &str) -> bool {
 }
 
 #[must_use]
-pub fn headset_from(path: &str, device: &HashMap<String, OwnedValue>, battery: Option<u8>) -> Option<Headset> {
+pub fn headset_from(path: &str, device: &HashMap<String, OwnedVariant>, battery: Option<u8>) -> Option<Headset> {
     let text = |key: &str| device.get(key).and_then(|value| String::try_from(value.clone()).ok()).unwrap_or_default();
     let icon = text("Icon");
     if !is_audio(&icon) {
@@ -94,7 +94,7 @@ pub fn headset_from(path: &str, device: &HashMap<String, OwnedValue>, battery: O
     Some(Headset { mac, name, icon, battery, address, volume: None, profile: Profile::default() })
 }
 
-fn percentage(properties: &HashMap<String, OwnedValue>) -> Option<u8> {
+fn percentage(properties: &HashMap<String, OwnedVariant>) -> Option<u8> {
     properties.get("Percentage").and_then(|value| u8::try_from(value.clone()).ok())
 }
 
@@ -212,7 +212,7 @@ pub fn unplugged(previous: &Outputs, current: &Outputs) -> bool {
         && !current.plugged.contains(&previous.default)
 }
 
-fn transport_facts(properties: &HashMap<String, OwnedValue>) -> (String, String) {
+fn transport_facts(properties: &HashMap<String, OwnedVariant>) -> (String, String) {
     let device = properties
         .get("Device")
         .and_then(|value| OwnedObjectPath::try_from(value.clone()).ok())
@@ -222,7 +222,7 @@ fn transport_facts(properties: &HashMap<String, OwnedValue>) -> (String, String)
     (device, state)
 }
 
-type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
 
 fn seed(connection: &Connection, transports: &mut Transports) -> Vec<Event> {
     let objects = Proxy::new(connection, BLUEZ, "/", OBJECT_MANAGER)
@@ -266,10 +266,10 @@ fn profile_event(device: &str) -> Option<Event> {
     read_profile(mac).map(|profile| Event::Profile { mac: mac.to_string(), profile })
 }
 
-fn all_properties(connection: &Connection, path: &str, interface: &str) -> Option<HashMap<String, OwnedValue>> {
+fn all_properties(connection: &Connection, path: &str, interface: &str) -> Option<HashMap<String, OwnedVariant>> {
     Proxy::new(connection, BLUEZ, path, PROPERTIES)
         .and_then(|proxy| proxy.call_method("GetAll", &(interface,)))
-        .and_then(|reply| reply.body().deserialize::<HashMap<String, OwnedValue>>())
+        .and_then(|reply| reply.body().deserialize::<HashMap<String, OwnedVariant>>())
         .ok()
 }
 
@@ -291,7 +291,7 @@ fn bluez_event(connection: &Connection, message: &zbus::Message, transports: &mu
                 return Vec::new();
             };
             let Ok((interface, changed, _)) =
-                message.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                message.body().deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
             else {
                 return Vec::new();
             };
@@ -325,7 +325,7 @@ fn bluez_event(connection: &Connection, message: &zbus::Message, transports: &mu
         }
         "InterfacesAdded" => {
             let Ok((path, interfaces)) =
-                message.body().deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>()
+                message.body().deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>)>()
             else {
                 return Vec::new();
             };
@@ -621,8 +621,8 @@ mod tests {
     const BUDS: &str = "/org/bluez/hci0/dev_AA";
     const FD: &str = "/org/bluez/hci0/dev_AA/sep1/fd0";
 
-    fn device(icon: &str, alias: &str) -> HashMap<String, OwnedValue> {
-        let text = |value: &str| OwnedValue::try_from(zbus::zvariant::Value::from(value)).expect("a string value");
+    fn device(icon: &str, alias: &str) -> HashMap<String, OwnedVariant> {
+        let text = |value: &str| OwnedVariant::try_from(zbus::Variant::from(value)).expect("a string value");
         HashMap::from([("Icon".to_string(), text(icon)), ("Alias".to_string(), text(alias))])
     }
 

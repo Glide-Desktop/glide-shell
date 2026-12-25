@@ -16,8 +16,8 @@ fn store() -> Arc<Mutex<Store>> {
     Arc::new(Mutex::new(Store::in_memory(defaults).expect("store")))
 }
 
-fn call<T: serde::de::DeserializeOwned + zbus::zvariant::Type>(
-    client: &zbus::blocking::Connection, method: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
+fn call<T: serde::de::DeserializeOwned + zbus::Type>(
+    client: &glide_bus::Connection, method: &str, body: &(impl serde::Serialize + zbus::DynamicType),
 ) -> zbus::Result<T> {
     client.call_method(Some(BUS_NAME), PATH, Some(INTERFACE), method, body)?.body().deserialize::<T>()
 }
@@ -44,11 +44,10 @@ fn a_set_is_read_back_announced_and_undone() {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(INTERFACE)
-        .expect("interface")
         .member("Changed")
-        .expect("member")
-        .build();
-    let mut signals = zbus::blocking::MessageIterator::for_match_rule(rule, &client, None).expect("match");
+        .build()
+        .expect("the match rule");
+    let mut signals = glide_bus::MessageIterator::for_match_rule(rule, &client, None).expect("match");
 
     let values = HashMap::from([("topbar.accent".to_owned(), "\"amber\"".to_owned())]);
     call::<()>(&client, "SetMany", &("shell", values)).expect("set");

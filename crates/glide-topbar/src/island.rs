@@ -58,7 +58,8 @@ const BAR_SWINGS: [(i32, i32, Duration); 3] = [
     (BARS_H, 4, Duration::from_millis(500)),
     (5, BARS_H, Duration::from_millis(700)),
 ];
-const BARS_LIVE: Duration = Duration::from_millis(100);
+const BARS_LIVE: Duration = Duration::from_millis(400);
+const BARS_STEP: Duration = Duration::from_millis(80);
 const TITLE_MAX: i32 = 90;
 const BADGE_H: i32 = 17;
 const BADGE_PAD: i32 = 6;
@@ -406,7 +407,6 @@ impl Island {
             || self.morph.is_animating()
             || self.scrim.is_animating()
             || self.nc_fade.is_animating()
-            || self.bars_live()
     }
 
     fn polkit_layout(&mut self, painter: &Painter) -> Option<polkit_view::Layout> {
@@ -435,8 +435,8 @@ impl Island {
         Some(layout)
     }
 
-    fn bars_live(&self) -> bool {
-        self.bars_drawn.is_some_and(|at| at.elapsed() < BARS_LIVE)
+    pub(crate) fn next_bars(&self) -> Option<Instant> {
+        self.bars_drawn.filter(|at| at.elapsed() < BARS_LIVE).map(|at| at + BARS_STEP)
     }
 
     fn size(&self) -> Size<i32, Logical> {
@@ -608,7 +608,10 @@ fn notice_layout(painter: &Painter, notice: &Notice) -> NoticeLayout {
         None => {
             let mut x = right;
             for button in &notice.buttons {
-                let width = text_w(painter, button.label(), &BUTTON_STYLE) + BUTTON_PAD * 2;
+                let width = (text_w(painter, button.label(), &BUTTON_STYLE) + BUTTON_PAD * 2).min(x - left);
+                if width < BUTTON_PAD * 2 {
+                    break;
+                }
                 x -= width;
                 buttons.push(local_rect(x, row_y, width, BUTTON_H));
                 x -= SP2;
@@ -3005,11 +3008,13 @@ mod tests {
     #[test]
     fn the_equaliser_pumps_frames_only_while_its_bars_are_being_drawn() {
         let mut island = Island::default();
-        assert!(!island.is_animating());
-        island.bars_drawn = Some(glide_ui::clock::now());
-        assert!(island.is_animating());
-        island.bars_drawn = glide_ui::clock::now().checked_sub(BARS_LIVE * 2);
-        assert!(!island.is_animating(), "a hidden or locked bar stops the pump");
+        assert_eq!(island.next_bars(), None);
+        let now = glide_ui::clock::now();
+        island.bars_drawn = Some(now);
+        assert_eq!(island.next_bars(), Some(now + BARS_STEP));
+        assert!(!island.is_animating(), "the bars alone do not redraw at the full refresh rate");
+        island.bars_drawn = now.checked_sub(BARS_LIVE * 2);
+        assert_eq!(island.next_bars(), None, "a hidden or locked bar stops the pump");
     }
 
     #[test]

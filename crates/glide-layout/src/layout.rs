@@ -648,6 +648,9 @@ impl Layout {
         if !self.outputs.is_empty() {
             self.rescue_offscreen_windows(&homes);
             self.adopt_outputs();
+            if self.focused.is_some_and(|focused| !self.is_visible(focused)) {
+                self.focused = self.fallback_focus(&Departing::default());
+            }
         }
     }
 
@@ -758,7 +761,8 @@ impl Layout {
             return;
         }
         let owner = self.workspace_output(id);
-        if owner != self.here {
+        let crossed = owner != self.here;
+        if crossed {
             self.enter(owner);
             if self.active == id {
                 return;
@@ -769,6 +773,9 @@ impl Layout {
         self.recent.insert(0, left);
         self.active = id;
         self.carry_sticky(id);
+        if crossed {
+            self.leave_workspace(left);
+        }
     }
 
     pub fn move_workspace(&mut self, id: WorkspaceId, index: usize) -> bool {
@@ -1544,12 +1551,8 @@ impl Layout {
             let neighbour = stack.get(at + 1).copied().unwrap_or(stack[at.saturating_sub(1)]);
             let was_active = self.active == ws_id;
             let home = if was_active {
-                let back = self
-                    .recent
-                    .iter()
-                    .copied()
-                    .find(|&seen| self.workspace_output(seen) == owner)
-                    .unwrap_or(neighbour);
+                let back =
+                    self.recent.iter().copied().find(|&seen| self.workspace_output(seen) == owner).unwrap_or(neighbour);
                 self.recent.retain(|&seen| seen != back);
                 self.active = back;
                 back

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use glide_app::chooser::{CANCEL_EXIT, FLAG, Filter, Mode, REQUEST_ENV, Request, Response};
 use zbus::object_server::ObjectServer;
-use zbus::zvariant::{DeserializeDict, OwnedObjectPath, OwnedValue, SerializeDict, Type};
+use zbus::{DeserializeDict, OwnedObjectPath, OwnedVariant, SerializeDict, Type};
 
 const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.glide";
 const FRONTEND: &str = "org.freedesktop.portal.Desktop";
@@ -288,7 +288,7 @@ async fn run(server: &ObjectServer, handle: OwnedObjectPath, request: Request) -
         reaped: reaped.clone(),
         cancel: None,
     };
-    let registered = matches!(server.at(handle.clone(), portal_request).await, Ok(true));
+    let registered = matches!(server.at(handle.clone(), portal_request).await, Ok(None));
     if !registered {
         let _ = child.kill();
     }
@@ -443,7 +443,7 @@ impl Screenshot {
 
     async fn pick_color(
         &self, handle: OwnedObjectPath, app_id: String, parent_window: String,
-        options: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        options: std::collections::HashMap<String, zbus::OwnedVariant>,
         #[zbus(header)] header: zbus::message::Header<'_>, #[zbus(connection)] connection: &zbus::Connection,
     ) -> (u32, ColorResults) {
         let _busy = Busy::start();
@@ -505,7 +505,7 @@ impl PortalSession {
     }
 }
 
-fn parse_select_sources_options(options: &HashMap<String, OwnedValue>) -> (u32, bool, u32) {
+fn parse_select_sources_options(options: &HashMap<String, OwnedVariant>) -> (u32, bool, u32) {
     let types = options
         .get("types")
         .and_then(|v| {
@@ -528,7 +528,7 @@ fn parse_select_sources_options(options: &HashMap<String, OwnedValue>) -> (u32, 
     (types, multiple, cursor_mode)
 }
 
-type PortalStreams = Vec<(u32, HashMap<String, OwnedValue>)>;
+type PortalStreams = Vec<(u32, HashMap<String, OwnedVariant>)>;
 
 fn format_screencast_streams(info: &glide_ipc::ShareStreamInfo) -> (PortalStreams, String) {
     let source_type_u32 = match info.source_kind {
@@ -537,12 +537,12 @@ fn format_screencast_streams(info: &glide_ipc::ShareStreamInfo) -> (PortalStream
         glide_ipc::ShareSourceKind::MultiWindow => 4u32,
     };
     let mut props = HashMap::new();
-    let size_val = zbus::zvariant::Value::from((info.width as i32, info.height as i32));
-    if let Ok(owned) = OwnedValue::try_from(size_val) {
+    let size_val = zbus::Variant::from((info.width as i32, info.height as i32));
+    if let Ok(owned) = OwnedVariant::try_from(size_val) {
         props.insert("size".to_string(), owned);
     }
-    let type_val = zbus::zvariant::Value::from(source_type_u32);
-    if let Ok(owned) = OwnedValue::try_from(type_val) {
+    let type_val = zbus::Variant::from(source_type_u32);
+    if let Ok(owned) = OwnedVariant::try_from(type_val) {
         props.insert("source_type".to_string(), owned);
     }
     let restore_token = format!("glide-stream-{}", info.stream_id);
@@ -564,9 +564,9 @@ impl ScreenCast {
 impl ScreenCast {
     async fn create_session(
         &self, handle: OwnedObjectPath, session_handle: OwnedObjectPath, app_id: String,
-        options: HashMap<String, OwnedValue>, #[zbus(object_server)] server: &ObjectServer,
+        options: HashMap<String, OwnedVariant>, #[zbus(object_server)] server: &ObjectServer,
         #[zbus(header)] header: zbus::message::Header<'_>, #[zbus(connection)] connection: &zbus::Connection,
-    ) -> (u32, HashMap<String, OwnedValue>) {
+    ) -> (u32, HashMap<String, OwnedVariant>) {
         let _busy = Busy::start();
         drop((handle, options));
         if !from_frontend(&header, connection).await {
@@ -583,8 +583,8 @@ impl ScreenCast {
         let _ = server.at(session_handle.clone(), session_obj).await;
 
         let mut results = HashMap::new();
-        let val = zbus::zvariant::Value::from(session_handle);
-        if let Ok(owned) = OwnedValue::try_from(val) {
+        let val = zbus::Variant::from(session_handle);
+        if let Ok(owned) = OwnedVariant::try_from(val) {
             results.insert("session_id".to_string(), owned);
         }
         (SUCCESS, results)
@@ -592,9 +592,9 @@ impl ScreenCast {
 
     async fn select_sources(
         &self, handle: OwnedObjectPath, session_handle: OwnedObjectPath, app_id: String,
-        options: HashMap<String, OwnedValue>, #[zbus(header)] header: zbus::message::Header<'_>,
+        options: HashMap<String, OwnedVariant>, #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
-    ) -> (u32, HashMap<String, OwnedValue>) {
+    ) -> (u32, HashMap<String, OwnedVariant>) {
         let _busy = Busy::start();
         drop(handle);
         if !from_frontend(&header, connection).await {
@@ -617,9 +617,9 @@ impl ScreenCast {
 
     async fn start(
         &self, handle: OwnedObjectPath, session_handle: OwnedObjectPath, app_id: String, parent_window: String,
-        options: HashMap<String, OwnedValue>, #[zbus(object_server)] server: &ObjectServer,
+        options: HashMap<String, OwnedVariant>, #[zbus(object_server)] server: &ObjectServer,
         #[zbus(header)] header: zbus::message::Header<'_>, #[zbus(connection)] connection: &zbus::Connection,
-    ) -> (u32, HashMap<String, OwnedValue>) {
+    ) -> (u32, HashMap<String, OwnedVariant>) {
         let _busy = Busy::start();
         drop((parent_window, options));
         if !from_frontend(&header, connection).await {
@@ -646,7 +646,7 @@ impl ScreenCast {
                 );
             })),
         };
-        let registered = matches!(server.at(handle.clone(), portal_request).await, Ok(true));
+        let registered = matches!(server.at(handle.clone(), portal_request).await, Ok(None));
 
         let req =
             glide_ipc::Request::ScreenShareStart { app_id: Some(app_id), multiple, cursor: Some(cursor_mode != 1) };
@@ -673,12 +673,12 @@ impl ScreenCast {
 
         let (streams, restore_token) = format_screencast_streams(&info);
         let mut results = HashMap::new();
-        let streams_val = zbus::zvariant::Value::from(streams);
-        if let Ok(owned) = OwnedValue::try_from(streams_val) {
+        let streams_val = zbus::Variant::from(streams);
+        if let Ok(owned) = OwnedVariant::try_from(streams_val) {
             results.insert("streams".to_string(), owned);
         }
-        let restore_token_val = zbus::zvariant::Value::from(restore_token);
-        if let Ok(owned) = OwnedValue::try_from(restore_token_val) {
+        let restore_token_val = zbus::Variant::from(restore_token);
+        if let Ok(owned) = OwnedVariant::try_from(restore_token_val) {
             results.insert("restore_token".to_string(), owned);
         }
 
@@ -702,8 +702,8 @@ impl ScreenCast {
 }
 
 fn serve_with_sessions(
-    builder: zbus::blocking::connection::Builder<'_>, sessions: Arc<Mutex<HashMap<String, ScreenCastSession>>>,
-) -> zbus::Result<zbus::blocking::Connection> {
+    builder: glide_bus::connection::Builder<'_>, sessions: Arc<Mutex<HashMap<String, ScreenCastSession>>>,
+) -> zbus::Result<glide_bus::Connection> {
     builder
         .name(BUS_NAME)?
         .serve_at(PATH, FileChooser)?
@@ -713,13 +713,13 @@ fn serve_with_sessions(
 }
 
 #[cfg(test)]
-fn serve(builder: zbus::blocking::connection::Builder<'_>) -> zbus::Result<zbus::blocking::Connection> {
+fn serve(builder: glide_bus::connection::Builder<'_>) -> zbus::Result<glide_bus::Connection> {
     serve_with_sessions(builder, Arc::new(Mutex::new(HashMap::new())))
 }
 
 fn main() -> zbus::Result<()> {
     let sessions = Arc::new(Mutex::new(HashMap::new()));
-    let connection = serve_with_sessions(zbus::blocking::connection::Builder::session()?, sessions.clone())?;
+    let connection = serve_with_sessions(glide_bus::connection::Builder::session()?, sessions.clone())?;
     touch();
     while !idle() || sessions.lock().is_ok_and(|open| !open.is_empty()) {
         std::thread::sleep(IDLE_CHECK);
@@ -806,9 +806,9 @@ mod tests {
         // SAFETY: set before the portal's own threads exist and read back only by it in this test.
         unsafe { std::env::set_var("GLIDE_PORTAL_CHOOSER", &script) };
 
-        let builder = zbus::blocking::connection::Builder::address(bus.1.as_str()).expect("address");
+        let builder = glide_bus::connection::Builder::address(bus.1.as_str()).expect("address");
         let portal = serve(builder).expect("serve");
-        let client = zbus::blocking::connection::Builder::address(bus.1.as_str())
+        let client = glide_bus::connection::Builder::address(bus.1.as_str())
             .expect("address")
             .name(FRONTEND)
             .expect("frontend name")
@@ -816,11 +816,10 @@ mod tests {
             .expect("client");
         let filters: Vec<PortalFilter> = vec![("Text".into(), vec![(0, "*.txt".into())])];
         let options = std::collections::HashMap::from([
-            ("filters", zbus::zvariant::Value::from(filters)),
-            ("multiple", zbus::zvariant::Value::from(true)),
+            ("filters", zbus::Variant::from(filters)),
+            ("multiple", zbus::Variant::from(true)),
         ]);
-        let handle =
-            zbus::zvariant::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_1/t").expect("path");
+        let handle = zbus::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_1/t").expect("path");
         let reply = client
             .call_method(
                 Some(BUS_NAME),
@@ -830,7 +829,7 @@ mod tests {
                 &(handle.clone(), "app", "", "Pick", options),
             )
             .expect("reply");
-        let (code, results): (u32, std::collections::HashMap<String, zbus::zvariant::OwnedValue>) =
+        let (code, results): (u32, std::collections::HashMap<String, zbus::OwnedVariant>) =
             reply.body().deserialize().expect("body");
         assert_eq!(code, SUCCESS);
         let uris: Vec<String> = results["uris"].try_clone().expect("clone").try_into().expect("uris");
@@ -847,16 +846,10 @@ mod tests {
                 PATH,
                 Some("org.freedesktop.impl.portal.FileChooser"),
                 "OpenFile",
-                &(
-                    handle.clone(),
-                    "app",
-                    "",
-                    "Pick",
-                    std::collections::HashMap::<String, zbus::zvariant::Value<'_>>::new(),
-                ),
+                &(handle.clone(), "app", "", "Pick", std::collections::HashMap::<String, zbus::Variant<'_>>::new()),
             )
             .expect("duplicate handle reply");
-        let (code, _): (u32, std::collections::HashMap<String, zbus::zvariant::OwnedValue>) =
+        let (code, _): (u32, std::collections::HashMap<String, zbus::OwnedVariant>) =
             reply.body().deserialize().expect("body");
         assert_eq!(code, FAILED);
         assert!(portal.object_server().interface::<_, PortalRequest>(handle).is_ok());
@@ -868,13 +861,12 @@ mod tests {
         let Some(bus) = private_bus() else {
             return;
         };
-        let builder = zbus::blocking::connection::Builder::address(bus.1.as_str()).expect("address");
+        let builder = glide_bus::connection::Builder::address(bus.1.as_str()).expect("address");
         let portal = serve(builder).expect("serve");
         let intruder =
-            zbus::blocking::connection::Builder::address(bus.1.as_str()).expect("address").build().expect("client");
-        let handle =
-            zbus::zvariant::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_2/t").expect("path");
-        let empty = std::collections::HashMap::<String, zbus::zvariant::Value<'_>>::new();
+            glide_bus::connection::Builder::address(bus.1.as_str()).expect("address").build().expect("client");
+        let handle = zbus::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_2/t").expect("path");
+        let empty = std::collections::HashMap::<String, zbus::Variant<'_>>::new();
         for (interface, method) in [
             ("org.freedesktop.impl.portal.Screenshot", "Screenshot"),
             ("org.freedesktop.impl.portal.Screenshot", "PickColor"),
@@ -882,7 +874,7 @@ mod tests {
             let reply = intruder
                 .call_method(Some(BUS_NAME), PATH, Some(interface), method, &(handle.clone(), "app", "", &empty))
                 .expect("reply");
-            let (code, results): (u32, std::collections::HashMap<String, zbus::zvariant::OwnedValue>) =
+            let (code, results): (u32, std::collections::HashMap<String, zbus::OwnedVariant>) =
                 reply.body().deserialize().expect("body");
             assert_eq!((code, results.len()), (FAILED, 0), "{method} from a stranger must be refused");
         }
@@ -895,25 +887,21 @@ mod tests {
                 &(handle, "app", "", "Pick", &empty),
             )
             .expect("reply");
-        let (code, _): (u32, std::collections::HashMap<String, zbus::zvariant::OwnedValue>) =
+        let (code, _): (u32, std::collections::HashMap<String, zbus::OwnedVariant>) =
             reply.body().deserialize().expect("body");
         assert_eq!(code, FAILED, "a stranger must not open a chooser");
 
-        let frontend = zbus::blocking::connection::Builder::address(bus.1.as_str())
+        let frontend = glide_bus::connection::Builder::address(bus.1.as_str())
             .expect("address")
             .name(FRONTEND)
             .expect("frontend name")
             .build()
             .expect("frontend");
-        let call_from = |connection: &zbus::blocking::Connection| {
+        let call_from = |connection: &glide_bus::Connection| {
             let sender = connection.unique_name().expect("unique name").to_owned();
-            let message = zbus::message::Message::method_call(PATH, "Screenshot")
-                .expect("call")
-                .sender(sender)
-                .expect("sender")
-                .build(&())
-                .expect("message");
-            zbus::block_on(from_frontend(&message.header(), portal.inner()))
+            let message =
+                zbus::message::Message::method_call(PATH, "Screenshot").sender(sender).build(&()).expect("message");
+            glide_bus::block_on(from_frontend(&message.header(), portal.inner()))
         };
         assert!(call_from(&frontend), "the owner of {FRONTEND} passes");
         assert!(!call_from(&intruder), "anyone else is refused");
@@ -925,10 +913,9 @@ mod tests {
             reaped: Arc::default(),
             cancel: None,
         };
-        let handle =
-            zbus::zvariant::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_2/open").expect("path");
+        let handle = zbus::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_2/open").expect("path");
         assert!(portal.object_server().at(handle.clone(), open).expect("request object"));
-        let close = |connection: &zbus::blocking::Connection| {
+        let close = |connection: &glide_bus::Connection| {
             connection
                 .call_method(Some(BUS_NAME), handle.clone(), Some("org.freedesktop.impl.portal.Request"), "Close", &())
                 .expect("close reply");
@@ -978,9 +965,9 @@ mod tests {
         assert_eq!(screencast.version(), 4);
 
         let mut opts = HashMap::new();
-        opts.insert("types".to_string(), OwnedValue::try_from(zbus::zvariant::Value::from(2u32)).unwrap());
-        opts.insert("multiple".to_string(), OwnedValue::try_from(zbus::zvariant::Value::from(true)).unwrap());
-        opts.insert("cursor_mode".to_string(), OwnedValue::try_from(zbus::zvariant::Value::from(2u32)).unwrap());
+        opts.insert("types".to_string(), OwnedVariant::try_from(zbus::Variant::from(2u32)).unwrap());
+        opts.insert("multiple".to_string(), OwnedVariant::try_from(zbus::Variant::from(true)).unwrap());
+        opts.insert("cursor_mode".to_string(), OwnedVariant::try_from(zbus::Variant::from(2u32)).unwrap());
 
         let (types, multiple, cursor_mode) = parse_select_sources_options(&opts);
         assert_eq!(types, 2);
@@ -1050,20 +1037,18 @@ mod tests {
             return;
         };
         let sessions = Arc::new(Mutex::new(HashMap::new()));
-        let builder = zbus::blocking::connection::Builder::address(bus.1.as_str()).expect("address");
+        let builder = glide_bus::connection::Builder::address(bus.1.as_str()).expect("address");
         let _portal = serve_with_sessions(builder, sessions.clone()).expect("serve");
 
-        let client = zbus::blocking::connection::Builder::address(bus.1.as_str())
+        let client = glide_bus::connection::Builder::address(bus.1.as_str())
             .expect("address")
             .name(FRONTEND)
             .expect("frontend name")
             .build()
             .expect("client");
 
-        let handle =
-            zbus::zvariant::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_3/sc_create").unwrap();
-        let session_handle =
-            zbus::zvariant::ObjectPath::try_from("/org/freedesktop/portal/desktop/session/1_3/s1").unwrap();
+        let handle = zbus::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_3/sc_create").unwrap();
+        let session_handle = zbus::ObjectPath::try_from("/org/freedesktop/portal/desktop/session/1_3/s1").unwrap();
 
         let create_reply = client
             .call_method(
@@ -1075,11 +1060,11 @@ mod tests {
                     handle.clone(),
                     session_handle.clone(),
                     "org.example.screen",
-                    HashMap::<String, zbus::zvariant::Value<'_>>::new(),
+                    HashMap::<String, zbus::Variant<'_>>::new(),
                 ),
             )
             .expect("create reply");
-        let (code, results): (u32, HashMap<String, OwnedValue>) = create_reply.body().deserialize().expect("body");
+        let (code, results): (u32, HashMap<String, OwnedVariant>) = create_reply.body().deserialize().expect("body");
         assert_eq!(code, SUCCESS);
         assert!(results.contains_key("session_id"));
 
@@ -1091,12 +1076,11 @@ mod tests {
         }
 
         let mut select_opts = HashMap::new();
-        select_opts.insert("multiple", zbus::zvariant::Value::from(true));
-        select_opts.insert("cursor_mode", zbus::zvariant::Value::from(2u32));
-        select_opts.insert("types", zbus::zvariant::Value::from(2u32));
+        select_opts.insert("multiple", zbus::Variant::from(true));
+        select_opts.insert("cursor_mode", zbus::Variant::from(2u32));
+        select_opts.insert("types", zbus::Variant::from(2u32));
 
-        let sel_handle =
-            zbus::zvariant::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_3/sc_select").unwrap();
+        let sel_handle = zbus::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_3/sc_select").unwrap();
         let select_reply = client
             .call_method(
                 Some(BUS_NAME),
@@ -1106,7 +1090,7 @@ mod tests {
                 &(sel_handle, session_handle.clone(), "org.example.screen", select_opts),
             )
             .expect("select reply");
-        let (code, _): (u32, HashMap<String, OwnedValue>) = select_reply.body().deserialize().expect("body");
+        let (code, _): (u32, HashMap<String, OwnedVariant>) = select_reply.body().deserialize().expect("body");
         assert_eq!(code, SUCCESS);
 
         {

@@ -8,6 +8,7 @@ pub const ACTION_SETTINGS: &str = "settings";
 pub const ACTION_INLINE_REPLY: &str = "inline-reply";
 
 pub const MAX_BODY_CHARS: usize = 600;
+const MAX_LABEL: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Urgency {
@@ -360,6 +361,14 @@ fn collapse(text: &str) -> String {
 }
 
 #[must_use]
+pub fn short(text: String) -> String {
+    match text.char_indices().nth(MAX_LABEL) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+#[must_use]
 pub fn split_actions(raw: &[String]) -> (Vec<Action>, bool, bool, Option<String>) {
     let mut actions = Vec::new();
     let mut has_default = false;
@@ -375,7 +384,7 @@ pub fn split_actions(raw: &[String]) -> (Vec<Action>, bool, bool, Option<String>
             ACTION_INLINE_REPLY => {
                 reply_label.get_or_insert(label);
             }
-            key => actions.push(Action { key: key.to_string(), label }),
+            key => actions.push(Action { key: key.to_string(), label: short(label) }),
         }
     }
 

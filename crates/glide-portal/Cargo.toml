@@ -14,6 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+glide-bus.workspace = true
 glide-app.workspace = true
 glide-ipc.workspace = true
 futures-channel = "0.3"

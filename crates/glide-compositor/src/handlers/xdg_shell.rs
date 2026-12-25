@@ -384,6 +384,7 @@ pub fn handle_commit(state: &mut GlideState, surface: &WlSurface) {
                 handle.send_title(&title);
                 handle.send_app_id(&app_id);
                 handle.send_done();
+                state.queue_redraw();
             }
 
             let placed = state.layout.update_window_size(id, layout_size(&window));

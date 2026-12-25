@@ -107,14 +107,14 @@ const POWER_PROFILE_SERVICES: [(&str, &str); 2] = [
     ("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles"),
 ];
 
-static SYSTEM_BUS: Mutex<Option<zbus::blocking::Connection>> = Mutex::new(None);
+static SYSTEM_BUS: Mutex<Option<glide_bus::Connection>> = Mutex::new(None);
 
-fn system_bus() -> Option<zbus::blocking::Connection> {
+fn system_bus() -> Option<glide_bus::Connection> {
     let mut cached = SYSTEM_BUS.lock().unwrap_or_else(PoisonError::into_inner);
     if cached.is_none() {
-        *cached = zbus::blocking::connection::Builder::system()
+        *cached = glide_bus::connection::Builder::system()
             .map(|builder| builder.method_timeout(BUS_TIMEOUT))
-            .and_then(zbus::blocking::connection::Builder::build)
+            .and_then(glide_bus::connection::Builder::build)
             .inspect_err(|err| tracing::debug!("the system bus is unavailable: {err}"))
             .ok();
     }
@@ -128,9 +128,9 @@ fn forget_system_bus(err: &zbus::Error) {
 }
 
 fn properties<'a>(
-    bus: &zbus::blocking::Connection, service: &'a str, path: &'a str,
-) -> zbus::Result<zbus::blocking::fdo::PropertiesProxy<'a>> {
-    zbus::blocking::fdo::PropertiesProxy::builder(bus).destination(service)?.path(path)?.build()
+    bus: &glide_bus::Connection, service: &'a str, path: &'a str,
+) -> zbus::Result<glide_bus::fdo::PropertiesProxy<'a>> {
+    glide_bus::fdo::PropertiesProxy::builder(bus).destination(service)?.path(path)?.build()
 }
 
 fn bus_power_profile() -> Option<PowerProfile> {
@@ -158,9 +158,9 @@ fn bus_set_power_profile(profile: PowerProfile) -> bool {
         let Ok(interface) = zbus::names::InterfaceName::try_from(*service) else {
             return false;
         };
-        let value = zbus::zvariant::Value::from(profile.key());
+        let value = zbus::Variant::from(profile.key());
         properties(&bus, service, path)
-            .and_then(|proxy| proxy.set(interface, "ActiveProfile", value).map_err(zbus::Error::from))
+            .and_then(|proxy| proxy.set(interface, "ActiveProfile", &value).map_err(zbus::Error::from))
             .inspect_err(forget_system_bus)
             .is_ok()
     })
@@ -244,10 +244,10 @@ pub fn bluez_from(objects: &zbus::fdo::ManagedObjects) -> Bluez {
 
 fn read_bluez() -> Option<Bluez> {
     let bus = system_bus()?;
-    let objects = zbus::blocking::fdo::ObjectManagerProxy::builder(&bus)
+    let objects = glide_bus::fdo::ObjectManagerProxy::builder(&bus)
         .destination("org.bluez")
         .and_then(|builder| builder.path("/"))
-        .and_then(zbus::blocking::proxy::Builder::build)
+        .and_then(glide_bus::proxy::Builder::build)
         .and_then(|proxy| proxy.get_managed_objects().map_err(zbus::Error::from))
         .inspect_err(forget_system_bus)
         .ok()?;
@@ -1948,11 +1948,11 @@ mod tests {
 
     #[test]
     fn bluez_objects_tell_the_adapter_power_and_any_connected_device() {
-        use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+        use zbus::{OwnedObjectPath, OwnedVariant};
         type Interfaces =
-            std::collections::HashMap<zbus::names::OwnedInterfaceName, std::collections::HashMap<String, OwnedValue>>;
+            std::collections::HashMap<zbus::names::OwnedInterfaceName, std::collections::HashMap<String, OwnedVariant>>;
         fn object(interface: &str, key: &str, on: bool) -> Interfaces {
-            let properties = std::collections::HashMap::from([(key.to_string(), OwnedValue::from(on))]);
+            let properties = std::collections::HashMap::from([(key.to_string(), OwnedVariant::from(on))]);
             Interfaces::from([(zbus::names::OwnedInterfaceName::try_from(interface).expect("name"), properties)])
         }
         let path = |path: &str| OwnedObjectPath::try_from(path).expect("path");

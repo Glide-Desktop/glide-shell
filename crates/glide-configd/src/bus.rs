@@ -126,7 +126,7 @@ impl Config {
 }
 
 pub fn serve_on(
-    builder: zbus::blocking::connection::Builder<'_>, store: Arc<Mutex<Store>>, trusted: Vec<PathBuf>,
-) -> zbus::Result<zbus::blocking::Connection> {
+    builder: glide_bus::connection::Builder<'_>, store: Arc<Mutex<Store>>, trusted: Vec<PathBuf>,
+) -> zbus::Result<glide_bus::Connection> {
     builder.name(BUS_NAME)?.serve_at(PATH, Config::new(store, trusted))?.build()
 }

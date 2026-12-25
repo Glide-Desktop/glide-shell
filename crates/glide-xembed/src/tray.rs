@@ -18,7 +18,8 @@ use x11rb::{
         xproto::{
             Atom, AtomEnum, ButtonPressEvent, ButtonReleaseEvent, ChangeWindowAttributesAux, ClientMessageEvent,
             ColormapAlloc, ConfigWindow, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EnterNotifyEvent,
-            EventMask, ImageFormat, InputFocus, KeyButMask, NotifyDetail, NotifyMode, PropMode, Window, WindowClass,
+            EventMask, ImageFormat, InputFocus, KeyButMask, NotifyDetail, NotifyMode, PropMode, SetMode, Window,
+            WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -310,7 +311,7 @@ pub struct Host {
     clock: Arc<ServerClock>,
     last_clicked: Arc<AtomicU32>,
     clicker: Arc<XClicker>,
-    control: zbus::blocking::Connection,
+    control: glide_bus::Connection,
     bus: Option<String>,
     registered: Registered,
     icons: Vec<Docked>,
@@ -440,7 +441,7 @@ fn create_owner(
 
 impl Host {
     pub fn connect(
-        display: Option<&str>, bus: Option<String>, control: zbus::blocking::Connection, registered: Registered,
+        display: Option<&str>, bus: Option<String>, control: glide_bus::Connection, registered: Registered,
     ) -> anyhow::Result<Self> {
         let (conn, screen_num) = x11rb::connect(display).context("no X display")?;
         let conn = Arc::new(conn);
@@ -656,6 +657,7 @@ impl Host {
         let hints = wm_normal_hints(&self.conn, window);
         let (width, height) = target_size(ICON_SIZE, hints.as_deref());
         let x = i16::try_from(self.icons.len() * usize::from(ICON_SIZE)).unwrap_or(i16::MAX);
+        self.conn.change_save_set(SetMode::INSERT, window)?;
         self.conn.reparent_window(window, self.container, x, 0)?.check()?;
         let size = ConfigureWindowAux::new().width(u32::from(width)).height(u32::from(height));
         self.conn.configure_window(window, &size)?;
@@ -821,8 +823,8 @@ impl Host {
         let clicker: Arc<dyn Clicker> = Arc::clone(&self.clicker) as Arc<dyn Clicker>;
         let window = self.icons[at].window;
         let builder = match self.bus.as_deref() {
-            Some(address) => zbus::blocking::connection::Builder::address(address),
-            None => zbus::blocking::connection::Builder::session(),
+            Some(address) => glide_bus::connection::Builder::address(address),
+            None => glide_bus::connection::Builder::session(),
         };
         let exported = builder.and_then(|builder| Exported::on(builder, name.clone(), window, look.clone(), clicker));
         match exported {

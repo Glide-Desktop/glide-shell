@@ -8,8 +8,7 @@ use crate::window::GlideWindow;
 
 #[derive(Debug, Clone)]
 pub enum ShareTarget<W = GlideWindow> {
-    Screen { output: Output },
-    FilteredDesktop { output: Output, windows: Vec<W> },
+    Screen { output: Output, hidden: Option<Vec<W>> },
     Window { window: W, output: Output },
     MultiWindow { windows: Vec<W>, output: Output },
 }
@@ -18,24 +17,7 @@ impl<W> ShareTarget<W> {
     #[must_use]
     pub fn output(&self) -> &Output {
         match self {
-            Self::Screen { output }
-            | Self::FilteredDesktop { output, .. }
-            | Self::Window { output, .. }
-            | Self::MultiWindow { output, .. } => output,
-        }
-    }
-
-    #[must_use]
-    pub fn uses_window(&self, window: &W) -> bool
-    where
-        W: PartialEq,
-    {
-        match self {
-            Self::Screen { .. } => false,
-            Self::FilteredDesktop { windows, .. } | Self::MultiWindow { windows, .. } => {
-                windows.iter().any(|w| w == window)
-            }
-            Self::Window { window: target, .. } => target == window,
+            Self::Screen { output, .. } | Self::Window { output, .. } | Self::MultiWindow { output, .. } => output,
         }
     }
 }
@@ -215,10 +197,19 @@ impl<W> Stream<W> {
     #[must_use]
     pub fn source_kind(&self) -> glide_ipc::ShareSourceKind {
         match &self.target {
-            ShareTarget::Screen { .. } => glide_ipc::ShareSourceKind::Screen,
-            ShareTarget::FilteredDesktop { .. } => glide_ipc::ShareSourceKind::FilteredDesktop,
+            ShareTarget::Screen { hidden: None, .. } => glide_ipc::ShareSourceKind::Screen,
+            ShareTarget::Screen { hidden: Some(_), .. } => glide_ipc::ShareSourceKind::FilteredDesktop,
             ShareTarget::Window { .. } => glide_ipc::ShareSourceKind::Window,
             ShareTarget::MultiWindow { .. } => glide_ipc::ShareSourceKind::MultiWindow,
+        }
+    }
+
+    #[must_use]
+    pub fn windows(&self) -> &[W] {
+        match &self.target {
+            ShareTarget::Screen { .. } => &[],
+            ShareTarget::Window { window, .. } => std::slice::from_ref(window),
+            ShareTarget::MultiWindow { windows, .. } => windows,
         }
     }
 
@@ -227,7 +218,7 @@ impl<W> Stream<W> {
         match &self.target {
             ShareTarget::Screen { .. } => 0,
             ShareTarget::Window { .. } => 1,
-            ShareTarget::MultiWindow { windows, .. } | ShareTarget::FilteredDesktop { windows, .. } => windows.len(),
+            ShareTarget::MultiWindow { windows, .. } => windows.len(),
         }
     }
 
@@ -303,26 +294,12 @@ impl<W> Stream<W> {
                 windows.retain(|w| w != window);
                 !windows.is_empty()
             }
-            ShareTarget::FilteredDesktop { windows, .. } => {
-                windows.retain(|w| w != window);
+            ShareTarget::Screen { hidden, .. } => {
+                if let Some(hidden) = hidden {
+                    hidden.retain(|w| w != window);
+                }
                 true
             }
-            ShareTarget::Screen { .. } => true,
-        }
-    }
-
-    pub fn set_windows(&mut self, windows: Vec<W>) {
-        match &mut self.target {
-            ShareTarget::MultiWindow { windows: target_windows, .. }
-            | ShareTarget::FilteredDesktop { windows: target_windows, .. } => {
-                *target_windows = windows;
-            }
-            ShareTarget::Window { window: target_window, .. } => {
-                if let Some(first) = windows.into_iter().next() {
-                    *target_window = first;
-                }
-            }
-            ShareTarget::Screen { .. } => {}
         }
     }
 }
@@ -433,7 +410,7 @@ mod tests {
         let other_output = make_output("HDMI-A-1");
         let options = ShareOptions { app_id: Some("test.app".into()), cursor: true, framerate: 30 };
         let now = Instant::now();
-        let target: ShareTarget = ShareTarget::Screen { output: output.clone() };
+        let target: ShareTarget = ShareTarget::Screen { output: output.clone(), hidden: None };
 
         let frames = Arc::new(AtomicUsize::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -478,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_on_window_closed_pruning_and_set_windows() {
+    fn closed_windows_leave_a_share_and_end_it_when_none_is_left() {
         let output = make_output("DP-1");
         let options = ShareOptions { app_id: None, cursor: true, framerate: 30 };
         let now = Instant::now();
@@ -499,28 +476,15 @@ mod tests {
         assert!(!multi_stream.on_window_closed(&30));
         assert_eq!(multi_stream.window_count(), 0);
 
-        let filtered_target = ShareTarget::FilteredDesktop { windows: vec![10, 20], output: output.clone() };
-        let mut filtered_stream = Stream::new(3, 3, filtered_target, options.clone(), now);
-        assert_eq!(filtered_stream.window_count(), 2);
-        assert!(filtered_stream.on_window_closed(&10));
-        assert_eq!(filtered_stream.window_count(), 1);
-        assert!(filtered_stream.on_window_closed(&20));
-        assert_eq!(filtered_stream.window_count(), 0);
-        assert!(filtered_stream.on_window_closed(&999));
+        let hiding = ShareTarget::Screen { hidden: Some(vec![10]), output: output.clone() };
+        let mut hiding = Stream::new(3, 3, hiding, options.clone(), now);
+        assert_eq!(hiding.source_kind(), glide_ipc::ShareSourceKind::FilteredDesktop);
+        assert!(hiding.on_window_closed(&10));
+        let ShareTarget::Screen { hidden, .. } = &hiding.target else { panic!("still a screen") };
+        assert_eq!(hidden.as_deref(), Some(&[][..]), "the closing animation of a hidden window stays out");
 
-        let screen_target = ShareTarget::Screen { output };
+        let screen_target = ShareTarget::Screen { output, hidden: None };
         let mut screen_stream = Stream::new(4, 4, screen_target, options, now);
-        assert_eq!(screen_stream.window_count(), 0);
         assert!(screen_stream.on_window_closed(&10));
-
-        multi_stream.set_windows(vec![40, 50]);
-        assert_eq!(multi_stream.window_count(), 2);
-
-        filtered_stream.set_windows(vec![60]);
-        assert_eq!(filtered_stream.window_count(), 1);
-
-        window_stream.set_windows(vec![70]);
-        assert_eq!(window_stream.window_count(), 1);
-        assert!(!window_stream.on_window_closed(&70));
     }
 }

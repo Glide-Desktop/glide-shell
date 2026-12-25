@@ -7,12 +7,8 @@ use std::{
     },
 };
 
-use zbus::{
-    blocking::{Connection, MessageIterator, connection::Builder, fdo::DBusProxy},
-    fdo::RequestNameReply,
-    message::Header,
-    names::BusName,
-};
+use glide_bus::{Connection, MessageIterator, connection::Builder, fdo::DBusProxy};
+use zbus::{fdo::RequestNameReply, message::Header, names::BusName};
 
 pub const BUS_NAME: &str = "org.freedesktop.ScreenSaver";
 const PATHS: [&str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenSaver"];
@@ -236,7 +232,7 @@ fn serve(mut builder: Builder<'_>, sink: Box<dyn Fn(Event) + Send + Sync>) -> an
     DBusProxy::new(&connection)?.add_match_rule(zbus::MatchRule::try_from(OWNER_CHANGES)?)?;
     let watcher = (connection.clone(), shared.clone());
     let messages = MessageIterator::from(&watcher.0);
-    let mut queued = match connection.request_name_with_flags(BUS_NAME, enumflags2::BitFlags::empty())? {
+    let mut queued = match connection.request_name_with_flags(BUS_NAME, zbus::fdo::RequestNameFlags::empty())? {
         RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => false,
         RequestNameReply::InQueue => {
             tracing::warn!("another service owns {BUS_NAME}; Glide takes it over when that one leaves");
@@ -277,7 +273,7 @@ mod tests {
     use crate::test_bus::private_bus;
     use std::time::{Duration, Instant};
 
-    fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(
+    fn call<B: serde::Serialize + zbus::DynamicType>(
         connection: &Connection, path: &str, method: &str, body: &B,
     ) -> zbus::Message {
         connection.call_method(Some(BUS_NAME), path, Some(BUS_NAME), method, body).expect("the method is served")

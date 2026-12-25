@@ -1349,14 +1349,10 @@ fn clip_word(word: &str, fits: &impl Fn(&str) -> bool) -> String {
 }
 
 fn ellipsise(line: &str, fits: &impl Fn(&str) -> bool) -> String {
-    let mut chars: Vec<char> = line.chars().collect();
-    loop {
-        let candidate: String = chars.iter().collect::<String>().trim_end().to_string() + "…";
-        if fits(&candidate) || chars.len() <= 1 {
-            return candidate;
-        }
-        chars.pop();
-    }
+    let ends: Vec<usize> = line.char_indices().map(|(at, ch)| at + ch.len_utf8()).collect();
+    let cut = |count: usize| line[..ends.get(count.wrapping_sub(1)).copied().unwrap_or(0)].trim_end().to_string() + "…";
+    let counts: Vec<usize> = (1..=ends.len()).collect();
+    cut(counts.partition_point(|&count| fits(&cut(count))).max(1))
 }
 
 fn reply_placeholder(entry: &Entry) -> String {

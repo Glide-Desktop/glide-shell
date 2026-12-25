@@ -34,7 +34,7 @@ fn refuse(waiter: &UnixStream, message: &str) {
 
 impl GlideState {
     pub fn start_picker(&mut self, waiter: UnixStream) {
-        if self.screen_locked() || self.session.picker.is_some() || self.shot_active() {
+        if self.screen_locked() || self.session.picker.is_some() || self.shot_active() || self.share_picker_active() {
             refuse(&waiter, "the screen cannot be picked from right now");
             return;
         }
