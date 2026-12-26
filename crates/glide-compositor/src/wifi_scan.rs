@@ -24,11 +24,13 @@ impl Link {
 }
 
 pub const BURST: Duration = Duration::from_mins(1);
+const SETTLED_SECS: u64 = 600;
 
 #[derive(Debug, Default)]
 pub struct Scanner {
     link: Link,
     on_battery: bool,
+    settled: bool,
     last: Option<Instant>,
     burst_from: Option<Instant>,
 }
@@ -45,6 +47,10 @@ impl Scanner {
         self.on_battery = on_battery;
     }
 
+    pub const fn set_settled(&mut self, settled: bool) {
+        self.settled = settled;
+    }
+
     pub fn wake(&mut self, now: Instant) {
         self.burst_from = Some(now);
         self.last = None;
@@ -55,6 +61,7 @@ impl Scanner {
         let bursting = self.burst_from.is_some_and(|from| now.saturating_duration_since(from) < BURST);
         let secs = match (self.link, bursting, self.on_battery) {
             (Link::Off, ..) => return None,
+            (Link::Connected, ..) if self.settled => SETTLED_SECS,
             (Link::Disconnected, true, false) => 4,
             (Link::Disconnected, true, true) => 10,
             (Link::Disconnected, false, false) => 15,
@@ -443,6 +450,21 @@ mod tests {
         assert_eq!(scanner.interval(at(start, 61)), Some(Duration::from_mins(1)));
         scanner.set_on_battery(false);
         assert_eq!(scanner.interval(at(start, 61)), Some(Duration::from_secs(20)), "plugging in applies at once");
+    }
+
+    #[test]
+    fn a_link_with_no_better_network_is_checked_rarely_until_something_changes() {
+        let start = Instant::now();
+        let mut scanner = Scanner::default();
+        scanner.set_link(Link::Connected, start);
+        assert!(due(&mut scanner, start).is_some());
+        scanner.set_settled(true);
+        assert_eq!(due(&mut scanner, at(start, 599)), None);
+        scanner.set_settled(false);
+        assert!(due(&mut scanner, at(start, 599)).is_some(), "a new profile or network is looked at soon");
+        scanner.set_settled(true);
+        scanner.set_link(Link::Disconnected, at(start, 600));
+        assert_eq!(scanner.interval(at(start, 600)), Some(Duration::from_secs(4)), "going offline is not settled");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glide_appmenu::strip_mnemonic;
 use zbus::OwnedVariant;
@@ -38,9 +38,30 @@ fn vanished(message: &zbus::Message) -> Option<String> {
     (name.starts_with(':') && owner.is_empty()).then_some(name)
 }
 
-#[must_use]
-pub fn gone(bus: String) -> EntryUpdate {
-    EntryUpdate { quicklist: Some(Quicklist { bus, path: String::new(), items: Vec::new() }), ..EntryUpdate::default() }
+#[derive(Debug, Default)]
+struct Senders(HashMap<String, HashSet<String>>);
+
+impl Senders {
+    fn note(&mut self, bus: &str, id: &str) {
+        self.0.entry(bus.to_string()).or_default().insert(id.to_string());
+    }
+
+    fn gone(&mut self, bus: &str) -> Vec<(String, EntryUpdate)> {
+        let left = self.0.remove(bus).unwrap_or_default();
+        left.into_iter()
+            .map(|id| {
+                let hide = (!self.0.values().any(|ids| ids.contains(&id))).then_some(false);
+                let update = EntryUpdate {
+                    count_visible: hide,
+                    progress_visible: hide,
+                    urgent: hide,
+                    quicklist: Some(Quicklist { bus: bus.to_string(), ..Quicklist::default() }),
+                    ..EntryUpdate::default()
+                };
+                (id, update)
+            })
+            .collect()
+    }
 }
 
 type MenuNode = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
@@ -154,12 +175,15 @@ pub fn start(sink: impl Fn(String, EntryUpdate) + Send + 'static) -> anyhow::Res
     bus.add_match_rule(zbus::MatchRule::try_from(RULE)?)?;
     bus.add_match_rule(zbus::MatchRule::try_from(OWNER_RULE)?)?;
     std::thread::Builder::new().name("glide-launcher-entry".into()).spawn(move || {
+        let mut senders = Senders::default();
         for message in glide_bus::MessageIterator::from(&connection) {
             let Ok(message) = message else {
                 continue;
             };
             if let Some(name) = vanished(&message) {
-                sink(String::new(), gone(name));
+                for (id, update) in senders.gone(&name) {
+                    sink(id, update);
+                }
                 continue;
             }
             let header = message.header();
@@ -175,6 +199,9 @@ pub fn start(sink: impl Fn(String, EntryUpdate) + Send + 'static) -> anyhow::Res
             let Some(id) = desktop_id(&uri) else {
                 continue;
             };
+            if let Some(sender) = header.sender() {
+                senders.note(sender.as_str(), &id);
+            }
             let mut update = parse_update(&props);
             if let Some(path) = quicklist_path(&props) {
                 let bus = header.sender().map(ToString::to_string).unwrap_or_default();
@@ -240,6 +267,26 @@ mod tests {
         state.merge(&parse_update(&props));
         assert_eq!(state.badge().count, Some(7), "the count survives");
         assert_eq!(state.badge().progress, Some(0.25));
+    }
+
+    #[test]
+    fn a_badge_goes_with_the_last_connection_that_could_change_it() {
+        let mut senders = Senders::default();
+        assert!(senders.gone(":1.9").is_empty(), "a stranger wakes nobody");
+        senders.note(":1.2", "org.example.Mail");
+        senders.note(":1.3", "org.example.Mail");
+        let mut state = EntryState { count: 5, count_visible: true, urgent: true, ..EntryState::default() };
+
+        let first = senders.gone(":1.2");
+        assert_eq!(first[0].0, "org.example.Mail");
+        assert_eq!(first[0].1.quicklist.as_ref().map(|list| list.bus.as_str()), Some(":1.2"));
+        state.merge(&first[0].1);
+        assert_eq!(state.badge().count, Some(5), "its other connection still owns the badge");
+
+        state.merge(&senders.gone(":1.3")[0].1);
+        assert_eq!(state.badge(), crate::dock::Badge::default());
+        assert!(!state.urgent);
+        assert!(senders.gone(":1.3").is_empty());
     }
 
     #[test]

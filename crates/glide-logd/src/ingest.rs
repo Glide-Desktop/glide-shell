@@ -1,8 +1,12 @@
 use std::{
     collections::HashMap,
+    ffi::CString,
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -12,9 +16,89 @@ use glide_log_ipc::{
     CompositorEventLine, LogEntry, LogLevel, format_compact_utc, format_iso_utc, now_ms, parse_timestamp_ms,
     redact_sensitive,
 };
-use tokio::sync::mpsc;
+use tokio::{io::unix::AsyncFd, sync::mpsc};
 
-use crate::store::LogStore;
+use crate::store::{ARCHIVED_PREFIX, LogStore};
+
+const SETTLE: Duration = Duration::from_millis(200);
+const MISSED_EVENT_CHECK: Duration = Duration::from_mins(1);
+const UNWATCHED_POLL: Duration = Duration::from_secs(1);
+const EVENT_HEADER: usize = std::mem::size_of::<libc::inotify_event>();
+
+#[derive(Debug)]
+pub struct Ingested {
+    pub entry: LogEntry,
+    pub cursor: Option<String>,
+}
+
+struct DirWatch(AsyncFd<File>);
+
+impl DirWatch {
+    fn new(dir: &Path) -> std::io::Result<Self> {
+        // SAFETY: inotify_init1(2) takes a flags word and returns a new descriptor or -1.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by inotify_init1 and is owned by nothing else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: a `File` keeps one descriptor open for as long as it lives, and nothing takes it out of the `AsyncFd`.
+        let watch = Self(unsafe { AsyncFd::register(File::from(fd)) }?);
+        watch.follow(dir)?;
+        Ok(watch)
+    }
+
+    fn follow(&self, dir: &Path) -> std::io::Result<()> {
+        let dir = CString::new(dir.as_os_str().as_bytes())?;
+        let events = libc::IN_MODIFY | libc::IN_CREATE | libc::IN_MOVED_TO;
+        // SAFETY: the descriptor is this watch's own inotify instance and `dir` is a live NUL-terminated path.
+        if unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), dir.as_ptr(), events) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    async fn changed(&self) -> std::io::Result<()> {
+        let mut events = [0_u8; 4096];
+        loop {
+            let mut ready = self.0.readable().await?;
+            if let Ok(read) = ready.try_io(|fd| fd.get_ref().read(&mut events))
+                && names_a_log(&events[..read?])
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn names_a_log(mut events: &[u8]) -> bool {
+    while let Some((header, rest)) = events.split_at_checked(EVENT_HEADER) {
+        let word = |at: usize| u32::from_ne_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+        let Some((name, next)) = usize::try_from(word(12)).ok().and_then(|len| rest.split_at_checked(len)) else {
+            return true;
+        };
+        if word(4) & libc::IN_Q_OVERFLOW != 0 || name.starts_with(b"glide.") || name.starts_with(b"glide-greeter.") {
+            return true;
+        }
+        events = next;
+    }
+    false
+}
+
+async fn wait_for_change(watch: &mut Option<DirWatch>, dir: &Path) {
+    let Some(active) = watch.as_ref() else {
+        tokio::time::sleep(UNWATCHED_POLL).await;
+        *watch = DirWatch::new(dir).ok();
+        return;
+    };
+    let waited = tokio::time::timeout(MISSED_EVENT_CHECK, active.changed()).await;
+    match waited {
+        Ok(Ok(())) => tokio::time::sleep(SETTLE).await,
+        Ok(Err(_)) => *watch = None,
+        Err(_) if active.follow(dir).is_err() => *watch = None,
+        Err(_) => {}
+    }
+}
 
 #[derive(Debug, Clone)]
 struct WatchedFile {
@@ -24,7 +108,7 @@ struct WatchedFile {
     inode: u64,
     offset: u64,
     session_id: String,
-    archived_rotated_inodes: HashMap<PathBuf, u64>,
+    archived_rotated: HashMap<PathBuf, (u64, i64)>,
 }
 
 impl WatchedFile {
@@ -36,12 +120,12 @@ impl WatchedFile {
             inode: 0,
             offset: 0,
             session_id: String::new(),
-            archived_rotated_inodes: HashMap::new(),
+            archived_rotated: HashMap::new(),
         }
     }
 }
 
-pub fn spawn_file_ingester(state_dir: PathBuf, store: Arc<Mutex<LogStore>>, tx: mpsc::Sender<LogEntry>) {
+pub fn spawn_file_ingester(state_dir: PathBuf, store: Arc<Mutex<LogStore>>, tx: mpsc::Sender<Ingested>) {
     tokio::spawn(async move {
         let mut watched = vec![
             WatchedFile::new(state_dir.join("glide.events.jsonl"), "compositor", true),
@@ -63,41 +147,57 @@ pub fn spawn_file_ingester(state_dir: PathBuf, store: Arc<Mutex<LogStore>>, tx: 
             }
         }
 
+        let mut watch = DirWatch::new(&state_dir)
+            .inspect_err(|err| tracing::warn!(%err, "the log directory cannot be watched; it is polled"))
+            .ok();
         loop {
-            let mut batch: Vec<LogEntry> = Vec::new();
-            let jsonl_active = state_dir.join("glide.events.jsonl").is_file();
-            let greeter_jsonl_active = state_dir.join("glide-greeter.events.jsonl").is_file();
-
-            for wf in &mut watched {
-                archive_rotated_if_new(&state_dir, wf, &store);
-
-                if !wf.is_jsonl
-                    && ((wf.source == "compositor-text" && jsonl_active)
-                        || (wf.source == "greeter-text" && greeter_jsonl_active))
-                {
-                    continue;
-                }
-
-                if let Ok(entries) = poll_watched_file(wf) {
-                    if !entries.is_empty()
-                        && let Ok(guard) = store.lock()
-                    {
-                        let key = format!("offset:{}", wf.path.display());
-                        let _ = guard.set_meta(&key, &format!("{}:{}", wf.inode, wf.offset));
-                    }
-                    batch.extend(entries);
-                }
-            }
+            let (dir, shared) = (state_dir.clone(), Arc::clone(&store));
+            let pass = tokio::task::spawn_blocking(move || {
+                let batch = poll_files(&dir, &mut watched, &shared);
+                (watched, batch)
+            });
+            let Ok((back, batch)) = pass.await else {
+                return;
+            };
+            watched = back;
 
             for entry in batch {
-                if tx.send(entry).await.is_err() {
+                if tx.send(Ingested { entry, cursor: None }).await.is_err() {
                     return;
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            wait_for_change(&mut watch, &state_dir).await;
         }
     });
+}
+
+fn poll_files(state_dir: &Path, watched: &mut [WatchedFile], store: &Arc<Mutex<LogStore>>) -> Vec<LogEntry> {
+    let mut batch: Vec<LogEntry> = Vec::new();
+    let jsonl_active = state_dir.join("glide.events.jsonl").is_file();
+    let greeter_jsonl_active = state_dir.join("glide-greeter.events.jsonl").is_file();
+
+    for wf in watched {
+        archive_rotated_if_new(state_dir, wf, store);
+
+        if !wf.is_jsonl
+            && ((wf.source == "compositor-text" && jsonl_active)
+                || (wf.source == "greeter-text" && greeter_jsonl_active))
+        {
+            continue;
+        }
+
+        if let Ok(entries) = poll_watched_file(wf) {
+            if !entries.is_empty()
+                && let Ok(guard) = store.lock()
+            {
+                let key = format!("offset:{}", wf.path.display());
+                let _ = guard.set_meta(&key, &format!("{}:{}", wf.inode, wf.offset));
+            }
+            batch.extend(entries);
+        }
+    }
+    batch
 }
 
 fn archive_rotated_if_new(state_dir: &Path, wf: &mut WatchedFile, store: &Arc<Mutex<LogStore>>) {
@@ -112,13 +212,14 @@ fn archive_rotated_if_new(state_dir: &Path, wf: &mut WatchedFile, store: &Arc<Mu
         return;
     }
     let ino = meta.ino();
-    if wf.archived_rotated_inodes.get(&rotated).copied() == Some(ino) {
+    let stamp = (ino, meta.mtime());
+    if wf.archived_rotated.get(&rotated) == Some(&stamp) {
         return;
     }
-    let meta_key = format!("archived:{base_name}:{ino}");
+    let meta_key = format!("{ARCHIVED_PREFIX}{base_name}:{ino}:{}", stamp.1);
     let already = store.lock().ok().and_then(|g| g.get_meta(&meta_key).ok()).flatten().is_some();
     if already {
-        wf.archived_rotated_inodes.insert(rotated, ino);
+        wf.archived_rotated.insert(rotated, stamp);
         return;
     }
 
@@ -126,8 +227,8 @@ fn archive_rotated_if_new(state_dir: &Path, wf: &mut WatchedFile, store: &Arc<Mu
     if let Ok(guard) = store.lock()
         && guard.archive_file(&rotated, &archive_name).is_ok()
     {
-        let _ = guard.set_meta(&meta_key, "1");
-        wf.archived_rotated_inodes.insert(rotated, ino);
+        let _ = guard.set_meta(&meta_key, &now_ms().to_string());
+        wf.archived_rotated.insert(rotated, stamp);
     }
 }
 
@@ -280,6 +381,51 @@ mod tests {
         assert!(session.starts_with("session-"));
         assert!(session.ends_with("-pid777"));
         assert_eq!(entry.session_id, session);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("glide-logd-{name}-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_rotated_log_that_reuses_an_inode_is_archived_again() {
+        let dir = temp_dir("rotated");
+        let store = Arc::new(Mutex::new(LogStore::open(&dir.join("logs")).unwrap()));
+        let rotated = dir.join("glide.log.1");
+        let mut watched = [WatchedFile::new(dir.join("glide.log"), "compositor-text", false)];
+        let marks = |watched: &mut [WatchedFile], secs: u64| {
+            let file = File::options().create(true).append(true).open(&rotated).unwrap();
+            std::io::Write::write_all(&mut &file, b"a line\n").unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+            let ino = file.metadata().unwrap().ino();
+            for _ in 0..2 {
+                poll_files(&dir, watched, &store);
+            }
+            let key = format!("{ARCHIVED_PREFIX}glide.log:{ino}:{secs}");
+            store.lock().unwrap().get_meta(&key).unwrap()
+        };
+        assert!(marks(&mut watched, 1_000).is_some());
+        assert!(marks(&mut watched, 2_000).is_some(), "the same inode with a later log is another log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_to_a_log_is_noticed_and_other_files_are_not() {
+        let dir = temp_dir("watch");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let watch = DirWatch::new(&dir).unwrap();
+            fs::write(dir.join("files-view"), b"x").unwrap();
+            let quiet = tokio::time::timeout(Duration::from_millis(100), watch.changed()).await;
+            assert!(quiet.is_err(), "the state of another program is no log");
+            fs::write(dir.join("glide.events.jsonl"), b"{}\n").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), watch.changed()).await.expect("noticed").unwrap();
+            let again = tokio::time::timeout(Duration::from_millis(100), watch.changed()).await;
+            assert!(again.is_err(), "a quiet directory wakes nothing");
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

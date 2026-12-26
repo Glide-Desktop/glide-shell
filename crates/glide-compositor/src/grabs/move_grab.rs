@@ -75,6 +75,7 @@ impl MoveCore {
         if !snapped && !self.pending_restore {
             data.settle_moved_window(&self.window, location);
         }
+        data.sync_surface_scales();
         data.queue_redraw();
     }
 

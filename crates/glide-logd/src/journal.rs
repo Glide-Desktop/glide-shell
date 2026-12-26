@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use crate::ingest::Ingested;
 use glide_log_ipc::{LogEntry, LogLevel, format_iso_utc, now_ms, redact_sensitive};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -30,7 +31,15 @@ const KERNEL_KEYWORDS: &[&str] = &[
     "glide",
 ];
 
-pub fn spawn_journal_streams(tx: mpsc::Sender<LogEntry>) {
+pub const USER_SOURCE: &str = "journal-user";
+pub const KERNEL_SOURCE: &str = "journal-kernel";
+
+#[must_use]
+pub fn cursor_key(source: &str) -> String {
+    format!("cursor:{source}")
+}
+
+pub fn spawn_journal_streams(tx: mpsc::Sender<Ingested>, user_cursor: Option<String>, kernel_cursor: Option<String>) {
     let tx_user = tx.clone();
     tokio::spawn(async move {
         run_journal_loop(
@@ -39,8 +48,6 @@ pub fn spawn_journal_streams(tx: mpsc::Sender<LogEntry>) {
                 "-f",
                 "-o",
                 "json",
-                "-n",
-                "50",
                 "-u",
                 "glide.service",
                 "-u",
@@ -48,22 +55,34 @@ pub fn spawn_journal_streams(tx: mpsc::Sender<LogEntry>) {
                 "-u",
                 "glide-portal.service",
             ],
-            "journal-user",
-            false,
+            "50",
+            USER_SOURCE,
+            user_cursor,
             tx_user,
         )
         .await;
     });
 
     tokio::spawn(async move {
-        run_journal_loop(&["-k", "-f", "-o", "json", "-n", "100"], "journal-kernel", true, tx).await;
+        run_journal_loop(&["-k", "-f", "-o", "json"], "100", KERNEL_SOURCE, kernel_cursor, tx).await;
     });
 }
 
-async fn run_journal_loop(args: &[&str], source: &str, kernel_filter: bool, tx: mpsc::Sender<LogEntry>) {
+fn start_args(cursor: Option<&str>, tail: &str) -> Vec<String> {
+    cursor.map_or_else(
+        || vec!["-n".to_owned(), tail.to_owned()],
+        |cursor| vec!["--no-tail".to_owned(), format!("--after-cursor={cursor}")],
+    )
+}
+
+async fn run_journal_loop(
+    args: &[&str], tail: &str, source: &str, mut cursor: Option<String>, tx: mpsc::Sender<Ingested>,
+) {
+    let kernel_filter = source == KERNEL_SOURCE;
     loop {
         let child = AsyncCommand::new("journalctl")
             .args(args)
+            .args(start_args(cursor.as_deref(), tail))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -77,15 +96,23 @@ async fn run_journal_loop(args: &[&str], source: &str, kernel_filter: bool, tx: 
         if let Some(stdout) = child.stdout.take() {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if let Some(entry) = parse_journal_json_line(&line, source, kernel_filter)
-                    && tx.send(entry).await.is_err()
+                let Ok(line) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if let Some(at) = line.get("__CURSOR").and_then(serde_json::Value::as_str) {
+                    cursor = Some(at.to_owned());
+                }
+                if let Some(entry) = parse_journal_entry(&line, source, kernel_filter)
+                    && tx.send(Ingested { entry, cursor: cursor.clone() }).await.is_err()
                 {
                     return;
                 }
             }
         }
 
-        let _ = child.wait().await;
+        if child.wait().await.is_ok_and(|status| status.code().is_some_and(|code| code != 0)) {
+            cursor = None;
+        }
         if tx.is_closed() {
             return;
         }
@@ -94,9 +121,8 @@ async fn run_journal_loop(args: &[&str], source: &str, kernel_filter: bool, tx: 
 }
 
 #[must_use]
-pub fn parse_journal_json_line(line: &str, source: &str, kernel_filter: bool) -> Option<LogEntry> {
-    let val: serde_json::Value = serde_json::from_str(line).ok()?;
-    let obj = val.as_object()?;
+pub fn parse_journal_entry(line: &serde_json::Value, source: &str, kernel_filter: bool) -> Option<LogEntry> {
+    let obj = line.as_object()?;
 
     let raw_msg = match obj.get("MESSAGE") {
         Some(serde_json::Value::String(s)) => s.clone(),
@@ -183,12 +209,19 @@ mod tests {
     #[test]
     fn parses_kernel_pcie_aer_and_skips_unrelated_lines() {
         let aer = r#"{"__REALTIME_TIMESTAMP":"1700000000123000","PRIORITY":"3","SYSLOG_IDENTIFIER":"kernel","MESSAGE":"pcieport 0000:00:01.0: AER: Uncorrected (Fatal) error received"}"#;
-        let parsed = parse_journal_json_line(aer, "journal-kernel", true).expect("should match");
+        let parse = |line| parse_journal_entry(&serde_json::from_str(line).unwrap(), KERNEL_SOURCE, true);
+        let parsed = parse(aer).expect("should match");
         assert_eq!(parsed.level, LogLevel::Error);
         assert_eq!(parsed.ts_ms, 1_700_000_000_123);
         assert!(parsed.message.contains("AER"));
 
         let unrelated = r#"{"__REALTIME_TIMESTAMP":"1700000000123000","PRIORITY":"6","SYSLOG_IDENTIFIER":"kernel","MESSAGE":"usb 1-2: new full-speed USB device"}"#;
-        assert!(parse_journal_json_line(unrelated, "journal-kernel", true).is_none());
+        assert!(parse(unrelated).is_none());
+    }
+
+    #[test]
+    fn a_known_position_is_continued_and_only_a_first_start_reads_old_lines() {
+        assert_eq!(start_args(None, "50"), ["-n", "50"]);
+        assert_eq!(start_args(Some("s=1;i=2"), "50"), ["--no-tail", "--after-cursor=s=1;i=2"]);
     }
 }

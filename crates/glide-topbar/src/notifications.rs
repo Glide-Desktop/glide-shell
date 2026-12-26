@@ -10,6 +10,7 @@ const MAX_BUTTONS: usize = 3;
 const REPLY_MAX_CHARS: usize = 500;
 const MAX_VISIBLE: usize = 4;
 const MAX_STACKED: usize = 8;
+const REPLY_IDLE: Duration = Duration::from_mins(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationAction {
@@ -42,8 +43,21 @@ struct Entry {
     reply_text: Option<String>,
     reply_invalid_since: Option<Instant>,
     reply_sent_at: Option<Instant>,
-    stacked: Vec<Notification>,
+    stacked: Vec<Stacked>,
     expiry: Expiry,
+}
+
+#[derive(Debug)]
+struct Stacked {
+    notification: Notification,
+    icon: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+impl Stacked {
+    fn new(mut notification: Notification, icon: Option<std::sync::Arc<Vec<u8>>>) -> Self {
+        notification.image_data = None;
+        Self { notification, icon }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,11 +141,21 @@ impl Entry {
             return false;
         }
         self.reply_invalid_since = None;
+        self.expiry = self.expiry.restarted(Instant::now());
         true
+    }
+
+    const fn is_answering(&self) -> bool {
+        self.reply_text.is_some() || self.reply_sent_at.is_some()
     }
 
     fn is_animating(&self) -> bool {
         self.reply_invalid() || self.reply_sent_at.is_some()
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        let timeout = self.notification.timeout?;
+        Some(if self.reply_text.is_some() { timeout.max(REPLY_IDLE) } else { timeout })
     }
 
     fn set_hovered(&mut self, hovered: bool, now: Instant) {
@@ -143,7 +167,7 @@ impl Entry {
     }
 
     fn holds_prompt(&self) -> bool {
-        is_prompt(&self.notification) || self.stacked.iter().any(is_prompt)
+        is_prompt(&self.notification) || self.stacked.iter().any(|stacked| is_prompt(&stacked.notification))
     }
 
     fn rank(&self) -> u8 {
@@ -151,12 +175,12 @@ impl Entry {
     }
 
     fn owns(&self, id: u32) -> bool {
-        self.notification.id == id || self.stacked.iter().any(|notification| notification.id == id)
+        self.notification.id == id || self.stacked.iter().any(|stacked| stacked.notification.id == id)
     }
 
     fn ids(&self) -> Vec<u32> {
         let mut ids = vec![self.notification.id];
-        ids.extend(self.stacked.iter().map(|notification| notification.id));
+        ids.extend(self.stacked.iter().map(|stacked| stacked.notification.id));
         ids
     }
 
@@ -164,7 +188,9 @@ impl Entry {
         if self.stacked.is_empty() {
             return false;
         }
-        self.notification = self.stacked.remove(0);
+        let next = self.stacked.remove(0);
+        self.notification = next.notification;
+        self.icon = next.icon;
         let now = Instant::now();
         self.updated_at = now;
         self.expiry = self.expiry.restarted(now);
@@ -684,8 +710,13 @@ impl Notifications {
         }
         self.icon_tickets.remove(&id);
         let icon = std::sync::Arc::new(icon?);
-        for entry in self.live.iter_mut().filter(|entry| entry.notification.id == id) {
-            entry.icon = Some(icon.clone());
+        for entry in &mut self.live {
+            if entry.notification.id == id {
+                entry.icon = Some(icon.clone());
+            }
+            for stacked in entry.stacked.iter_mut().filter(|stacked| stacked.notification.id == id) {
+                stacked.icon = Some(icon.clone());
+            }
         }
         for kept in self.archive.iter_mut().filter(|kept| kept.notification.id == id) {
             kept.icon = Some(icon.clone());
@@ -788,9 +819,10 @@ impl Notifications {
     }
 
     fn keep(
-        &mut self, notification: Notification, received_at: Instant, icon: Option<std::sync::Arc<Vec<u8>>>,
+        &mut self, mut notification: Notification, received_at: Instant, icon: Option<std::sync::Arc<Vec<u8>>>,
         reported: bool,
     ) {
+        notification.image_data = None;
         if notification.transient {
             if !reported {
                 self.notify_closed(notification.id, CloseReason::Expired);
@@ -813,13 +845,10 @@ impl Notifications {
     }
 
     fn keep_entry(&mut self, index: usize) {
-        let entry = &self.live[index];
-        let received_at = entry.updated_at;
-        let icon = entry.icon.clone();
-        let notifications: Vec<Notification> =
-            std::iter::once(entry.notification.clone()).chain(entry.stacked.iter().cloned()).collect();
-        for notification in notifications.into_iter().rev() {
-            self.keep(notification, received_at, icon.clone(), true);
+        let entry = self.live.remove(index);
+        let head = Stacked::new(entry.notification, entry.icon);
+        for kept in std::iter::once(head).chain(entry.stacked).rev() {
+            self.keep(kept.notification, entry.updated_at, kept.icon, true);
         }
     }
 
@@ -842,8 +871,9 @@ impl Notifications {
 
     #[must_use]
     pub fn notice(&self) -> Option<Notice> {
-        let top = self.active().map(Entry::rank).max()?;
-        let head = self.active().find(|entry| entry.rank() == top)?;
+        let rank = |entry: &Entry| (is_prompt(&entry.notification), entry.is_answering(), entry.rank());
+        let top = self.active().map(rank).max()?;
+        let head = self.active().find(|entry| rank(entry) == top)?;
         let total: usize = self.active().map(Entry::group_size).sum();
         Some(Notice::of(head, total - 1))
     }
@@ -864,6 +894,7 @@ impl Notifications {
     }
 
     pub fn open_reply(&mut self, id: u32) -> bool {
+        let now = Instant::now();
         let mut changed = false;
         for entry in self.active_mut() {
             let wants =
@@ -871,6 +902,7 @@ impl Notifications {
             let open = entry.reply_text.is_some();
             if wants && !open {
                 entry.reply_text = Some(String::new());
+                entry.expiry = entry.expiry.restarted(now);
                 changed = true;
             } else if !wants {
                 changed |= entry.close_composer();
@@ -906,7 +938,10 @@ impl Notifications {
     }
 
     fn reply_buffer(&mut self) -> Option<&mut String> {
-        self.active_mut().find_map(|entry| entry.reply_text.as_mut())
+        let now = Instant::now();
+        let entry = self.active_mut().find(|entry| entry.reply_text.is_some())?;
+        entry.expiry = entry.expiry.restarted(now);
+        entry.reply_text.as_mut()
     }
 
     pub fn send_reply(&mut self) -> bool {
@@ -979,7 +1014,7 @@ impl Notifications {
         while self.live.len() > MAX_VISIBLE {
             let Some(last) = (0..self.live.len())
                 .rev()
-                .filter(|index| !self.live[*index].holds_prompt())
+                .filter(|index| !self.live[*index].holds_prompt() && !self.live[*index].is_answering())
                 .min_by_key(|index| self.live[*index].rank())
             else {
                 return;
@@ -988,7 +1023,6 @@ impl Notifications {
                 self.notify_closed(id, CloseReason::Expired);
             }
             self.keep_entry(last);
-            self.leave(last);
         }
     }
 
@@ -1058,12 +1092,8 @@ impl Notifications {
                     entry.reply_sent_at = slot.reply_sent_at;
                 }
                 *slot = entry;
-            } else {
-                for stacked in &mut slot.stacked {
-                    if stacked.id == id {
-                        *stacked = entry.notification.clone();
-                    }
-                }
+            } else if let Some(stacked) = slot.stacked.iter_mut().find(|stacked| stacked.notification.id == id) {
+                *stacked = Stacked::new(entry.notification, entry.icon);
             }
             return true;
         }
@@ -1073,18 +1103,21 @@ impl Notifications {
         if let Some(index) = self.live.iter().position(|slot| {
             !group.is_empty() && !is_prompt(&slot.notification) && slot.notification.group_key() == group
         }) {
-            let previous = self.live.remove(index);
-            entry.stacked = std::iter::once(previous.notification)
-                .chain(previous.stacked)
-                .filter(|notification| notification.id != id)
-                .collect();
-            entry.expiry = if previous.expiry.is_paused() { previous.expiry.restarted(now) } else { entry.expiry };
-            while entry.stacked.len() > MAX_STACKED {
-                if let Some(dropped) = entry.stacked.pop() {
-                    self.notify_closed(dropped.id, CloseReason::Expired);
-                }
+            if self.live[index].is_answering() {
+                self.live[index].stacked.insert(0, Stacked::new(entry.notification, entry.icon));
+            } else {
+                let previous = self.live.remove(index);
+                entry.stacked = std::iter::once(Stacked::new(previous.notification, previous.icon))
+                    .chain(previous.stacked)
+                    .collect();
+                entry.expiry = if previous.expiry.is_paused() { previous.expiry.restarted(now) } else { entry.expiry };
+                self.live.insert(0, entry);
             }
-            self.live.insert(0, entry);
+            let holder = self.live.iter_mut().find(|slot| slot.owns(id));
+            let overflow = holder.map(|slot| slot.stacked.split_off(slot.stacked.len().min(MAX_STACKED)));
+            for dropped in overflow.into_iter().flatten() {
+                self.notify_closed(dropped.notification.id, CloseReason::Expired);
+            }
             return true;
         }
 
@@ -1100,7 +1133,7 @@ impl Notifications {
 
         let head = self.live[index].notification.id;
         if head != id {
-            self.live[index].stacked.retain(|notification| notification.id != id);
+            self.live[index].stacked.retain(|stacked| stacked.notification.id != id);
         } else if !self.live[index].promote() {
             self.leave(index);
         }
@@ -1149,16 +1182,16 @@ impl Notifications {
         let now = Instant::now();
         let expired: Vec<u32> = self
             .active()
-            .filter(|entry| entry.notification.timeout.is_some_and(|timeout| entry.expiry.expired(timeout, now)))
+            .filter(|entry| entry.timeout().is_some_and(|timeout| entry.expiry.expired(timeout, now)))
             .map(|entry| entry.notification.id)
             .collect();
 
         let mut changed = false;
         for id in expired {
-            let kept = self
-                .active()
-                .find(|entry| entry.notification.id == id)
-                .map(|entry| (entry.notification.clone(), entry.updated_at, entry.icon.clone()));
+            let kept = self.active_mut().find(|entry| entry.notification.id == id).map(|entry| {
+                entry.notification.image_data = None;
+                (entry.notification.clone(), entry.updated_at, entry.icon.clone())
+            });
             if let Some((notification, at, icon)) = kept {
                 self.keep(notification, at, icon, true);
             }
@@ -1442,7 +1475,7 @@ mod tests {
     }
 
     fn stacked_ids(entry: &Entry) -> Vec<u32> {
-        entry.stacked.iter().map(|notification| notification.id).collect()
+        entry.stacked.iter().map(|stacked| stacked.notification.id).collect()
     }
 
     fn from_app(id: u32, app: &str) -> Notification {
@@ -2348,6 +2381,84 @@ mod tests {
         assert_eq!(entry.reply_text.as_deref(), Some("h"));
         assert!(entry.updated_at > first, "expiry restarts on replacement");
         assert_eq!(entry.notification.body, "An edited body");
+    }
+
+    fn answerable(id: u32, app: &str) -> Notification {
+        Notification { app_name: app.to_string(), timeout: Some(Duration::ZERO), ..repliable(id) }
+    }
+
+    #[test]
+    fn a_message_that_arrives_during_a_reply_waits_behind_it() {
+        let (mut store, mut icons) = store();
+        store.push(&mut icons, answerable(1, "Telegram"), false);
+        store.open_reply(1);
+        store.type_reply('h');
+        store.push(&mut icons, answerable(2, "Telegram"), false);
+        store.push(&mut icons, from_app(3, "Mail"), false);
+        for id in 4..30 {
+            store.push(&mut icons, from_app(id, &format!("App {id}")), false);
+        }
+        assert_eq!(store.reply_target(), Some(1), "keys still go to the reply");
+        assert_eq!(store.notice().map(|notice| notice.id), Some(1), "and it stays on screen");
+        store.tick();
+        let entry = store.live.iter().find(|entry| entry.owns(1)).expect("an open reply does not expire");
+        assert_eq!(entry.reply_text.as_deref(), Some("h"));
+        assert_eq!(stacked_ids(entry), vec![2]);
+
+        store.type_reply('i');
+        assert!(store.send_reply());
+        store.push(&mut icons, answerable(31, "Telegram"), false);
+        if let Some(entry) = store.live.iter().find(|entry| entry.owns(1)) {
+            assert_eq!(entry.reply_phase(), ReplyPhase::Sent, "a new message does not undo the confirmation");
+            assert_eq!(stacked_ids(entry), vec![31, 2]);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_reply_is_timed_afresh() {
+        let (mut store, mut icons) = store();
+        let timeout = Some(Duration::from_millis(40));
+        store.push(&mut icons, Notification { timeout, ..repliable(1) }, false);
+        store.open_reply(1);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!store.tick() && store.cancel_reply());
+        assert!(!store.tick(), "it does not vanish the moment the reply is given up");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(store.tick());
+    }
+
+    #[test]
+    fn a_reply_left_alone_gives_the_keyboard_back() {
+        let (mut store, mut icons) = store();
+        store.push(&mut icons, answerable(1, "Telegram"), false);
+        store.open_reply(1);
+        let age = |store: &mut Notifications, idle: Duration| {
+            store.live[0].expiry = Expiry::new(Instant::now().checked_sub(idle).expect("uptime"));
+        };
+        age(&mut store, REPLY_IDLE / 2);
+        assert!(!store.tick() && store.reply_target() == Some(1), "a pause for thought");
+        age(&mut store, REPLY_IDLE);
+        assert!(store.type_reply('i') && !store.tick(), "every key starts the wait again");
+        age(&mut store, REPLY_IDLE);
+        assert!(store.tick());
+        assert_eq!(store.reply_target(), None);
+    }
+
+    #[test]
+    fn every_stacked_message_keeps_its_own_picture() {
+        let (mut store, mut icons) = store();
+        let sent = |id, image_data| Notification { image_data, ..from_app(id, "Telegram") };
+        store.push(&mut icons, sent(1, Some(avatar())), false);
+        store.push(&mut icons, sent(2, Some(glide_notify::Image::Rendered(vec![7; ICON_BYTES]))), false);
+        let first = store.live[0].stacked[0].icon.clone().expect("the picture waits with its message");
+        assert!(store.live[0].stacked[0].notification.image_data.is_none(), "without the raw pixels");
+        store.push(&mut icons, sent(3, None), false);
+        assert!(store.remove(3, CloseReason::Dismissed, false));
+        assert_eq!(store.live[0].icon.as_deref(), Some(&vec![7; ICON_BYTES]));
+        store.keep_entry(0);
+        let kept = store.archive.iter().find(|kept| kept.notification.id == 1).expect("archived");
+        assert_eq!(kept.icon.as_ref(), Some(&first));
+        assert!(store.live.is_empty() && store.archive.iter().all(|kept| kept.notification.image_data.is_none()));
     }
 
     #[test]

@@ -67,6 +67,13 @@ fn a_set_is_read_back_announced_and_undone() {
 }
 
 #[test]
+fn a_program_replaced_by_an_upgrade_is_still_known_by_its_path() {
+    let path = std::path::PathBuf::from;
+    assert_eq!(bus::installed_path(path("/usr/bin/glide (deleted)")), path("/usr/bin/glide"));
+    assert_eq!(bus::installed_path(path("/usr/bin/glide")), path("/usr/bin/glide"));
+}
+
+#[test]
 fn bad_writes_are_refused() {
     let Some(daemon) = test_bus::private_bus() else { return };
     let _server = bus::serve_on(daemon.builder(), store(), Vec::new()).expect("serve");

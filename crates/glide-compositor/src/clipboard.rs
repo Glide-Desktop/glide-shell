@@ -61,6 +61,28 @@ impl Owned {
 }
 
 const MAX_WRITERS: usize = 64;
+const READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn write_patiently(mut file: &std::fs::File, mut bytes: &[u8], patience: std::time::Duration) -> std::io::Result<()> {
+    use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::{ErrorKind, Write};
+    smithay::reexports::rustix::io::ioctl_fionbio(file, true)?;
+    let limit = Timespec::try_from(patience).map_err(std::io::Error::other)?;
+    while !bytes.is_empty() {
+        match file.write(bytes) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(written) => bytes = &bytes[written..],
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                if poll(&mut [PollFd::new(file, PollFlags::OUT)], Some(&limit))? == 0 {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
 
 pub fn write(selection: Owned, mime: String, fd: std::os::fd::OwnedFd) {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,11 +93,11 @@ pub fn write(selection: Owned, mime: String, fd: std::os::fd::OwnedFd) {
         return;
     }
     let work = move || {
-        use std::io::Write;
-        let mut file = std::fs::File::from(fd);
-        if let Err(err) = file.write_all(selection.bytes(&mime)) {
+        let file = std::fs::File::from(fd);
+        if let Err(err) = write_patiently(&file, selection.bytes(&mime), READER_PATIENCE) {
             tracing::debug!(?err, "a clipboard reader went away mid-transfer");
         }
+        drop(file);
         WRITERS.fetch_sub(1, Ordering::Relaxed);
     };
     if let Err(err) = std::thread::Builder::new().name("glide-clipboard".into()).spawn(work) {
@@ -104,6 +126,26 @@ mod tests {
         let mut received = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut received).expect("read");
         assert_eq!(received.as_slice(), &*png);
+    }
+
+    #[test]
+    fn a_slow_reader_with_a_non_blocking_pipe_still_receives_everything() {
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        smithay::reexports::rustix::io::ioctl_fionbio(&writer, true).expect("non-blocking");
+        let png: Arc<[u8]> = (0..300_000_u32).map(|n| n.to_le_bytes()[0]).collect();
+        write(Owned::Png(png.clone()), PNG_MIME.into(), writer.into());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut received = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut received).expect("read");
+        assert!(received.as_slice() == &*png, "got {} bytes", received.len());
+    }
+
+    #[test]
+    fn a_reader_that_never_reads_is_given_up() {
+        let (_reader, writer) = std::io::pipe().expect("pipe");
+        let file = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+        let result = write_patiently(&file, &vec![0; 300_000], std::time::Duration::from_millis(20));
+        assert_eq!(result.expect_err("nobody reads").kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

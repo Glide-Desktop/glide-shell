@@ -699,19 +699,13 @@ impl GlideState {
     }
 
     pub fn handle_launcher_entry(&mut self, desktop_id: &str, update: &crate::launcher_entry::EntryUpdate) {
-        if desktop_id.is_empty() {
-            if let Some(gone) = update.quicklist.as_ref() {
-                self.session.quicklists.retain(|_, list| list.bus != gone.bus);
-            }
-            return;
-        }
         let entry = self.launcher_entries.entry(desktop_id.to_lowercase()).or_default();
         entry.merge(update);
         let state = *entry;
         let key = self.dock_key_for_desktop_id(desktop_id);
         if let Some(quicklist) = update.quicklist.clone() {
             if quicklist.items.is_empty() {
-                self.session.quicklists.remove(&key);
+                self.session.quicklists.retain(|name, list| *name != key || list.bus != quicklist.bus);
             } else {
                 self.session.quicklists.insert(key.clone(), quicklist);
             }

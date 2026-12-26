@@ -7,6 +7,7 @@ use smithay::output::Output;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 
+use crate::backend::screenshot::Capture;
 use crate::i18n::{Key, t};
 use crate::state::GlideState;
 
@@ -25,12 +26,17 @@ pub enum Event {
 
 pub type Send = Arc<dyn Fn(Event) + std::marker::Send + Sync>;
 
+type Shown = (Arc<Vec<u8>>, (u32, u32));
+
 struct Active {
     handle: Handle,
     output: Output,
     name: String,
     interval: Option<Duration>,
     last_frame: Option<Instant>,
+    shown: Option<Shown>,
+    changed: bool,
+    capture: Capture,
     timer: Option<RegistrationToken>,
     stopping: bool,
 }
@@ -40,6 +46,17 @@ impl Active {
         if !self.stopping {
             self.stopping = true;
             self.handle.stop();
+        }
+    }
+
+    fn frame_due(&self) -> bool {
+        capture_due(self.handle.paused(), self.interval, self.last_frame, Instant::now())
+    }
+
+    fn send_shown(&mut self) {
+        if let Some((pixels, size)) = self.shown.as_ref() {
+            self.last_frame = Some(Instant::now());
+            self.handle.push_frame(Arc::clone(pixels), *size);
         }
     }
 }
@@ -80,18 +97,20 @@ impl Cast {
     }
 
     #[must_use]
-    pub fn frame_due(&self, output: &Output) -> bool {
-        self.active.as_ref().is_some_and(|active| {
-            active.output == *output
-                && capture_due(active.handle.paused(), active.interval, active.last_frame, Instant::now())
-        })
+    pub fn begin_frame(&mut self, output: &Output) -> Option<Capture> {
+        let active = self.active.as_mut().filter(|active| active.output == *output)?;
+        active.changed = true;
+        active.frame_due().then(|| std::mem::take(&mut active.capture))
     }
 
-    pub fn push_frame(&mut self, pixels: Vec<u8>) {
+    pub fn push_frame(&mut self, changed: Option<Vec<u8>>, capture: Capture) {
         if let Some(active) = self.active.as_mut() {
-            let size = GlideState::share_output_size(&active.output);
-            active.last_frame = Some(Instant::now());
-            active.handle.push_frame(pixels, size);
+            active.capture = capture;
+            active.changed = false;
+            if let Some(pixels) = changed {
+                active.shown = Some((Arc::new(pixels), GlideState::share_output_size(&active.output)));
+            }
+            active.send_shown();
         }
     }
 }
@@ -117,8 +136,8 @@ pub fn capture_due(paused: bool, interval: Option<Duration>, last: Option<Instan
 }
 
 #[must_use]
-pub fn pacing(current: Option<Duration>, fps: u32) -> (Duration, bool) {
-    (Duration::from_secs(1) / fps.max(1), current.is_none())
+pub fn pacing(armed: bool, fps: u32) -> (Duration, bool) {
+    (Duration::from_secs(1) / fps.max(1), !armed)
 }
 
 impl GlideState {
@@ -220,9 +239,9 @@ impl GlideState {
                 tracing::info!(width = mode.width, height = mode.height, fps = mode.fps, "mirroring mode agreed");
             }
             Status::Streaming(mode) => {
-                let previous = self.session.cast.active.as_ref().and_then(|active| active.interval);
-                let (interval, first) = pacing(previous, mode.fps);
-                let timer = first.then(|| self.arm_cast_frames(interval)).flatten();
+                let armed = self.session.cast.active.as_ref().is_some_and(|active| active.timer.is_some());
+                let (interval, arm) = pacing(armed, mode.fps);
+                let timer = arm.then(|| self.arm_cast_frames(interval)).flatten();
                 let present = self.cast_output_present();
                 if let Some(active) = self.session.cast.active.as_mut() {
                     active.interval = Some(interval);
@@ -299,6 +318,9 @@ impl GlideState {
                     name,
                     interval: None,
                     last_frame: None,
+                    shown: None,
+                    changed: true,
+                    capture: Capture::default(),
                     timer: None,
                     stopping: false,
                 });
@@ -321,15 +343,20 @@ impl GlideState {
         let timer = Timer::from_duration(interval);
         let armed = self.loop_handle.insert_source(timer, move |_, (), state| {
             let present = state.cast_output_present();
-            let streaming = state.session.cast.active.as_mut().filter(|active| active.interval.is_some());
-            let Some(active) = streaming else {
+            let Some(active) = state.session.cast.active.as_mut() else {
+                return TimeoutAction::Drop;
+            };
+            let Some(interval) = active.interval.filter(|_| !active.handle.paused()) else {
+                active.timer = None;
                 return TimeoutAction::Drop;
             };
             if !present {
                 active.stop();
-            } else if !active.handle.paused() {
+            } else if active.changed || active.shown.is_none() {
                 let output = active.output.clone();
-                state.queue_redraw_output(&output);
+                state.queue_content_redraw(&output);
+            } else if active.frame_due() {
+                active.send_shown();
             }
             TimeoutAction::ToDuration(interval)
         });
@@ -387,12 +414,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_streaming_status_arms_the_frame_timer() {
-        let (interval, first) = pacing(None, 30);
-        assert_eq!((interval, first), (Duration::from_secs(1) / 30, true));
-        let (again, first) = pacing(Some(interval), 30);
-        assert_eq!((again, first), (interval, false), "a resume after PAUSE must not stack a second timer");
-        assert_eq!(pacing(None, 0).0, Duration::from_secs(1), "a zero rate does not divide by zero");
+    fn a_streaming_status_arms_the_frame_timer_only_when_none_runs() {
+        let interval = Duration::from_secs(1) / 30;
+        assert_eq!(pacing(false, 30), (interval, true), "the first PLAY, or a resume after the timer ended");
+        assert_eq!(pacing(true, 30), (interval, false), "a quick resume after PAUSE must not stack a second timer");
+        assert_eq!(pacing(false, 0).0, Duration::from_secs(1), "a zero rate does not divide by zero");
     }
 
     #[test]

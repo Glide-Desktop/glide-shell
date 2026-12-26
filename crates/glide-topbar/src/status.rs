@@ -1,7 +1,7 @@
 use super::battery;
 use super::glyphs::{Glyph, glyph, svg_glyph, themed, wifi_bars};
 use super::{
-    Anim, BUTTON_HEIGHT, BUTTON_RADIUS, Cache, Color, E_IO, E_OUT, HEIGHT, ITEM_GAP, Logical, MOTION_QUANTUM,
+    Anim, BUTTON_HEIGHT, BUTTON_RADIUS, Cache, Color, E_IO, E_OUT, HEIGHT, ITEM_GAP, Kind, Logical, MOTION_QUANTUM,
     MemoryRenderBuffer, MemoryRenderBufferRenderElement, OpenPopup, PAD_X, POPUP_GAP, POPUP_RADIUS, Placed, Point,
     Rectangle, STATUS_SEP_WIDTH, Scale, Size, Slot, Topbar, TopbarTheme, lerp, local_rect, motion, numeric_label_width,
     push_buffer, push_placed, push_popup_buffer, push_popup_shadow, quantize,
@@ -32,7 +32,6 @@ const DOT_GAP: i32 = SP1;
 const DOT_PAD: i32 = SP2;
 const DOT_SCALE_FROM: f64 = 0.4;
 const POPOVER_W: i32 = 264;
-const SHEEN_LIVE: Duration = Duration::from_millis(100);
 const MICRO_H: i32 = 20;
 const PRIVACY_ROW_H: i32 = 40;
 
@@ -84,7 +83,7 @@ pub(super) struct Indicators {
     pub(super) rev: u64,
     pub(super) recording_reserved: bool,
     pub(super) sharing_reserved: bool,
-    cluster_cache: Cache<ClusterKey>,
+    cluster_cache: Cache<ClusterKey, 2>,
     privacy_cache: Cache<(u64, u64, i32)>,
     swap: ClusterSwap,
     charge: ChargeSheen,
@@ -95,33 +94,24 @@ type SheenKey = (i32, i32, [u32; 4], i32);
 #[derive(Debug, Default)]
 struct ChargeSheen {
     since: Option<Instant>,
-    drawn: Option<Instant>,
     wake: Option<Instant>,
     buffers: HashMap<SheenKey, MemoryRenderBuffer>,
 }
 
 impl ChargeSheen {
-    fn live(&self) -> bool {
-        self.drawn.is_some_and(|at| at.elapsed() < SHEEN_LIVE)
-    }
-
     fn stop(&mut self) {
         self.since = None;
-        self.drawn = None;
         self.wake = None;
     }
 
-    fn advance(&mut self, cycle: battery::Cycle, now: Instant) -> Option<f64> {
-        let since = *self.since.get_or_insert(now);
-        let elapsed = now.saturating_duration_since(since);
-        let progress = cycle.progress(elapsed);
-        if progress.is_some() {
-            self.drawn = Some(now);
-            self.wake = None;
-        } else {
-            self.wake = Some(now + cycle.until_next(elapsed));
+    fn advance(
+        &mut self, cycle: battery::Cycle, (cell, pct): (&battery::Cell, u8), (frame, now): (Instant, Instant),
+    ) -> Option<f64> {
+        let since = *self.since.get_or_insert(frame);
+        if self.wake.is_none_or(|at| at <= now) {
+            self.wake = Some(now + cycle.until_moves(cell, pct, now.saturating_duration_since(since)));
         }
-        progress
+        cycle.progress(frame.saturating_duration_since(since))
     }
 }
 
@@ -139,7 +129,7 @@ impl Indicators {
     }
 
     pub(super) fn is_animating(&self) -> bool {
-        self.dots.iter().any(Anim::is_animating) || self.swap.fade.is_animating() || self.charge.live()
+        self.dots.iter().any(Anim::is_animating) || self.swap.fade.is_animating()
     }
 
     pub(super) const fn next_wake(&self) -> Option<Instant> {
@@ -538,10 +528,6 @@ fn push_charge_sheen<R>(
         topbar.indicators.charge.stop();
         return;
     };
-    let charge = &mut topbar.indicators.charge;
-    let Some(progress) = charge.advance(cycle, glide_ui::clock::now()) else {
-        return;
-    };
     let Some(x) = block_layout(painter, status, topbar.theme.battery_percentage)
         .into_iter()
         .find(|(indicator, _, _)| *indicator == Indicator::Battery)
@@ -550,9 +536,14 @@ fn push_charge_sheen<R>(
         return;
     };
     let cell = battery_cell(left + x);
-    let Some(sheen) = battery::sheen(&cell, pct, progress) else {
+    let charge = &mut topbar.indicators.charge;
+    let Some(parked) = battery::sheen(&cell, pct, 0.0) else {
+        charge.stop();
         return;
     };
+    let progress = charge.advance(cycle, (&cell, pct), (glide_ui::clock::now(), Instant::now()));
+    let moving = progress.and_then(|progress| battery::sheen(&cell, pct, progress));
+    let (sheen, alpha) = moving.map_or((parked, 0.0), |sheen| (sheen, 1.0));
     let colour = battery::sheen_colour(topbar.theme.ok);
     let key = (sheen.size.w, sheen.size.h, colour.0.map(f32::to_bits), output_scale);
     let buffer = match charge.buffers.entry(key) {
@@ -565,7 +556,12 @@ fn push_charge_sheen<R>(
             entry.insert(c.finish())
         }
     };
-    push_buffer(renderer, buffer, Point::from((sheen.loc.x, y + sheen.loc.y)), scale, elements);
+    let at = Point::<i32, Logical>::from((sheen.loc.x, y + sheen.loc.y)).to_f64().to_physical(scale);
+    if let Ok(element) =
+        MemoryRenderBufferRenderElement::from_buffer(renderer, at, buffer, Some(alpha), None, None, Kind::Unspecified)
+    {
+        elements.push(element);
+    }
 }
 
 const fn opens(slot: Slot) -> Option<OpenPopup> {
@@ -877,10 +873,15 @@ mod tests {
         let cycle = battery::Cycle { travel: Duration::from_millis(300), rest: Duration::from_secs(5) };
         let start = Instant::now().checked_sub(Duration::from_secs(1)).expect("the clock is past one second");
         let mut sheen = ChargeSheen::default();
-        assert!(sheen.advance(cycle, start).is_some());
-        assert_eq!(sheen.wake, None, "a travelling sheen keeps the frame pump itself");
-        assert!(sheen.advance(cycle, start + Duration::from_millis(400)).is_none());
-        assert!(!sheen.live(), "the rest between sweeps draws nothing, so it must not keep redrawing");
+        let cell = battery_cell(0);
+        assert!(sheen.advance(cycle, (&cell, 30), (start, start)).is_some());
+        let first = sheen.wake.expect("a travelling sheen is woken for its next pixel");
+        assert!(first > start && first < start + cycle.travel);
+        let early = first + Duration::from_millis(8);
+        assert!(sheen.advance(cycle, (&cell, 30), (early, start + Duration::from_millis(1))).is_some());
+        assert_eq!(sheen.wake, Some(first), "an output that draws ahead does not take the wake from the others");
+        let resting = start + Duration::from_millis(400);
+        assert!(sheen.advance(cycle, (&cell, 30), (resting, resting)).is_none());
         assert_eq!(sheen.wake, Some(start + cycle.travel + cycle.rest), "the next sweep wakes the pump");
     }
 

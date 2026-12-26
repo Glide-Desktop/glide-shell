@@ -71,9 +71,17 @@ impl XdgShellHandler for GlideState {
         let (title, _) = toplevel_title_and_app_id(surface.wl_surface());
         self.ipc_subscribers
             .broadcast(&glide_ipc::Event::TitleChanged { id: id.as_u64(), title: title.unwrap_or_default() });
-        self.refresh_dock();
-        self.refresh_topbar();
-        self.queue_redraw();
+        let refreshed = self.refresh_dock() | self.refresh_topbar();
+        if refreshed || self.overview.is_some() || self.dock.preview_index().is_some() {
+            self.queue_redraw();
+            return;
+        }
+        let Some(window) = self.window_map.get(&id).filter(|window| window.header_height() > 0) else {
+            return;
+        };
+        for output in self.space.outputs_for_element(window) {
+            self.queue_redraw_output(&output);
+        }
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
@@ -167,7 +175,8 @@ impl XdgShellHandler for GlideState {
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.unconstrain_popup(&surface);
-        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+        let _ = self.popups.track_popup(PopupKind::Xdg(surface.clone()));
+        self.sync_surface_scale(surface.wl_surface());
     }
 
     fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
@@ -309,6 +318,24 @@ impl GlideState {
         surface.send_pending_configure();
         Some((window.clone(), Rectangle::new(location, window.geometry().size)))
     }
+}
+
+fn rect_center(rect: Rectangle<i32, Logical>) -> Point<i32, Logical> {
+    rect.loc + rect.size.downscale(2).to_point()
+}
+
+fn popup_output(
+    outputs: &[Rectangle<i32, Logical>], anchor: Point<i32, Logical>, window: Rectangle<i32, Logical>,
+) -> Option<Rectangle<i32, Logical>> {
+    let shared = |output: &&Rectangle<i32, Logical>| {
+        output.intersection(window).map_or(0, |part| i64::from(part.size.w) * i64::from(part.size.h))
+    };
+    outputs
+        .iter()
+        .find(|output| output.contains(anchor))
+        .or_else(|| outputs.iter().filter(|output| shared(output) > 0).max_by_key(shared))
+        .or_else(|| outputs.first())
+        .copied()
 }
 
 fn root_surface(surface: &WlSurface) -> WlSurface {
@@ -544,24 +571,35 @@ impl GlideState {
             return;
         };
 
-        let output = self
-            .space
-            .outputs()
-            .find(|o| self.space.output_geometry(o).is_some_and(|geo| geo.contains(window_geo.loc)))
-            .or_else(|| self.space.outputs().next());
-
-        let Some(output) = output else {
+        let parent = window_geo.loc + get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        let anchor = popup.with_pending_state(|state| state.positioner.anchor_rect);
+        let outputs: Vec<_> = self.space.outputs().filter_map(|output| self.space.output_geometry(output)).collect();
+        let Some(mut target) = popup_output(&outputs, parent + rect_center(anchor), window_geo) else {
             return;
         };
-        let output_geo =
-            self.space.output_geometry(output).expect("output came from space.outputs(), so it has a geometry");
-
-        let mut target = output_geo;
-        target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        target.loc -= window_geo.loc;
+        target.loc -= parent;
 
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_popup_stays_on_the_output_it_opens_on() {
+        let rect = |x, y, w, h| Rectangle::<i32, Logical>::new((x, y).into(), (w, h).into());
+        let (left, right) = (rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080));
+        let outputs = [left, right];
+        let straddling = rect(1500, 100, 800, 600);
+        assert_eq!(popup_output(&outputs, (2100, 150).into(), straddling), Some(right), "a button on the right half");
+        assert_eq!(popup_output(&outputs, (1600, 150).into(), straddling), Some(left));
+        let above = rect(2000, -100, 800, 600);
+        assert_eq!(popup_output(&outputs, (2100, -90).into(), above), Some(right), "the title bar is off screen");
+        assert_eq!(popup_output(&outputs, (9000, 0).into(), rect(9000, 0, 10, 10)), Some(left));
+        assert_eq!(popup_output(&[], (0, 0).into(), left), None);
     }
 }

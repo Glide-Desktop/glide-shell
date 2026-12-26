@@ -11,7 +11,6 @@ use std::{
 
 const PROGRAM: &str = "glide-xembed";
 pub const CONTAINER_CLASS: &str = "glide-xembed";
-const DISPLAY_POLL: Duration = Duration::from_secs(2);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 fn program() -> PathBuf {
@@ -63,12 +62,7 @@ impl Drop for Bridge {
 fn supervise(stop: &AtomicBool, pid: &AtomicU32) {
     let mut restarts = crate::xwayland::Restarts::default();
     while !stop.load(Ordering::SeqCst) {
-        let Some(display) = std::env::var_os("DISPLAY") else {
-            std::thread::sleep(DISPLAY_POLL);
-            continue;
-        };
         let mut command = Command::new(program());
-        command.env("DISPLAY", display);
         // SAFETY: the closure runs in the forked child before exec and only calls `prctl`, which is
         // async-signal-safe; it ties the bridge's life to this supervisor thread.
         unsafe {

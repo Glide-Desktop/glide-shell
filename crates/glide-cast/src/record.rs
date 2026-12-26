@@ -11,7 +11,7 @@ use gstreamer_app as gst_app;
 use crate::pipeline::{element_exists, from_sound};
 
 const BACKLOG_BYTES: usize = 512 << 20;
-const KEEPALIVE: Duration = Duration::from_millis(100);
+const KEEPALIVE: Duration = Duration::from_millis(250);
 const FINISH_WAIT: gst::ClockTime = gst::ClockTime::from_seconds(60);
 const COLORIMETRY: &str = "1:1:7:1";
 
@@ -155,6 +155,7 @@ struct Writer {
     size: (u32, u32),
     started: Instant,
     last_pts: Option<Duration>,
+    last: Option<gst::Buffer>,
 }
 
 impl Writer {
@@ -190,7 +191,7 @@ impl Writer {
         pipeline.set_start_time(gst::ClockTime::NONE);
         let age = gst::ClockTime::try_from(started.elapsed()).map_err(|err| err.to_string())?;
         pipeline.set_base_time(clock.time().saturating_sub(age));
-        let writer = Self { pipeline, video, bus, size, started, last_pts: None };
+        let writer = Self { pipeline, video, bus, size, started, last_pts: None, last: None };
         writer.pipeline.set_state(gst::State::Playing).map_err(|err| writer.failure().unwrap_or(err.to_string()))?;
         Ok(writer)
     }
@@ -217,7 +218,7 @@ impl Writer {
         }
     }
 
-    fn write(&mut self, rgbx: &[u8], at: Instant) -> Result<(), String> {
+    fn write(&mut self, changed: Option<&[u8]>, at: Instant) -> Result<(), String> {
         while self.video.current_level_bytes() > 0 {
             if let Some(reason) = self.failure_within(gst::ClockTime::from_mseconds(2)) {
                 return Err(reason);
@@ -231,8 +232,11 @@ impl Writer {
             pts = pts.max(last + Duration::from_millis(1));
         }
         self.last_pts = Some(pts);
-        let pixels = planes(rgbx, self.size).ok_or("the recorded frame has the wrong size")?;
-        let mut buffer = gst::Buffer::from_mut_slice(pixels);
+        if let Some(rgbx) = changed {
+            let pixels = planes(rgbx, self.size).ok_or("the recorded frame has the wrong size")?;
+            self.last = Some(gst::Buffer::from_slice(pixels));
+        }
+        let mut buffer = self.last.as_ref().ok_or("nothing was recorded")?.copy();
         if let Some(buffer) = buffer.get_mut() {
             buffer.set_pts(gst::ClockTime::try_from(pts).ok());
         }
@@ -272,7 +276,7 @@ fn write_all<T: AsRef<[u8]>>(
     let mut writer = Writer::open(path, size, audio, at)?;
     let mut queued = true;
     loop {
-        writer.write((*frame).as_ref(), at)?;
+        writer.write(queued.then(|| (*frame).as_ref()), at)?;
         if queued {
             waiting.fetch_sub((*frame).as_ref().len(), Ordering::Relaxed);
         }

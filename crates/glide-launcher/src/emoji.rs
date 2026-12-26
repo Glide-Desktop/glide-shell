@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use glide_shell::i18n::{Lang, language};
 
-use crate::search::{Entry, phrase_score, ranked};
+use crate::search::{Entry, lower_phrase_score, ranked};
 
 const TABLE: &str = include_str!("../data/emoji.tsv");
 const FOUND_LIMIT: usize = 60;
@@ -12,7 +13,9 @@ pub struct Emoji {
     pub text: &'static str,
     english: &'static str,
     ukrainian: &'static str,
-    words: Vec<&'static str>,
+    lower_english: Cow<'static, str>,
+    lower_ukrainian: Cow<'static, str>,
+    lower_words: Vec<Cow<'static, str>>,
 }
 
 impl Emoji {
@@ -23,6 +26,18 @@ impl Emoji {
             Lang::En => self.english,
         }
     }
+
+    fn lower_name(&self) -> &str {
+        match language() {
+            Lang::Uk => &self.lower_ukrainian,
+            Lang::En => &self.lower_english,
+        }
+    }
+}
+
+fn lower(text: &'static str) -> Cow<'static, str> {
+    let lower = text.to_lowercase();
+    if lower == text { Cow::Borrowed(text) } else { Cow::Owned(lower) }
 }
 
 pub fn all() -> &'static [Emoji] {
@@ -34,7 +49,14 @@ fn parse(line: &'static str) -> Option<Emoji> {
     let mut fields = line.split('\t');
     let (text, english, ukrainian) = (fields.next()?, fields.next()?, fields.next()?);
     let words = [english, ukrainian].into_iter().chain(fields.next()?.split('|')).filter(|word| !word.is_empty());
-    Some(Emoji { text, english, ukrainian, words: words.collect() })
+    Some(Emoji {
+        text,
+        english,
+        ukrainian,
+        lower_english: lower(english),
+        lower_ukrainian: lower(ukrainian),
+        lower_words: words.map(lower).collect(),
+    })
 }
 
 #[must_use]
@@ -47,8 +69,8 @@ pub fn entries(query: &str, recent: &[String]) -> Vec<Entry> {
         order.extend(rest);
         return order.into_iter().map(Entry::Emoji).collect();
     }
-    let found =
-        all().iter().enumerate().map(|(index, emoji)| (index, phrase_score(emoji.name(), &emoji.words, &needle)));
+    let score = |emoji: &Emoji| lower_phrase_score(emoji.lower_name(), &emoji.lower_words, &needle);
+    let found = all().iter().enumerate().map(|(index, emoji)| (index, score(emoji)));
     ranked(found, true, FOUND_LIMIT).into_iter().map(Entry::Emoji).collect()
 }
 
@@ -78,6 +100,20 @@ mod tests {
         assert!(texts("Handshake", &[]).contains(&"🤝"));
         assert!(texts("україна", &[]).contains(&"🇺🇦"));
         assert!(texts("zzzz", &[]).is_empty());
+    }
+
+    #[test]
+    fn the_prepared_lowercase_text_ranks_like_the_original() {
+        for needle in ["hand", "flag", "рук", "o", "україна", "usa"] {
+            for emoji in all() {
+                let words = [emoji.english, emoji.ukrainian];
+                let lower = words.map(lower);
+                assert_eq!(
+                    lower_phrase_score(emoji.lower_name(), &lower, needle),
+                    crate::search::phrase_score(emoji.name(), &words, needle)
+                );
+            }
+        }
     }
 
     #[test]

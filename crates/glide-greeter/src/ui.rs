@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use glide_theme::{
@@ -589,7 +589,7 @@ pub struct GreeterUi {
     armed_at: Option<Instant>,
     failures: u32,
     deny: Option<u32>,
-    locked_until: Option<Instant>,
+    locked_until: Option<SystemTime>,
     countdown_shown: Option<u64>,
     hover: GreeterHit,
     hover_from: GreeterHit,
@@ -842,8 +842,7 @@ impl GreeterUi {
     }
 
     fn locked_out(&self) -> Option<Duration> {
-        let until = self.locked_until?;
-        let left = until.saturating_duration_since(clock::now());
+        let left = self.locked_until?.duration_since(SystemTime::now()).ok()?;
         (!left.is_zero()).then_some(left)
     }
 
@@ -1235,7 +1234,7 @@ impl GreeterUi {
             .find_map(|text| lockout_left(text).map(|left| (text.to_string(), left)));
         if let Some((text, left)) = lockout {
             self.set_auth_error(text, false);
-            self.locked_until = clock::now().checked_add(left);
+            self.locked_until = SystemTime::now().checked_add(left);
             self.error_held = true;
             return;
         }
@@ -2665,7 +2664,7 @@ mod tests {
         assert!(left > Duration::from_mins(9) && left <= Duration::from_mins(10));
         assert!(!ui.type_char('a'), "nothing can be typed while locked out");
         assert_eq!(ui.hint().0, t(Key::GreeterLockedHint));
-        ui.locked_until = clock::now().checked_sub(Duration::from_secs(1));
+        ui.locked_until = SystemTime::now().checked_sub(Duration::from_secs(1));
         ui.tick();
         assert!(ui.locked_out().is_none());
         assert!(ui.type_char('a'));
@@ -2674,7 +2673,7 @@ mod tests {
     #[test]
     fn a_lockout_countdown_asks_for_a_frame_once_a_second_not_on_every_pass() {
         let mut ui = ui();
-        ui.locked_until = clock::now().checked_add(Duration::from_millis(90_500));
+        ui.locked_until = SystemTime::now().checked_add(Duration::from_millis(90_500));
         ui.tick();
         assert_eq!(ui.countdown_shown, Some(91));
         assert!(ui.dirty, "the first second is drawn");
@@ -2684,7 +2683,7 @@ mod tests {
         if clock_face == (ui.time.clone(), ui.date.clone()) {
             assert!(!ui.dirty, "the same second is not drawn again");
         }
-        ui.locked_until = clock::now().checked_add(Duration::from_millis(88_500));
+        ui.locked_until = SystemTime::now().checked_add(Duration::from_millis(88_500));
         ui.dirty = false;
         ui.tick();
         assert!(ui.dirty && ui.countdown_shown == Some(89), "a new second is");

@@ -35,7 +35,8 @@ pub(super) struct Wall {
     pub picture: MemoryRenderBuffer,
     pub blurred: Arc<Vec<u8>>,
     pub pixels: (i32, i32),
-    pub fractional: f64,
+    pub blurred_pixels: (i32, i32),
+    pub blurred_scale: f64,
     pub generation: u64,
 }
 
@@ -43,9 +44,9 @@ impl Wall {
     fn backdrop(&self) -> crate::dock::Backdrop<'_> {
         crate::dock::Backdrop {
             pixels: self.blurred.as_slice(),
-            width: self.pixels.0,
-            height: self.pixels.1,
-            fractional_scale: self.fractional,
+            width: self.blurred_pixels.0,
+            height: self.blurred_pixels.1,
+            fractional_scale: self.blurred_scale,
             generation: self.generation,
         }
     }

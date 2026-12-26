@@ -61,6 +61,7 @@ type Slot = Arc<Mutex<Option<(String, Vec<u8>)>>>;
 pub struct DockDrop {
     pub source: Option<Arc<dyn Source>>,
     prefetch: Option<Slot>,
+    refused: bool,
 }
 
 impl std::fmt::Debug for DockDrop {
@@ -68,6 +69,7 @@ impl std::fmt::Debug for DockDrop {
         f.debug_struct("DockDrop")
             .field("source", &self.source.is_some())
             .field("prefetching", &self.prefetch.is_some())
+            .field("refused", &self.refused)
             .finish()
     }
 }
@@ -340,7 +342,7 @@ impl GlideState {
     }
 
     pub fn prefetch_dock_drop(&mut self, pointer: Point<f64, Logical>) {
-        if self.drag.dock_drop.prefetch.is_some() {
+        if self.drag.dock_drop.prefetch.is_some() || self.drag.dock_drop.refused {
             return;
         }
         if self.drop_tile_at(pointer).is_none() {
@@ -352,6 +354,7 @@ impl GlideState {
         let offered = source.metadata().map(|metadata| metadata.mime_types).unwrap_or_default();
         let Some(mime) = preferred_offer(&offered) else {
             tracing::info!(?offered, "the dragged data offers nothing the dock can open");
+            self.drag.dock_drop.refused = true;
             return;
         };
         let Ok((reader, writer)) = std::io::pipe() else {

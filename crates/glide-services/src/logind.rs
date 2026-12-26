@@ -41,10 +41,10 @@ impl Hint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Note {
     Hint(Hint),
-    Session(OwnedObjectPath),
+    Session(OwnedObjectPath, Connection),
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -311,14 +311,13 @@ fn locked_hint(connection: &Connection, session: &OwnedObjectPath) -> bool {
 }
 
 fn publish_hints(notes: mpsc::Receiver<Note>) {
-    let mut connection: Option<Connection> = None;
-    let mut session: Option<OwnedObjectPath> = None;
+    let mut session: Option<(OwnedObjectPath, Connection)> = None;
     let mut known = Hints::default();
     let mut pending = Hints::default();
     for note in notes {
         match note {
-            Note::Session(path) => {
-                session = Some(path);
+            Note::Session(path, connection) => {
+                session = Some((path, connection));
                 pending = known;
             }
             Note::Hint(hint) => {
@@ -326,15 +325,7 @@ fn publish_hints(notes: mpsc::Receiver<Note>) {
                 pending.note(hint);
             }
         }
-        let Some(path) = session.as_ref() else {
-            continue;
-        };
-        if connection.is_none() {
-            connection = Connection::system()
-                .inspect_err(|err| tracing::warn!(?err, "cannot reach the system bus to publish session hints"))
-                .ok();
-        }
-        let Some(bus) = connection.as_ref() else {
+        let Some((path, bus)) = session.as_ref() else {
             continue;
         };
         let proxy = match Proxy::new(bus, LOGIN1, path.as_str(), SESSION) {
@@ -354,7 +345,6 @@ fn publish_hints(notes: mpsc::Receiver<Note>) {
         }
         drop(proxy);
         if lost {
-            connection = None;
             pending = known;
         }
     }
@@ -394,7 +384,7 @@ fn watch(
         }
         let _ = announce.send(locked);
     }
-    let _ = notes.send(Note::Session(session.clone()));
+    let _ = notes.send(Note::Session(session.clone(), connection.clone()));
     let messages = MessageIterator::from(&connection);
     let bus = DBusProxy::new(&connection)?;
     for rule in [
@@ -551,8 +541,14 @@ mod tests {
         handle.set_idle(true);
         handle.set_idle(true);
         assert_eq!(
-            published.try_iter().collect::<Vec<_>>(),
-            [Hint::Locked(true), Hint::Locked(false), Hint::Locked(true), Hint::Idle(true)].map(Note::Hint)
+            published
+                .try_iter()
+                .map(|note| match note {
+                    Note::Hint(hint) => hint,
+                    Note::Session(path, _) => panic!("no session was found: {path:?}"),
+                })
+                .collect::<Vec<_>>(),
+            [Hint::Locked(true), Hint::Locked(false), Hint::Locked(true), Hint::Idle(true)]
         );
         assert_eq!(Hint::Locked(true).call(), ("SetLockedHint", true));
         assert_eq!(Hint::Idle(false).call(), ("SetIdleHint", false));
@@ -572,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_broken_bus_connection_is_opened_again() {
+    fn only_a_broken_bus_connection_repeats_the_known_hints() {
         let closed =
             zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
         assert!(connection_lost(&closed));

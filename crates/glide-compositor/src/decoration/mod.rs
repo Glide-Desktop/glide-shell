@@ -106,7 +106,6 @@ pub struct DecorationState {
     pub(crate) box_deco: std::collections::HashMap<i32, BoxDecoCache>,
     pub(crate) box_deco_fade: Option<BoxDecoFade>,
     pub(crate) shadow_templates: std::collections::HashMap<ShadowTemplateKey, glide_paint::OutsetShadow>,
-    pub(crate) scratch_buf: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

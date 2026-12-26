@@ -18,6 +18,8 @@ const RETENTION_JSON_FILE: &str = "retention.json";
 const MAX_QUERY_LIMIT: usize = 10_000;
 const DEFAULT_QUERY_LIMIT: usize = 200;
 
+pub const ARCHIVED_PREFIX: &str = "archived:";
+
 pub struct LogStore {
     conn: Connection,
     logs_dir: PathBuf,
@@ -442,6 +444,11 @@ impl LogStore {
             let deleted = self.conn.execute("DELETE FROM logs WHERE ts_ms < ?1", params![cutoff_ms])?;
             removed_entries += u64::try_from(deleted).unwrap_or(0);
             let _ = self.conn.execute("DELETE FROM sessions WHERE last_seen_ms < ?1", params![cutoff_ms]);
+
+            let _ = self.conn.execute(
+                "DELETE FROM meta WHERE key LIKE ?1 || '%' AND CAST(value AS INTEGER) < ?2",
+                params![ARCHIVED_PREFIX, cutoff_ms],
+            );
 
             let cutoff_age = Duration::from_secs(u64::from(max_days).saturating_mul(86_400));
             if let Ok(read_dir) = fs::read_dir(self.archives_dir()) {

@@ -600,6 +600,15 @@ pub fn redact_sensitive(input: &str) -> String {
     out
 }
 
+fn next_key(lower: &str, cursor: usize, keys: &[&str]) -> Option<(usize, usize)> {
+    let bounded = |pos: &usize| *pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+    let first = |key: &&str| {
+        let pos = lower[cursor..].match_indices(*key).map(|(at, _)| cursor + at).find(bounded)?;
+        Some((pos, pos + key.len()))
+    };
+    keys.iter().filter_map(first).min_by_key(|(pos, _)| *pos)
+}
+
 fn redact_line(line: &str, keys: &[&str]) -> String {
     let bytes = line.as_bytes();
     let lower = line.to_ascii_lowercase();
@@ -607,25 +616,16 @@ fn redact_line(line: &str, keys: &[&str]) -> String {
     let mut cursor = 0usize;
 
     while cursor < line.len() {
-        let mut next_hit: Option<(usize, usize)> = None;
-        for &key in keys {
-            if let Some(rel) = lower[cursor..].find(key) {
-                let pos = cursor + rel;
-                let end = pos + key.len();
-                let boundary_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-                if boundary_ok && next_hit.is_none_or(|(best_pos, _)| pos < best_pos) {
-                    next_hit = Some((pos, end));
-                }
-            }
-        }
-
-        let Some((pos, mut end)) = next_hit else {
+        let Some((pos, mut end)) = next_key(&lower, cursor, keys) else {
             result.push_str(&line[cursor..]);
             break;
         };
 
         let key_slice = &lower[pos..end];
         let mut scan = end;
+        if bytes[scan..].starts_with(b"\\\"") {
+            scan += 1;
+        }
         if scan < bytes.len() && (bytes[scan] == b'"' || bytes[scan] == b'\'') {
             scan += 1;
         }
@@ -673,7 +673,12 @@ fn redact_line(line: &str, keys: &[&str]) -> String {
             break;
         }
 
-        if bytes[end] == b'"' || bytes[end] == b'\'' {
+        if bytes[end..].starts_with(b"\\\"") {
+            let start = end + 2;
+            let val_end = line[start..].find("\\\"").map_or(line.len(), |at| start + at);
+            result.push_str("\\\"[REDACTED]");
+            cursor = val_end;
+        } else if bytes[end] == b'"' || bytes[end] == b'\'' {
             let quote = bytes[end];
             result.push(char::from(quote));
             end += 1;
@@ -774,6 +779,17 @@ mod tests {
         assert!(!redacted.contains("eyJhbGciOi"), "{redacted}");
         assert!(redacted.contains("normal=ok"), "{redacted}");
         assert!(redacted.contains("[REDACTED]"), "{redacted}");
+    }
+
+    #[test]
+    fn redacts_secrets_in_escaped_json_and_after_a_word_that_only_ends_like_a_key() {
+        let journal = r#"{"MESSAGE":"sent {\"token\":\"abc12345\",\"kept\":\"plain\"}","PRIORITY":"6"}"#;
+        assert_eq!(
+            redact_sensitive(journal),
+            r#"{"MESSAGE":"sent {\"token\":\"[REDACTED]\",\"kept\":\"plain\"}","PRIORITY":"6"}"#
+        );
+        assert_eq!(redact_sensitive("mytoken x token=abc12345"), "mytoken x token=[REDACTED]");
+        assert_eq!(redact_sensitive(r#"cut \"token\":\"abc12"#), r#"cut \"token\":\"[REDACTED]"#);
     }
 
     #[test]

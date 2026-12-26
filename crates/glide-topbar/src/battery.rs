@@ -14,6 +14,7 @@ pub(super) const SHEEN_W: i32 = 4;
 const GAP: i32 = 1;
 const OUTLINE: f32 = 0.45;
 const SHEEN: f32 = 0.55;
+const PROBE: Duration = Duration::from_millis(4);
 const BOLT: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path d=\"M9.4 1.2 3.4 9.1h4.1l-1.1 5.7 6.2-8.1H8.4z\" fill=\"#000\"/></svg>";
 const BOLT_HALO: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path d=\"M9.4 1.2 3.4 9.1h4.1l-1.1 5.7 6.2-8.1H8.4z\" fill=\"#000\" stroke=\"#000\" stroke-width=\"2.6\" stroke-linejoin=\"round\"/></svg>";
 
@@ -134,6 +135,17 @@ impl Cycle {
     pub fn until_next(self, elapsed: Duration) -> Duration {
         (self.travel + self.rest).saturating_sub(self.into_period(elapsed))
     }
+
+    #[must_use]
+    pub fn until_moves(self, cell: &Cell, pct: u8, elapsed: Duration) -> Duration {
+        let shown = |at| self.progress(at).and_then(|progress| sheen(cell, pct, progress));
+        let (current, next) = (shown(elapsed), self.until_next(elapsed));
+        (1..1000)
+            .map(|step| PROBE * step)
+            .take_while(|after| *after < next)
+            .find(|after| shown(elapsed + *after) != current)
+            .unwrap_or(next)
+    }
 }
 
 #[must_use]
@@ -175,6 +187,23 @@ mod tests {
         assert_eq!(cycle.until_next(Duration::from_millis(350)), Duration::from_millis(150));
         assert_eq!(cycle.until_next(Duration::from_millis(850)), Duration::from_millis(150));
         assert!(cycle.progress(Duration::from_millis(350) + cycle.until_next(Duration::from_millis(350))).is_some());
+    }
+
+    #[test]
+    fn a_sweep_wakes_only_when_the_sheen_reaches_another_pixel() {
+        let cycle = Cycle { travel: Duration::from_millis(1260), rest: Duration::from_millis(840) };
+        let cell = Cell::new(0, 0, STRIP_W, STRIP_H);
+        let shown = |at| cycle.progress(at).and_then(|progress| sheen(&cell, 30, progress));
+        let (mut at, mut wakes) = (Duration::ZERO, 0);
+        while at < cycle.travel + cycle.rest {
+            let after = cycle.until_moves(&cell, 30, at);
+            assert_eq!(shown(at), shown(at + after.saturating_sub(PROBE)), "nothing moves before the wake at {at:?}");
+            assert_ne!(shown(at), shown(at + after), "the wake at {at:?} shows a new place");
+            at += after;
+            wakes += 1;
+        }
+        assert_eq!(at, cycle.travel + cycle.rest, "the last wake starts the next sweep");
+        assert!(wakes <= cell.inner.size.w + 2, "{wakes} wakes for a sweep over {} pixels", cell.inner.size.w);
     }
 
     #[test]

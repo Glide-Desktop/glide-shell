@@ -1,3 +1,6 @@
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -47,6 +50,18 @@ pub fn spawn_shell_command_with_env(command: &str, env: &[(&str, &str)]) -> std:
         shell.env(key, value);
     }
     spawn_detached(shell)
+}
+
+#[must_use]
+pub fn program_of(pid: i32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().filter(|path| path.is_absolute()).map(before_replacement)
+}
+
+fn before_replacement(link: PathBuf) -> PathBuf {
+    match link.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(path) if !link.exists() => PathBuf::from(OsStr::from_bytes(path)),
+        _ => link,
+    }
 }
 
 pub fn reap_child_processes() {
@@ -100,6 +115,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         reap_child_processes();
         assert_eq!(detached_child_count(), before);
+    }
+
+    #[test]
+    fn a_program_replaced_while_it_runs_keeps_its_name() {
+        let gone = PathBuf::from("/usr/bin/glide-test-no-such-program (deleted)");
+        assert_eq!(before_replacement(gone), PathBuf::from("/usr/bin/glide-test-no-such-program"));
+        let odd = std::env::temp_dir().join(format!("glide-odd-{} (deleted)", std::process::id()));
+        std::fs::write(&odd, b"").expect("temp file");
+        assert_eq!(before_replacement(odd.clone()), odd, "a file that is really called so");
+        let _ = std::fs::remove_file(&odd);
+        assert_eq!(program_of(std::process::id().cast_signed()), std::env::current_exe().ok());
     }
 
     #[test]

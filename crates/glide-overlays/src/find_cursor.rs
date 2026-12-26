@@ -168,7 +168,12 @@ impl Finder {
             self.release = None;
             return false;
         }
-        true
+        now >= release || self.grow.is_some_and(|grow| now < grow.started + grow.duration + crate::osd::SETTLE)
+    }
+
+    #[must_use]
+    pub const fn next_wake(&self) -> Option<Instant> {
+        self.release
     }
 }
 
@@ -236,6 +241,9 @@ mod tests {
         let release = now + LINGER;
         let almost = now + LINGER.saturating_sub(Duration::from_millis(150));
         assert!(finder.is_magnified(almost), "a resting pointer stays big for about a second");
+        assert!(!finder.tick(almost), "a big pointer at rest pumps no frames");
+        let wake = finder.next_wake().expect("a timer starts the shrinking");
+        assert!(wake > almost && wake <= release && finder.tick(wake));
         assert!(finder.tick(release));
         let gone = release + glide_theme::motion::t3();
         assert!((finder.scale(gone) - 1.0).abs() < 1e-9);

@@ -30,6 +30,7 @@ impl WlrLayerShellHandler for GlideState {
             tracing::warn!(?err, "failed to map layer surface");
             return;
         }
+        self.sync_surface_scale(layer.wl_surface());
         self.queue_redraw();
     }
 

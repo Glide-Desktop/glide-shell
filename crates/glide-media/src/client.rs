@@ -23,6 +23,7 @@ enum Request {
     Seek(f32),
     SeekBy(i64),
     PauseAll,
+    Watch(bool),
     Refresh,
     Stop,
 }
@@ -30,6 +31,7 @@ enum Request {
 #[derive(Debug)]
 pub struct MediaHandle {
     requests: mpsc::Sender<Request>,
+    watched: bool,
 }
 
 impl Drop for MediaHandle {
@@ -54,6 +56,13 @@ impl MediaHandle {
 
     pub fn pause_all(&self) {
         self.request(Request::PauseAll);
+    }
+
+    pub fn watch(&mut self, watched: bool) {
+        if self.watched != watched {
+            self.watched = watched;
+            self.request(Request::Watch(watched));
+        }
     }
 
     fn request(&self, request: Request) {
@@ -154,7 +163,7 @@ fn perform(connection: &glide_bus::Connection, current: Option<&Track>, remember
         return;
     };
     match request {
-        Request::PauseAll | Request::Refresh | Request::Stop => {}
+        Request::PauseAll | Request::Watch(_) | Request::Refresh | Request::Stop => {}
         Request::Command(command) => {
             let method = format!("{command:?}");
             deliver(connection, &method, player_call(bus, &method).build(&()));
@@ -213,6 +222,12 @@ enum Reading {
     Track(Box<Track>),
     Empty,
     Unreachable,
+}
+
+struct Scan {
+    track: Option<Track>,
+    listed: Vec<String>,
+    unanswered: bool,
 }
 
 fn read_track(connection: &glide_bus::Connection, bus: &str) -> Reading {
@@ -285,18 +300,22 @@ fn select_track(tracks: impl IntoIterator<Item = Track>, preferred: Option<&str>
     })
 }
 
-fn choose(connection: &glide_bus::Connection, last: Option<&Track>) -> (Option<Track>, Vec<String>) {
+fn choose(connection: &glide_bus::Connection, last: Option<&Track>) -> Scan {
     let listed = list_players(connection);
+    let mut unanswered = false;
     let tracks: Vec<Track> = listed
         .iter()
         .filter(|bus| !is_mirror_bus(bus))
         .filter_map(|bus| match read_track(connection, bus) {
             Reading::Track(track) => Some(*track),
-            Reading::Unreachable => last.filter(|last| last.bus == *bus).cloned(),
+            Reading::Unreachable => {
+                unanswered = true;
+                last.filter(|last| last.bus == *bus).cloned()
+            }
             Reading::Empty => None,
         })
         .collect();
-    (select_track(tracks, last.map(|track| track.bus.as_str())), listed)
+    Scan { track: select_track(tracks, last.map(|track| track.bus.as_str())), listed, unanswered }
 }
 
 fn remembered_bus<'a>(remembered: Option<&'a str>, listed: &[String]) -> Option<&'a str> {
@@ -304,7 +323,8 @@ fn remembered_bus<'a>(remembered: Option<&'a str>, listed: &[String]) -> Option<
 }
 
 const SCAN_INTERVAL: Duration = Duration::from_millis(500);
-const IDLE_SCAN: Duration = Duration::from_secs(5);
+const RETRY_SCAN: Duration = Duration::from_secs(5);
+const IDLE_SCAN: Duration = Duration::from_secs(30);
 const REFRESH_SPACING: Duration = Duration::from_millis(150);
 const SETTLE_DELAY: Duration = Duration::from_millis(100);
 const METHOD_TIMEOUT: Duration = Duration::from_millis(300);
@@ -317,8 +337,12 @@ const SIGNAL_RULES: [&str; 3] = [
     "type='signal',interface='org.mpris.MediaPlayer2.Player',member='Seeked',path='/org/mpris/MediaPlayer2'",
 ];
 
-fn scan_wait(playing: bool, hooked: bool) -> Duration {
-    if playing || !hooked { SCAN_INTERVAL } else { IDLE_SCAN }
+fn scan_wait(moving: bool, hooked: bool, unanswered: bool) -> Duration {
+    match (moving || !hooked, unanswered) {
+        (true, _) => SCAN_INTERVAL,
+        (false, true) => RETRY_SCAN,
+        (false, false) => IDLE_SCAN,
+    }
 }
 
 fn refresh_delay(since_published: Duration) -> Option<Duration> {
@@ -349,11 +373,12 @@ pub fn start(sink: Sink) -> anyhow::Result<MediaHandle> {
         .inspect_err(|err| tracing::info!("player signals are unavailable ({err}); players stay polled"))
         .is_ok();
 
-    std::thread::Builder::new()
-        .name("glide-mpris".to_string())
-        .spawn(move || Worker::new(&connection, &sink, hooked).run(&inbox))?;
+    std::thread::Builder::new().name("glide-mpris".to_string()).spawn({
+        let refresh = requests.clone();
+        move || Worker::new(&connection, &sink, hooked, refresh).run(&inbox)
+    })?;
 
-    Ok(MediaHandle { requests })
+    Ok(MediaHandle { requests, watched: false })
 }
 
 struct Worker<'a> {
@@ -365,26 +390,35 @@ struct Worker<'a> {
     listed: Vec<String>,
     described: Option<String>,
     hooked: bool,
+    watched: bool,
+    unanswered: bool,
     published: std::time::Instant,
 }
 
 impl<'a> Worker<'a> {
-    fn new(connection: &'a glide_bus::Connection, sink: &'a Sink, hooked: bool) -> Self {
+    fn new(
+        connection: &'a glide_bus::Connection, sink: &'a Sink, hooked: bool, refresh: mpsc::Sender<Request>,
+    ) -> Self {
         Self {
             connection,
             sink,
-            art: ArtFetcher::start(),
+            art: ArtFetcher::start(move || {
+                let _ = refresh.send(Request::Refresh);
+            }),
             last: None,
             remembered: None,
             listed: Vec::new(),
             described: None,
             hooked,
+            watched: false,
+            unanswered: false,
             published: std::time::Instant::now(),
         }
     }
 
     fn idle_wait(&self) -> Duration {
-        scan_wait(self.last.as_ref().is_some_and(|track| track.status == Playback::Playing), self.hooked)
+        let playing = self.last.as_ref().is_some_and(|track| track.status == Playback::Playing);
+        scan_wait(self.watched && playing, self.hooked, self.unanswered)
     }
 
     fn run(mut self, inbox: &mpsc::Receiver<Request>) {
@@ -400,8 +434,14 @@ impl<'a> Worker<'a> {
             if pending.contains(&Request::Stop) {
                 return;
             }
-            let commands: Vec<Request> =
-                pending.iter().copied().filter(|request| *request != Request::Refresh).collect();
+            let mut commands = Vec::new();
+            for request in &pending {
+                match request {
+                    Request::Watch(watched) => self.watched = *watched,
+                    Request::Refresh => {}
+                    command => commands.push(*command),
+                }
+            }
             if commands.is_empty()
                 && !pending.is_empty()
                 && let Some(left) = refresh_delay(self.published.elapsed())
@@ -420,7 +460,7 @@ impl<'a> Worker<'a> {
 
     fn publish(&mut self) {
         self.published = std::time::Instant::now();
-        let (track, listed) = choose(self.connection, self.last.as_ref());
+        let Scan { track, listed, unanswered } = choose(self.connection, self.last.as_ref());
         let track = track.map(|mut track| {
             describe(self.connection, &mut track, self.last.as_ref(), &mut self.described);
             self.art.localise(&mut track.art_url);
@@ -434,6 +474,7 @@ impl<'a> Worker<'a> {
         }
         self.last = track;
         self.listed = listed;
+        self.unanswered = unanswered;
     }
 }
 
@@ -474,7 +515,7 @@ mod tests {
     #[test]
     fn handle_calls_only_enqueue_requests_for_the_worker() {
         let (requests, inbox) = mpsc::channel();
-        let handle = MediaHandle { requests };
+        let handle = MediaHandle { requests, watched: false };
         handle.send(Command::PlayPause);
         handle.seek(0.5);
         let received: Vec<Request> = inbox.try_iter().collect();
@@ -482,10 +523,21 @@ mod tests {
     }
 
     #[test]
-    fn players_are_polled_only_while_one_plays_or_their_signals_cannot_be_heard() {
-        assert_eq!(scan_wait(true, true), SCAN_INTERVAL, "a playing track moves without any signal");
-        assert_eq!(scan_wait(false, true), IDLE_SCAN, "signals say when a paused or absent player changes");
-        assert_eq!(scan_wait(false, false), SCAN_INTERVAL, "without signals the old polling stays");
+    fn the_worker_hears_only_about_a_change_of_the_media_card() {
+        let (requests, inbox) = mpsc::channel();
+        let mut handle = MediaHandle { requests, watched: false };
+        for open in [false, true, true, false] {
+            handle.watch(open);
+        }
+        assert_eq!(inbox.try_iter().collect::<Vec<_>>(), vec![Request::Watch(true), Request::Watch(false)]);
+    }
+
+    #[test]
+    fn players_are_polled_only_while_the_card_shows_one_play_or_their_signals_cannot_be_heard() {
+        assert_eq!(scan_wait(true, true, false), SCAN_INTERVAL, "the scrubber moves without any signal");
+        assert_eq!(scan_wait(false, true, false), IDLE_SCAN, "signals say when any other player changes");
+        assert_eq!(scan_wait(false, true, true), RETRY_SCAN, "a player that did not answer is asked again");
+        assert_eq!(scan_wait(false, false, false), SCAN_INTERVAL, "without signals the old polling stays");
         for rule in SIGNAL_RULES {
             assert!(zbus::MatchRule::try_from(rule).is_ok(), "{rule}");
         }
@@ -503,7 +555,7 @@ mod tests {
     fn dropping_the_handle_stops_the_worker_even_while_the_signal_thread_holds_a_sender() {
         let (requests, inbox) = mpsc::channel();
         let listener = requests.clone();
-        drop(MediaHandle { requests });
+        drop(MediaHandle { requests, watched: false });
         assert_eq!(inbox.try_iter().collect::<Vec<_>>(), vec![Request::Stop]);
         assert!(listener.send(Request::Refresh).is_ok(), "the channel itself stays open");
     }
@@ -524,7 +576,7 @@ mod tests {
     #[test]
     fn relative_seeks_carry_a_signed_offset_and_pausing_everything_is_one_request() {
         let (requests, inbox) = mpsc::channel();
-        let handle = MediaHandle { requests };
+        let handle = MediaHandle { requests, watched: false };
         handle.seek_by(Duration::from_secs(10), true);
         handle.seek_by(Duration::from_secs(10), false);
         handle.pause_all();

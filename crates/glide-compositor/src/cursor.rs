@@ -70,20 +70,6 @@ impl Cursor {
         cursor
     }
 
-    pub fn image_with_index(&mut self, icon: CursorIcon, scale: u32, time: Duration) -> (Image, usize) {
-        let millis = time.as_millis() as u32;
-        let size = effective_size(self.size) * scale;
-        frame_with_index(millis, size, self.images_for(icon))
-    }
-
-    pub fn image(&mut self, icon: CursorIcon, scale: u32, time: Duration) -> Image {
-        self.image_with_index(icon, scale, time).0
-    }
-
-    pub fn image_sized(&mut self, icon: CursorIcon, size: u32, time: Duration) -> Image {
-        frame_with_index(time.as_millis() as u32, size, self.images_for(icon)).0
-    }
-
     #[must_use]
     pub fn nominal_size(&self, scale: u32) -> u32 {
         effective_size(self.size) * scale
@@ -95,7 +81,7 @@ impl Cursor {
         time_to_next_frame(millis, size, self.images_for(icon))
     }
 
-    fn images_for(&mut self, icon: CursorIcon) -> &[Image] {
+    pub fn images_for(&mut self, icon: CursorIcon) -> &[Image] {
         if !self.cache.contains_key(&icon) {
             let images = self.load_icon_images(icon).unwrap_or_else(|| {
                 tracing::debug!(icon = icon.name(), "xcursor theme lacks this shape; substituting the default cursor");
@@ -170,13 +156,13 @@ fn time_to_next_frame(millis: u32, size: u32, images: &[Image]) -> Option<Durati
     current_frame(millis, size, images).map(|(_, _, left)| Duration::from_millis(u64::from(left)))
 }
 
-fn frame_with_index(millis: u32, size: u32, images: &[Image]) -> (Image, usize) {
-    current_frame(millis, size, images).map_or_else(
+pub fn frame_with_index(time: Duration, size: u32, images: &[Image]) -> (&Image, usize) {
+    current_frame(time.as_millis() as u32, size, images).map_or_else(
         || {
             let first = nearest_images(size, images).next();
-            (first.expect("cursor always has at least the fallback image").clone(), 0)
+            (first.expect("cursor always has at least the fallback image"), 0)
         },
-        |(idx, image, _)| (image.clone(), idx),
+        |(idx, image, _)| (image, idx),
     )
 }
 
@@ -323,7 +309,7 @@ mod tests {
     #[test]
     fn cursor_loads_and_yields_an_image() {
         let mut cursor = Cursor::load();
-        let image = cursor.image(CursorIcon::Default, 1, Duration::ZERO);
+        let (image, _) = frame_with_index(Duration::ZERO, 24, cursor.images_for(CursorIcon::Default));
         assert!(image.width > 0 && image.height > 0);
         assert_eq!(image.pixels_rgba.len(), (image.width * image.height * 4) as usize);
     }
@@ -335,17 +321,17 @@ mod tests {
         assert!(cursor.cache.contains_key(&CursorIcon::Default));
         let initial_cache_count = cursor.cache.len();
 
-        let _ = cursor.image_with_index(CursorIcon::Pointer, 1, Duration::ZERO);
+        let _ = cursor.images_for(CursorIcon::Pointer);
         assert!(cursor.cache.contains_key(&CursorIcon::Pointer));
 
-        let _ = cursor.image_with_index(CursorIcon::ContextMenu, 1, Duration::ZERO);
+        let _ = cursor.images_for(CursorIcon::ContextMenu);
         assert!(cursor.cache.contains_key(&CursorIcon::ContextMenu));
 
         let count_after_queries = cursor.cache.len();
         assert!(count_after_queries >= initial_cache_count);
 
-        let _ = cursor.image_with_index(CursorIcon::Pointer, 1, Duration::from_millis(100));
-        let _ = cursor.image_with_index(CursorIcon::ContextMenu, 2, Duration::from_millis(200));
+        let _ = cursor.images_for(CursorIcon::Pointer);
+        let _ = cursor.images_for(CursorIcon::ContextMenu);
 
         assert_eq!(cursor.cache.len(), count_after_queries);
     }
@@ -377,7 +363,7 @@ mod tests {
         for i in 0..50_000 {
             let icon = icons[i % icons.len()];
             let dur = Duration::from_millis((i as u64) * 10);
-            let (img, _idx) = cursor.image_with_index(icon, 1, dur);
+            let (img, _idx) = frame_with_index(dur, 24, cursor.images_for(icon));
             assert!(img.width > 0 && img.height > 0);
         }
         let elapsed = start.elapsed();

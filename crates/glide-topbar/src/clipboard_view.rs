@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use glide_theme::shape::{R_ROUND, R2, R3};
 use glide_theme::spacing::{SP1, SP2, SP3, SP4};
 use glide_theme::{Color, TextStyle};
@@ -50,6 +52,7 @@ const FACT_H: i32 = 16;
 const FACT_LABEL_W: i32 = 72;
 const READ_CHARS: usize = 20_000;
 const READ_LINES: usize = 400;
+const LINE_CHARS: usize = 40;
 
 const CLIP_SVG: &str = "<path d=\"M8 4h8v4H8zM16 5.5h2a1.5 1.5 0 0 1 1.5 1.5v12.5a1.5 1.5 0 0 1-1.5 1.5H6a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 6 5.5h2\"/>";
 const DONE_SVG: &str = "<path stroke-width=\"2.2\" d=\"M5 12.5l4.5 4.5L19 7.5\"/>";
@@ -107,7 +110,8 @@ impl Picture {
     pub fn new(size: (u32, u32), pixels: &[u8]) -> Self {
         let shown = fitted(size, 2);
         let full = (size.0 as i32, size.1 as i32);
-        Self { size, shown, pixels: scaled(pixels, full, (0, 0, full.0, full.1), shown) }
+        let pixels = scaled(pixels, full, (0, 0, full.0, full.1), shown);
+        Self { size, shown, pixels, thumb: RefCell::default() }
     }
 
     fn cover(&self, (w, h): (i32, i32)) -> (i32, i32, i32, i32) {
@@ -124,13 +128,23 @@ impl Picture {
 
 fn draw_picture(c: &mut Canvas<'_>, theme: &TopbarTheme, picture: &Picture, rect: LocalRect, cover: bool) {
     let (w, h) = (rect.size.w * c.scale, rect.size.h * c.scale);
-    let crop = if cover { picture.cover((w, h)) } else { (0, 0, picture.shown.0, picture.shown.1) };
-    let pixels = scaled(&picture.pixels, picture.shown, crop, (w, h));
-    let mut rounded = vec![0; pixels.len()];
-    c.fill(rect, theme.fill_2, R2);
     let radius = R2.min(rect.size.w.min(rect.size.h) as f32 / 2.0) * c.scale as f32;
-    if crate::paint::blit_rounded_backdrop(&mut rounded, w, h, radius, &pixels, w, h, (0, 0, w, h)) {
-        c.blit(&rounded, rect);
+    let finished = |crop| {
+        let pixels = scaled(&picture.pixels, picture.shown, crop, (w, h));
+        let mut rounded = vec![0; pixels.len()];
+        crate::paint::blit_rounded_backdrop(&mut rounded, w, h, radius, &pixels, w, h, (0, 0, w, h)).then_some(rounded)
+    };
+    c.fill(rect, theme.fill_2, R2);
+    if cover {
+        let mut thumb = picture.thumb.borrow_mut();
+        if thumb.as_ref().is_none_or(|thumb| thumb.0 != (w, h)) {
+            *thumb = finished(picture.cover((w, h))).map(|pixels| Box::new(((w, h), pixels)));
+        }
+        if let Some((_, pixels)) = thumb.as_deref() {
+            c.blit(pixels, rect);
+        }
+    } else if let Some(pixels) = finished((0, 0, picture.shown.0, picture.shown.1)) {
+        c.blit(&pixels, rect);
     }
     c.stroke(rect, 1.0, R2, theme.line_2);
 }
@@ -195,27 +209,6 @@ fn fitting(painter: &Painter, text: &str, style: &TextStyle, width: i32) -> usiz
     text[..end].rfind(char::is_whitespace).filter(|at| !text[..*at].trim().is_empty()).unwrap_or(end)
 }
 
-fn wrap(painter: &Painter, text: &str, style: &TextStyle, width: i32) -> Vec<String> {
-    let mut lines = Vec::new();
-    let end = text.char_indices().nth(READ_CHARS).map_or(text.len(), |(at, _)| at);
-    for paragraph in text[..end].trim_matches('\n').lines() {
-        let paragraph = paragraph.trim_end().replace('\t', "    ");
-        let mut rest = paragraph.as_str();
-        loop {
-            if lines.len() == READ_LINES {
-                return lines;
-            }
-            let end = if rest.is_empty() { 0 } else { fitting(painter, rest, style, width) };
-            lines.push(rest[..end].to_string());
-            rest = rest[end..].trim_start();
-            if rest.is_empty() {
-                break;
-            }
-        }
-    }
-    lines
-}
-
 const fn mono(style: TextStyle, on: bool) -> TextStyle {
     TextStyle { tabular: on, ..style }
 }
@@ -223,8 +216,44 @@ const fn mono(style: TextStyle, on: bool) -> TextStyle {
 #[derive(Debug)]
 pub struct Card {
     of: (u64, u64),
+    style: TextStyle,
     lines: Vec<String>,
+    unread: Vec<String>,
     facts: Vec<(&'static str, String, bool)>,
+}
+
+impl Card {
+    fn new(record: &Record) -> Self {
+        let text = if matches!(record.kind, Kind::Text | Kind::Link) { record.text() } else { "" };
+        let end = text.char_indices().nth(READ_CHARS).map_or(text.len(), |(at, _)| at);
+        let paragraphs = text[..end].trim_matches('\n').lines().take(READ_LINES);
+        let mut unread: Vec<String> = paragraphs.map(|line| line.trim_end().replace('\t', "    ")).collect();
+        unread.reverse();
+        let (of, style) = ((record.id, record.at), mono(TextStyle::CALL, record.mono));
+        Self { of, style, lines: Vec::new(), unread, facts: facts(record) }
+    }
+
+    fn read(&mut self, painter: &Painter, lines: usize) {
+        while self.lines.len() < lines.min(READ_LINES)
+            && let Some(mut line) = self.unread.pop()
+        {
+            let end = if line.is_empty() { 0 } else { fitting(painter, &line, &self.style, CARD_BODY_W) };
+            let rest = line.split_off(end);
+            self.lines.push(line);
+            if !rest.trim_start().is_empty() {
+                self.unread.push(rest.trim_start().to_string());
+            }
+        }
+    }
+
+    fn total(&self) -> usize {
+        let unread = self.unread.iter().map(|line| line.chars().count().div_ceil(LINE_CHARS).max(1));
+        (self.lines.len() + unread.sum::<usize>()).min(READ_LINES)
+    }
+
+    fn limit(&self) -> f64 {
+        self.total().saturating_sub(CARD_LINES) as f64 * f64::from(LINE_H)
+    }
 }
 
 fn facts(record: &Record) -> Vec<(&'static str, String, bool)> {
@@ -372,21 +401,14 @@ impl History {
 
     fn measure(&mut self, painter: &Painter) {
         let of = self.peeked().map(|record| (record.id, record.at));
-        if of == self.card.as_ref().map(|card| card.of) {
-            return;
+        if of != self.card.as_ref().map(|card| card.of) {
+            self.card_scroll = 0.0;
+            self.card = self.peeked().map(Card::new);
         }
-        self.card_scroll = 0.0;
-        self.card = self.peeked().map(|record| {
-            let style = mono(TextStyle::CALL, record.mono);
-            Card {
-                of: (record.id, record.at),
-                lines: match record.kind {
-                    Kind::Text | Kind::Link => wrap(painter, record.text(), &style, CARD_BODY_W),
-                    _ => Vec::new(),
-                },
-                facts: facts(record),
-            }
-        });
+        if let Some(card) = &mut self.card {
+            card.read(painter, (self.card_scroll / f64::from(LINE_H)) as usize + CARD_LINES * 2);
+            self.card_scroll = self.card_scroll.min(card.limit());
+        }
     }
 
     fn card_first(&self) -> usize {
@@ -608,8 +630,7 @@ impl Topbar {
             ScrollDelta::Stop => return Some(false),
         };
         if on_card {
-            let lines = self.clipboard.card.as_ref().map_or(0, |card| card.lines.len());
-            let limit = lines.saturating_sub(CARD_LINES) as f64 * f64::from(LINE_H);
+            let limit = self.clipboard.card.as_ref().map_or(0.0, Card::limit);
             let history = self.clipboard_mut();
             history.card_scroll = (history.card_scroll + travel).clamp(0.0, limit);
             return Some(limit > 0.0);
@@ -698,10 +719,15 @@ fn spans(record: &Record, query: &str) -> Vec<Span> {
     let title = record.title.as_str();
     let span = |text: &str, weight: u16, soft: bool| Span { text: text.to_string(), weight, soft };
     let starts: Vec<usize> = title.char_indices().map(|(at, _)| at).collect();
-    let found = (!query.is_empty())
-        .then(|| starts.iter().position(|at| title[*at..].to_lowercase().starts_with(query)))
-        .flatten();
-    if let Some(first) = found {
+    let (lowered, mut next) = (title.to_lowercase(), 0);
+    let mut found = title.chars().map(|char| {
+        let at = next;
+        next += char.to_lowercase().map(char::len_utf8).sum::<usize>();
+        lowered.get(at..).is_some_and(|rest| rest.starts_with(query))
+    });
+    if !query.is_empty()
+        && let Some(first) = found.position(|found| found)
+    {
         let at = |index: usize| starts.get(index).copied().unwrap_or(title.len());
         let from = if first > 24 { first - 16 } else { 0 };
         let end = first + query.chars().count();
@@ -963,9 +989,9 @@ fn paint_card(
                 let line_band = (body.loc.x, CARD_W - SP2, y, y + LINE_H);
                 c.text(painter, line_band, TextAlign::Left, line, theme.label, &style);
             }
-            let hidden = card.lines.len().saturating_sub(CARD_LINES) as i32;
+            let hidden = card.total().saturating_sub(CARD_LINES) as i32;
             if hidden > 0 {
-                let thumb = (body.size.h * CARD_LINES as i32 / card.lines.len() as i32).max(SP4);
+                let thumb = (body.size.h * CARD_LINES as i32 / card.total() as i32).max(SP4);
                 let y = body.loc.y + (body.size.h - thumb) * first as i32 / hidden;
                 c.fill(local_rect(CARD_W - SCROLL_W - 3, y, SCROLL_W, thumb), theme.track, R_ROUND);
             }
@@ -1077,12 +1103,41 @@ mod tests {
     fn wrapping_keeps_indents_blank_lines_and_every_character() {
         let painter = painter();
         let text = format!("fn main() {{\n\tcall();\n\n}}\n{}", "x".repeat(300));
-        let lines = wrap(&painter, &text, &TextStyle::CALL, CARD_BODY_W);
+        let read = |text: &str| {
+            let mut card = Card::new(&record(Kind::Text, text));
+            card.read(&painter, READ_LINES);
+            assert!(card.unread.is_empty() && card.total() == card.lines.len());
+            card.lines
+        };
+        let lines = read(&text);
         assert_eq!(lines[..4], ["fn main() {", "    call();", "", "}"]);
         assert_eq!(lines[4..].concat(), "x".repeat(300));
         assert!(lines.iter().all(|line| text_w(&painter, line, &TextStyle::CALL) <= CARD_BODY_W));
-        let words = wrap(&painter, &"слово ".repeat(40), &TextStyle::CALL, CARD_BODY_W);
+        let words = read(&"слово ".repeat(40));
         assert!(words.len() > 1 && words.iter().all(|line| line.split(' ').all(|word| word == "слово")), "{words:?}");
+    }
+
+    #[test]
+    fn a_long_text_is_wrapped_only_as_far_as_the_card_was_scrolled() {
+        let painter = painter();
+        let words: Vec<String> = (0..1500).map(|index| format!("word{index}")).collect();
+        let mut history = History::default();
+        history.add(record(Kind::Text, &words.join(" ")));
+        history.open();
+        history.peek = true;
+        history.measure(&painter);
+        let wrapped = |history: &History| history.card.as_ref().map_or(0, |card| card.lines.len());
+        assert_eq!(wrapped(&history), CARD_LINES * 2, "the visible part and as much again");
+        let mut last = 0;
+        while history.card.as_ref().is_some_and(|card| history.card_scroll < card.limit()) {
+            history.card_scroll += NOTCH;
+            history.measure(&painter);
+            assert!(history.card_first() > last, "every notch moves the text");
+            last = history.card_first();
+        }
+        let card = history.card.as_ref().expect("a card");
+        assert!(card.unread.is_empty() && last + CARD_LINES == card.lines.len(), "the end can be reached");
+        assert_eq!(card.lines.concat().split_whitespace().collect::<String>(), words.concat());
     }
 
     #[test]

@@ -243,12 +243,14 @@ fn tick_event_loop(state: &mut GlideState) {
     let overview_animating = state.tick_overview();
     let hover_animating = state.any_button_hover_animating();
     let open_animating = state.any_window_open_animating();
-    let fade_animating = state.any_surface_fading_in() || state.wallpaper_fading();
+    let fade_animating = surface_fade::animating() || state.wallpaper_fading();
     let geometry_animating = state.any_window_geometry_animating();
     let snapshots_animating = state.snapshots.tick();
     let dock_autohide = state.update_dock_autohide();
     let dock_preview = state.sync_dock_preview();
-    let dock_animating = dock_autohide || dock_preview || state.dock.is_animating();
+    let dock_animating = dock_autohide
+        || dock_preview
+        || (state.dock.is_animating() && !state.screen_locked() && !state.dock_suppressed());
     let launcher_animating = state.tick_launcher();
     let switcher_animating = state.tick_switcher();
     let power_dialog_animating = state.tick_power_dialog();
@@ -304,11 +306,14 @@ fn tick_event_loop(state: &mut GlideState) {
     state.tick_local_notifications();
     state.sync_session_hints();
     state.sync_shell_bus();
+    if let Some(media) = state.media.as_mut() {
+        media.watch(state.topbar.open_popup() == Some(topbar::OpenPopup::MediaPlayer) && !state.outputs_blanked);
+    }
     let _ = state.display_handle.flush_clients();
 }
 
-const WATCHDOG_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-const WATCHDOG_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const WATCHDOG_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+const WATCHDOG_PING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
 const WATCHDOG_STALL_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(5);
 const WATCHDOG_REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -480,11 +485,12 @@ fn init_session_services(
     event_loop: &mut EventLoop<'static, GlideState>, state: &mut GlideState, config: &config::Config,
 ) -> anyhow::Result<()> {
     spawn_xwayland_satellite();
+    state.allow_x11_tray(config.topbar.tray);
     update_session_managers_environment();
     if config.general.polkit_agent {
         init_polkit_agent(event_loop, state);
     }
-    init_topbar_clock(event_loop, state)?;
+    init_topbar_clock(state)?;
     init_system_status(event_loop);
     init_quick_settings_network(event_loop);
     init_notifications(event_loop, state);
@@ -517,45 +523,47 @@ fn init_session_services(
 }
 
 fn init_settings(event_loop: &mut EventLoop<'static, GlideState>) {
-    let (send, receiver) = sink::<glide_app::config::Values>("the settings");
-    glide_app::config::watch_with(glide_ipc::config::SHELL, move |values| {
-        send(values);
-        true
-    });
-    watch(event_loop, receiver, "the settings channel", |state, values| match config::Config::from_values(&values) {
+    let shell = |state: &mut GlideState, values| match config::Config::from_values(&values) {
         Ok(config) if config != state.session.config => {
             config.apply_to_state(state);
             state.queue_redraw();
         }
         Ok(_) => {}
         Err(err) => tracing::warn!("the settings changed into something unreadable ({err}); keeping the running ones"),
-    });
-    follow_namespace(event_loop, glide_config::passwords::NAMESPACE, |state, values| {
+    };
+    let passwords = |state: &mut GlideState, values| {
         state.session.password_prefs = glide_config::passwords::Prefs::from_values(&values);
-    });
-    follow_namespace(event_loop, glide_config::pins::NAMESPACE, |state, values| {
+    };
+    let pins = |state: &mut GlideState, values| {
         let Some(pins) = glide_config::pins::from_values(&values).map(config::dock_items) else { return };
         if state.session.pins.as_ref() != Some(&pins) {
             state.session.pins = Some(pins);
             state.session.config.clone().apply_to_state(state);
             state.queue_redraw();
         }
-    });
-    follow_namespace(event_loop, glide_config::permissions::NAMESPACE, |state, values| {
+    };
+    let permissions = |state: &mut GlideState, values| {
         state.session.gate.replace(glide_config::permissions::Permissions::from_values(&values));
-    });
+    };
+    glide_app::config::watch_many(vec![
+        follow_namespace(event_loop, glide_ipc::config::SHELL, shell),
+        follow_namespace(event_loop, glide_config::passwords::NAMESPACE, passwords),
+        follow_namespace(event_loop, glide_config::pins::NAMESPACE, pins),
+        follow_namespace(event_loop, glide_config::permissions::NAMESPACE, permissions),
+    ]);
 }
 
 fn follow_namespace(
     event_loop: &mut EventLoop<'static, GlideState>, namespace: &'static str,
     apply: impl FnMut(&mut GlideState, glide_app::config::Values) + 'static,
-) {
+) -> (String, glide_app::config::Sink) {
     let (send, receiver) = sink::<glide_app::config::Values>(namespace);
-    glide_app::config::watch_with(namespace, move |values| {
+    watch(event_loop, receiver, namespace, apply);
+    let forward = move |values| {
         send(values);
         true
-    });
-    watch(event_loop, receiver, namespace, apply);
+    };
+    (namespace.to_owned(), Box::new(forward))
 }
 
 fn init_shell_bus(event_loop: &mut EventLoop<'static, GlideState>, state: &mut GlideState) {
@@ -717,6 +725,7 @@ fn init_logind(event_loop: &mut EventLoop<'static, GlideState>, state: &mut Glid
         logind::LoginEvent::Unlock => state.unlock_screen(),
         logind::LoginEvent::Wake => {
             state.release_held_keys("woke from sleep");
+            state.relight_after_lid();
             state.session.wifi_scan.wake(std::time::Instant::now());
         }
     });
@@ -725,38 +734,11 @@ fn init_logind(event_loop: &mut EventLoop<'static, GlideState>, state: &mut Glid
     }
 }
 
-fn init_topbar_clock(event_loop: &mut EventLoop<'static, GlideState>, state: &mut GlideState) -> anyhow::Result<()> {
-    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-
+fn init_topbar_clock(state: &mut GlideState) -> anyhow::Result<()> {
     state.refresh_topbar();
     state.sync_topbar_layout();
     state.keep_launcher_catalogue();
-
-    event_loop
-        .handle()
-        .insert_source(Timer::from_duration(std::time::Duration::from_secs(1)), |_, (), state| {
-            reap_child_processes();
-            let clock = state.refresh_topbar();
-            let expired = state.notifications.tick();
-            state.tick_wallpaper();
-            let night = state.tick_night_light();
-            let appearance = state.tick_appearance_schedule();
-            let plates = state.tick_icon_plates();
-            let netbird = state.tick_netbird();
-            let dock_icons = state.dock.icons.expire_missing();
-            let shell_icons = state.launcher_icons.expire_missing();
-            if shell_icons {
-                state.forget_launcher_catalogue();
-            }
-            state.keep_launcher_catalogue();
-            state.tick_keychain_idle(std::time::Instant::now());
-            if clock || expired || night || appearance || plates || netbird || dock_icons || shell_icons {
-                state.queue_redraw();
-            }
-            TimeoutAction::ToDuration(std::time::Duration::from_secs(1))
-        })
-        .map_err(|err| anyhow::anyhow!("failed to start the topbar clock: {err}"))?;
-    Ok(())
+    state.start_clock()
 }
 
 fn init_greeter_timer(event_loop: &mut EventLoop<'static, GlideState>) -> anyhow::Result<()> {
@@ -816,20 +798,10 @@ fn init_system_status(event_loop: &mut EventLoop<'static, GlideState>) {
 }
 
 fn init_quick_settings_network(event_loop: &mut EventLoop<'static, GlideState>) {
-    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-
     let (send, receiver) = sink::<qs_net::NetEvent>("a network panel update");
     qs_net::install(send);
     watch(event_loop, receiver, "the network panel channel", GlideState::handle_net_event);
     GlideState::refresh_quick_settings_lists();
-
-    let rescan = event_loop.handle().insert_source(Timer::from_duration(qs_net::PAGE_TICK), |_, (), state| {
-        state.tick_network_scans();
-        TimeoutAction::ToDuration(qs_net::PAGE_TICK)
-    });
-    if let Err(err) = rescan {
-        tracing::error!("failed to start the network panel rescan timer: {err}");
-    }
 }
 
 fn init_notifications(event_loop: &mut EventLoop<'static, GlideState>, state: &mut GlideState) {
@@ -993,6 +965,13 @@ fn init_app_menu(event_loop: &mut EventLoop<'static, GlideState>, state: &mut Gl
         }
     }
     watch(event_loop, receiver, "the app menu channel", GlideState::handle_app_menu_event);
+    let (send, receiver) = sink::<()>("a change of the X11 windows");
+    state.app_menus.on_x11_change(move || send(()));
+    watch(event_loop, receiver, "the X11 window channel", |state, ()| {
+        if state.refresh_app_menu() {
+            state.queue_redraw();
+        }
+    });
 }
 
 const STALE_SESSION_VARS: &[&str] = &["DISPLAY", "XAUTHORITY", "GNOME_SETUP_DISPLAY", "WAYLAND_SOCKET"];
@@ -1080,12 +1059,14 @@ fn update_session_managers_environment() {
     for (name, mut command) in [("dbus-update-activation-environment", dbus), ("systemctl import-environment", systemd)]
     {
         match command.spawn() {
-            Ok(child) => {
-                if let Some(child) = wait_until(child, deadline) {
+            Ok(child) => match wait_until(child, deadline) {
+                Ok(true) => return,
+                Ok(false) => tracing::info!("{name} failed"),
+                Err(child) => {
                     tracing::warn!("{name} is still running; the session starts without waiting for it");
                     glide_system::spawn::adopt(child);
                 }
-            }
+            },
             Err(err) => tracing::info!("{name} unavailable: {err}"),
         }
     }
@@ -1093,14 +1074,15 @@ fn update_session_managers_environment() {
 
 const SESSION_ENV_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
-fn wait_until(mut child: std::process::Child, deadline: std::time::Instant) -> Option<std::process::Child> {
+fn wait_until(mut child: std::process::Child, deadline: std::time::Instant) -> Result<bool, std::process::Child> {
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return None,
+            Ok(Some(status)) => return Ok(status.success()),
+            Err(_) => return Ok(false),
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Ok(None) => return Some(child),
+            Ok(None) => return Err(child),
         }
     }
 }
@@ -1152,17 +1134,24 @@ mod tests {
         let started = std::time::Instant::now();
         let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let deadline = started + std::time::Duration::from_millis(100);
-        let mut left = wait_until(child, deadline).expect("still running at the deadline");
+        let mut left = wait_until(child, deadline).expect_err("still running at the deadline");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let _ = left.kill();
         let _ = left.wait();
     }
 
     #[test]
-    fn a_finished_session_env_helper_is_not_kept() {
-        let child = std::process::Command::new("true").spawn().unwrap();
+    fn a_finished_session_env_helper_tells_whether_it_worked() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        assert!(wait_until(child, deadline).is_none());
+        for (program, worked) in [("true", true), ("false", false)] {
+            let child = std::process::Command::new(program).spawn().unwrap();
+            assert_eq!(wait_until(child, deadline).expect("it ended"), worked);
+        }
+    }
+
+    #[test]
+    fn a_quiet_main_loop_is_probed_before_it_counts_as_stalled() {
+        assert!(WATCHDOG_CHECK_INTERVAL + WATCHDOG_PING_INTERVAL < WATCHDOG_STALL_THRESHOLD);
     }
 
     #[test]

@@ -202,10 +202,7 @@ pub fn shadow_and_border_buffer(window: &GlideWindow, scale: i32) -> Option<Deco
         let buf_w = physical_w + physical_margin * 2;
         let buf_h = physical_h + physical_margin * 2;
 
-        if let Ok(pixels) = usize::try_from(buf_w * buf_h * 4) {
-            state.scratch_buf.clear();
-            state.scratch_buf.resize(pixels, 0u8);
-
+        if usize::try_from(buf_w * buf_h * 4).is_ok() {
             let shadow_layers = window_shadow_layers(&theme, is_focused, scale as f32);
             let window_radius = (if is_maximized { 0.0 } else { theme.corner_radius }) * scale as f32;
             let border = (border_width * scale) as f32;
@@ -222,24 +219,25 @@ pub fn shadow_and_border_buffer(window: &GlideWindow, scale: i32) -> Option<Deco
                     Some(window_radius),
                 )
             });
-            let buf = &mut state.scratch_buf;
-            if !template.compose(buf, buf_w, buf_h) {
-                crate::paint::draw_outset_shadow_and_border(
-                    buf,
-                    buf_w,
-                    buf_h,
-                    physical_w as f32,
-                    physical_h as f32,
-                    &shadow_layers,
-                    border,
-                    border_color,
-                    window_radius,
-                    Some(window_radius),
-                );
-            }
-
-            let memory =
-                MemoryRenderBuffer::from_slice(buf, Fourcc::Argb8888, (buf_w, buf_h), scale, Transform::Normal, None);
+            let mut memory = MemoryRenderBuffer::new(Fourcc::Argb8888, (buf_w, buf_h), scale, Transform::Normal, None);
+            let drawn = memory.render().draw(|buf| {
+                if !template.compose(buf, buf_w, buf_h) {
+                    crate::paint::draw_outset_shadow_and_border(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        physical_w as f32,
+                        physical_h as f32,
+                        &shadow_layers,
+                        border,
+                        border_color,
+                        window_radius,
+                        Some(window_radius),
+                    );
+                }
+                Ok::<_, std::convert::Infallible>(vec![Rectangle::from_size((buf_w, buf_h).into())])
+            });
+            let Ok(()) = drawn;
             state.box_deco.insert(scale, BoxDecoCache { key, buf: memory });
         }
     }

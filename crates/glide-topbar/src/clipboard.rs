@@ -1,3 +1,4 @@
+use std::cell::{OnceCell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,7 +24,10 @@ pub struct Picture {
     pub size: (u32, u32),
     pub shown: (i32, i32),
     pub pixels: Vec<u8>,
+    pub(super) thumb: RefCell<Option<Box<Thumb>>>,
 }
+
+type Thumb = ((i32, i32), Vec<u8>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
@@ -67,6 +71,7 @@ pub struct Record {
     pub pinned: bool,
     pub at: u64,
     pub opened: Option<Opened>,
+    pub lowered: OnceCell<Box<str>>,
 }
 
 impl std::fmt::Debug for Record {
@@ -88,7 +93,8 @@ impl Record {
 
     fn weight(&self) -> usize {
         let pixels = if let Kind::Image(picture) = &self.kind { picture.pixels.len() } else { 0 };
-        self.offers.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() + pixels
+        let lowered = self.lowered.get().map_or(0, |text| text.len());
+        self.offers.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() + pixels + lowered
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -96,9 +102,11 @@ impl Record {
     }
 
     fn matches(&self, query: &str) -> bool {
-        let has = |text: &str| text.to_lowercase().contains(query);
-        let text = self.text();
-        has(&self.title) || has(&self.source) || has(&text[..text.floor_char_boundary(SEARCHED)])
+        let lowered = self.lowered.get_or_init(|| {
+            let text = self.text();
+            [&self.title, &self.source, &text[..text.floor_char_boundary(SEARCHED)]].join("\0").to_lowercase().into()
+        });
+        lowered.contains(query)
     }
 }
 
@@ -343,6 +351,7 @@ pub(super) mod tests {
             pinned: false,
             at: 0,
             opened: None,
+            lowered: OnceCell::new(),
         }
     }
 

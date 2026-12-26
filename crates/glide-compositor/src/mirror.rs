@@ -63,7 +63,10 @@ impl GlideState {
             if let Some(output) = mapped.iter().find(|output| output.name() == *name) {
                 tracing::info!(output = %name, "mirroring the primary display");
                 self.space.unmap_output(output);
-                self.session.mirrors.push(output.clone());
+                self.screencopy.fail_for(output);
+                if !self.session.mirrors.contains(output) {
+                    self.session.mirrors.push(output.clone());
+                }
             }
         }
         for name in &plan.map {

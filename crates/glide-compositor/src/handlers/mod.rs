@@ -41,7 +41,11 @@ impl SeatHandler for GlideState {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: smithay::input::pointer::CursorImageStatus) {
-        self.cursor_status = image;
+        if self.cursor_status != image {
+            self.cursor_status = image;
+            self.sync_cursor_scale();
+            self.queue_redraw();
+        }
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, _led_state: smithay::input::keyboard::LedState) {

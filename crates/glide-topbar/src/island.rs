@@ -25,6 +25,7 @@ use crate::notifications::{NcItem, Notice, NoticeReply};
 use crate::paint::{Painter, TextAlign};
 use crate::popup_menu::text_px as text_w;
 use crate::raster::{Canvas, ShellRenderer};
+use crate::system_info::PowerProfile;
 use glide_theme::Color;
 
 pub(super) const TOP: i32 = (super::HEIGHT - HAIRLINE - COMPACT_H) / 2;
@@ -59,7 +60,7 @@ const BAR_SWINGS: [(i32, i32, Duration); 3] = [
     (5, BARS_H, Duration::from_millis(700)),
 ];
 const BARS_LIVE: Duration = Duration::from_millis(400);
-const BARS_STEP: Duration = Duration::from_millis(80);
+const BARS_STEP: Duration = Duration::from_millis(125);
 const TITLE_MAX: i32 = 90;
 const BADGE_H: i32 = 17;
 const BADGE_PAD: i32 = 6;
@@ -281,7 +282,7 @@ pub(super) struct Island {
     nc_old: Option<NcSnapshot>,
     nc_fade: Anim,
     epoch: Instant,
-    bars_drawn: Option<Instant>,
+    bars_drawn: HashMap<(i32, i32), Instant>,
     bar_ink: Option<Color>,
     bars: HashMap<(i32, i32), MemoryRenderBuffer>,
     polkit: Option<crate::polkit::View>,
@@ -332,7 +333,7 @@ impl Default for Island {
             nc_old: None,
             nc_fade: Anim::at(1.0),
             epoch: glide_ui::clock::now(),
-            bars_drawn: None,
+            bars_drawn: HashMap::new(),
             bar_ink: None,
             bars: HashMap::new(),
             polkit: None,
@@ -402,6 +403,11 @@ impl Island {
         self.keychain_cache.clear();
     }
 
+    pub(super) fn release(&mut self) {
+        self.shadows.clear();
+        self.nc_old = None;
+    }
+
     pub(super) fn is_animating(&self) -> bool {
         self.fade.is_animating()
             || self.morph.is_animating()
@@ -435,8 +441,25 @@ impl Island {
         Some(layout)
     }
 
-    pub(crate) fn next_bars(&self) -> Option<Instant> {
-        self.bars_drawn.filter(|at| at.elapsed() < BARS_LIVE).map(|at| at + BARS_STEP)
+    pub(crate) fn next_bars(&self) -> impl Iterator<Item = Instant> {
+        let step = |at: &Instant| bars_step(at.saturating_duration_since(self.epoch));
+        let live = self.bars_drawn.values().filter(|at| at.elapsed() < BARS_LIVE);
+        live.map(move |at| self.epoch + BARS_STEP * (step(at) + 1))
+    }
+
+    pub(crate) fn bars_on(&self, output: Rectangle<i32, Logical>) -> bool {
+        self.bars_drawn.get(&(output.loc.x, output.loc.y)).is_some_and(|at| at.elapsed() < BARS_LIVE)
+    }
+
+    fn move_bars(&mut self, strip: Rectangle<i32, Logical>, moving: bool, now: Instant) -> Option<Duration> {
+        let at = (strip.loc.x, strip.loc.y);
+        let clock = bars_clock(now.saturating_duration_since(self.epoch), motion::scale()).filter(|_| moving);
+        if clock.is_some() {
+            self.bars_drawn.insert(at, now);
+        } else {
+            self.bars_drawn.remove(&at);
+        }
+        clock
     }
 
     fn size(&self) -> Size<i32, Logical> {
@@ -1320,8 +1343,12 @@ fn draw_collapse(c: &mut Canvas<'_>, ink: &Ink<'_>, rect: LocalRect) {
     glyph(c, Glyph::Collapse, MINI_ICON, rect, ink.theme.muted);
 }
 
+fn bars_step(elapsed: Duration) -> u32 {
+    u32::try_from(elapsed.as_millis() / BARS_STEP.as_millis()).unwrap_or(u32::MAX - 1)
+}
+
 fn bars_clock(elapsed: Duration, motion_scale: f32) -> Option<Duration> {
-    (motion_scale > 0.0).then(|| elapsed.div_f32(motion_scale))
+    (motion_scale > 0.0).then(|| (BARS_STEP * bars_step(elapsed)).div_f32(motion_scale))
 }
 
 fn bar_heights(playing: bool, clock: Option<Duration>) -> [i32; 3] {
@@ -1353,12 +1380,10 @@ fn draw_bar(height: i32, ink: Color, scale: i32) -> Option<MemoryRenderBuffer> {
 }
 
 fn push_bars<R: ShellRenderer>(
-    renderer: &mut R, island: &mut Island, media: &MediaWidget, (x, content, clip): (i32, LocalRect, LocalRect),
-    (alpha, scale, output_scale): (f32, Scale<f64>, i32), elements: &mut Vec<MemoryRenderBufferRenderElement<R>>,
+    renderer: &mut R, island: &mut Island, (media, clock): (&MediaWidget, Option<Duration>),
+    (x, content, clip): (i32, LocalRect, LocalRect), (alpha, scale, output_scale): (f32, Scale<f64>, i32),
+    elements: &mut Vec<MemoryRenderBufferRenderElement<R>>,
 ) {
-    let now = glide_ui::clock::now();
-    let clock = bars_clock(now.saturating_duration_since(island.epoch), motion::scale());
-    island.bars_drawn = (media.playing && clock.is_some()).then_some(now);
     let ink = bar_colour(media);
     if island.bar_ink != Some(ink) {
         island.bar_ink = Some(ink);
@@ -2197,12 +2222,12 @@ fn push_compact<R: ShellRenderer>(topbar: &mut Topbar, frame: &mut Frame<'_, R>,
         (topbar.track_rev, topbar.date.clone(), topbar.clock.clone(), badge.count, badge.key(), width, widths);
     let content = spot.content(width, COMPACT_H);
     let media = topbar.media.as_ref();
-    match (media, compact_layout(width, widths, media.is_some()).media) {
-        (Some(media), Some(rect)) => {
-            let place = (bars_x(rect), content, clip);
-            push_bars(renderer, &mut topbar.island, media, place, (alpha, scale, output_scale), elements);
-        }
-        _ => topbar.island.bars_drawn = None,
+    let saving = topbar.system_status.power_profile == Some(PowerProfile::PowerSaver);
+    let moving = !saving && media.is_some_and(|media| media.playing);
+    let clock = topbar.island.move_bars(spot.strip, moving, glide_ui::clock::now());
+    if let (Some(media), Some(rect)) = (media, compact_layout(width, widths, media.is_some()).media) {
+        let place = (bars_x(rect), content, clip);
+        push_bars(renderer, &mut topbar.island, (media, clock), place, (alpha, scale, output_scale), elements);
     }
     let ink = Ink { painter, theme: &topbar.theme };
     let text = ClockText { date: &topbar.date, clock: &topbar.clock, badge, widths };
@@ -3009,13 +3034,19 @@ mod tests {
     #[test]
     fn the_equaliser_pumps_frames_only_while_its_bars_are_being_drawn() {
         let mut island = Island::default();
-        assert_eq!(island.next_bars(), None);
-        let now = glide_ui::clock::now();
-        island.bars_drawn = Some(now);
-        assert_eq!(island.next_bars(), Some(now + BARS_STEP));
+        let strip = |x| Rectangle::new(Point::from((x, 0)), Size::from((1920, 32)));
+        assert_eq!(island.next_bars().count(), 0);
+        let now = island.epoch + BARS_STEP * 3 + BARS_STEP / 2;
+        let clock = island.move_bars(strip(0), true, now);
+        assert_eq!(clock, bars_clock(BARS_STEP * 3, 1.0), "a redraw between two steps moves no bar");
+        assert_eq!(island.next_bars().collect::<Vec<_>>(), [island.epoch + BARS_STEP * 4]);
         assert!(!island.is_animating(), "the bars alone do not redraw at the full refresh rate");
-        island.bars_drawn = now.checked_sub(BARS_LIVE * 2);
-        assert_eq!(island.next_bars(), None, "a hidden or locked bar stops the pump");
+        assert!(island.bars_on(strip(0)) && !island.bars_on(strip(1920)), "only the output that shows them redraws");
+        assert_eq!(island.move_bars(strip(0), false, now), None);
+        assert_eq!(island.next_bars().count(), 0, "paused media and the battery saver stop the pump");
+        island.bars_drawn.extend(now.checked_sub(BARS_LIVE * 4).map(|at| ((0, 0), at)));
+        assert_eq!(island.next_bars().count(), 0, "a hidden or locked bar stops the pump");
+        assert!(!island.bars_on(strip(0)));
     }
 
     #[test]

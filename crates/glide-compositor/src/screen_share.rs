@@ -167,6 +167,8 @@ pub struct Stream<W = GlideWindow> {
     pub sink: Option<Box<dyn ShareSink>>,
     pub waiters: Waiters,
     pub missed: bool,
+    pub running: bool,
+    pub capture: crate::backend::screenshot::Capture,
     pub dock: Option<crate::dock::Dock>,
 }
 
@@ -184,6 +186,8 @@ impl<W> Stream<W> {
             sink: None,
             waiters: Waiters::default(),
             missed: false,
+            running: true,
+            capture: crate::backend::screenshot::Capture::default(),
             dock: None,
         }
     }
@@ -248,8 +252,17 @@ impl<W> Stream<W> {
         if self.last_frame.is_none() {
             return true;
         }
+        if !self.running {
+            return false;
+        }
         let interval = Duration::from_micros(1_000_000 / u64::from(self.options.framerate.max(1)));
         self.last_capture.is_none_or(|last| now.saturating_duration_since(last) >= interval * 4 / 5)
+    }
+
+    pub fn note_pass(&mut self, output: &Output, now: Instant) {
+        if self.output() == output {
+            self.missed = self.running && !self.needs_frame(output, now);
+        }
     }
 
     #[must_use]
@@ -422,6 +435,13 @@ mod tests {
         assert!(!stream.needs_frame(&output, immediate));
 
         assert_eq!(stream.next_wake(), None, "nothing changed since the last frame");
+        stream.running = false;
+        assert!(!stream.needs_frame(&output, now + Duration::from_secs(5)), "nobody is watching");
+        stream.note_pass(&output, immediate);
+        assert_eq!(stream.next_wake(), None, "a paused viewer is not woken for");
+        stream.running = true;
+        stream.note_pass(&output, immediate);
+        assert!(stream.next_wake().is_some(), "the change is taken once the interval has passed");
         stream.missed = true;
         assert!(stream.next_wake().is_some_and(|at| at > immediate));
 

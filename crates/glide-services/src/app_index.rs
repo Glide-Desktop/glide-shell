@@ -276,7 +276,7 @@ pub enum Reply {
 }
 
 fn read_process(pid: i32) -> (Option<String>, Option<String>) {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(|path| path.to_str().map(str::to_string));
+    let exe = glide_system::spawn::program_of(pid).and_then(|path| path.to_str().map(str::to_string));
     let argv0 = std::fs::read(format!("/proc/{pid}/cmdline"))
         .ok()
         .and_then(|bytes| {

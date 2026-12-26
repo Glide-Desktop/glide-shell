@@ -34,14 +34,7 @@ pub fn image(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<Image> 
     if data.len() > MAX_IMAGE_BYTES {
         return None;
     }
-    let bytes: Vec<u8> = data
-        .inner()
-        .iter()
-        .map(|value| match value {
-            Variant::U8(byte) => Some(*byte),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
+    let bytes = Vec::<u8>::try_from(data.try_clone().ok()?).ok()?;
     Image::from_raw(int(width)?, int(height)?, int(rowstride)?, *has_alpha, int(bits)?, int(channels)?, &bytes)
 }
 

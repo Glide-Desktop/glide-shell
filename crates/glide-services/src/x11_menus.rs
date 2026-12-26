@@ -1,13 +1,21 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 use glide_appmenu::Source;
 use x11rb::{
     connection::Connection,
-    protocol::xproto::{Atom, AtomEnum, ConnectionExt, Window},
+    cookie::Cookie,
+    protocol::{
+        Event,
+        xproto::{Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, GetPropertyReply, Window},
+    },
     rust_connection::RustConnection,
 };
 
-const REFRESH: Duration = Duration::from_millis(1500);
+const SETTLE: Duration = Duration::from_millis(100);
 const RECONNECT: Duration = Duration::from_secs(5);
 const PROPERTY_LIMIT: u32 = 4096;
 
@@ -39,18 +47,21 @@ struct Live {
     atoms: Atoms,
 }
 
-type Shared = std::sync::Arc<std::sync::Mutex<Vec<X11Window>>>;
-
-#[derive(Debug, Default)]
-pub struct X11Bridge {
-    shared: Shared,
-    started: bool,
-}
+type Shared = Arc<Mutex<Vec<X11Window>>>;
+type Changed = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
-struct Poller {
-    live: Option<Live>,
-    last_attempt: Option<Instant>,
+pub struct X11Bridge {
+    shared: Shared,
+    changed: Option<Changed>,
+    watcher: Option<JoinHandle<()>>,
+    started: Option<Instant>,
+}
+
+impl std::fmt::Debug for X11Bridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Bridge").field("watcher", &self.watcher).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,15 +140,32 @@ fn connect() -> Option<Live> {
     Some(Live { connection, root, atoms })
 }
 
+type Asked<'a> = Cookie<'a, RustConnection, GetPropertyReply>;
+
+struct AskedWindow<'a> {
+    id: Window,
+    class: Asked<'a>,
+    net_name: Asked<'a>,
+    name: Asked<'a>,
+    pid: Asked<'a>,
+    gtk_bus: Asked<'a>,
+    gtk_menubar: Asked<'a>,
+    gtk_app: Asked<'a>,
+    gtk_window: Asked<'a>,
+}
+
+fn property(asked: Asked<'_>) -> Option<Vec<u8>> {
+    let reply = asked.reply().ok()?;
+    (reply.value_len > 0).then_some(reply.value)
+}
+
 impl Live {
-    fn property(&self, window: Window, atom: Atom, kind: Atom) -> Option<Vec<u8>> {
-        let reply = self.connection.get_property(false, window, atom, kind, 0, PROPERTY_LIMIT).ok()?.reply().ok()?;
-        (reply.value_len > 0).then_some(reply.value)
+    fn ask(&self, window: Window, atom: Atom, kind: impl Into<Atom>) -> Option<Asked<'_>> {
+        self.connection.get_property(false, window, atom, kind.into(), 0, PROPERTY_LIMIT).ok()
     }
 
-    fn text(&self, window: Window, atom: Atom) -> Option<String> {
-        let reply =
-            self.connection.get_property(false, window, atom, AtomEnum::ANY, 0, PROPERTY_LIMIT).ok()?.reply().ok()?;
+    fn text(&self, asked: Asked<'_>) -> Option<String> {
+        let reply = asked.reply().ok()?;
         if reply.value_len == 0 || reply.format != 8 {
             return None;
         }
@@ -155,19 +183,24 @@ impl Live {
         (!text.is_empty()).then(|| text.to_string())
     }
 
+    fn follow(&self, window: Window, events: EventMask) -> Option<()> {
+        let events = ChangeWindowAttributesAux::new().event_mask(events);
+        self.connection.change_window_attributes(window, &events).ok()?.ignore_error();
+        Some(())
+    }
+
     fn client_list(&self) -> Option<Vec<Window>> {
-        let tree = self.connection.query_tree(self.root).ok()?.reply().ok()?;
-        let listed = self
-            .property(self.root, self.atoms.net_client_list, AtomEnum::WINDOW.into())
-            .map(|raw| words(&raw).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let tree = self.connection.query_tree(self.root).ok()?;
+        let listed = self.ask(self.root, self.atoms.net_client_list, AtomEnum::WINDOW)?;
+        let tree = tree.reply().ok()?;
+        let listed = property(listed).map(|raw| words(&raw).collect::<Vec<_>>()).unwrap_or_default();
         if !listed.is_empty() {
             return Some(listed);
         }
         let mut out = Vec::new();
         for child in tree.children {
             out.push(child);
-            if let Ok(Ok(inner)) = self.connection.query_tree(child).map(x11rb::cookie::Cookie::reply) {
+            if let Ok(Ok(inner)) = self.connection.query_tree(child).map(Cookie::reply) {
                 out.extend(inner.children);
             }
         }
@@ -175,89 +208,111 @@ impl Live {
     }
 
     fn snapshot(&self) -> Option<Vec<X11Window>> {
-        let ids = self.client_list()?;
-        Some(ids.into_iter().filter_map(|id| self.window(id)).collect())
+        let asked: Option<Vec<_>> = self.client_list()?.into_iter().map(|id| self.ask_window(id)).collect();
+        Some(asked?.into_iter().filter_map(|asked| self.window(asked)).collect())
     }
 
-    fn window(&self, id: Window) -> Option<X11Window> {
-        let class_raw = self.property(id, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())?;
-        let mut parts = class_raw.split(|byte| *byte == 0).map(latin1);
-        let instance = parts.next().unwrap_or_default();
-        let class = parts.next().unwrap_or_default();
-        let title = self
-            .text(id, self.atoms.net_wm_name)
-            .or_else(|| self.text(id, AtomEnum::WM_NAME.into()))
-            .unwrap_or_default();
-        let pid =
-            self.property(id, self.atoms.net_wm_pid, AtomEnum::CARDINAL.into()).and_then(|raw| words(&raw).next());
-        let gtk = self.text(id, self.atoms.gtk_bus).zip(self.text(id, self.atoms.gtk_menubar)).map(|(bus, menubar)| {
-            Source::Gtk {
-                bus,
-                menubar,
-                app: self.text(id, self.atoms.gtk_app),
-                window: self.text(id, self.atoms.gtk_window),
-            }
-        });
-        Some(X11Window { id, instance, class, title, pid, gtk })
-    }
-}
-
-impl Poller {
-    fn ensure_connected(&mut self) -> bool {
-        if self.live.is_some() {
-            return true;
-        }
-        let due = self.last_attempt.is_none_or(|attempt| attempt.elapsed() >= RECONNECT);
-        if !due {
-            return false;
-        }
-        self.last_attempt = Some(Instant::now());
-        self.live = connect();
-        if self.live.is_some() {
-            tracing::info!("connected to the X11 display for menu discovery");
-        }
-        self.live.is_some()
-    }
-
-    fn poll(&mut self) -> Vec<X11Window> {
-        if !self.ensure_connected() {
-            return Vec::new();
-        }
-        self.live.as_ref().and_then(Live::snapshot).unwrap_or_else(|| {
-            tracing::info!("lost the X11 display; menu discovery over X11 paused");
-            self.live = None;
-            Vec::new()
+    fn ask_window(&self, id: Window) -> Option<AskedWindow<'_>> {
+        self.follow(id, EventMask::PROPERTY_CHANGE)?;
+        Some(AskedWindow {
+            id,
+            class: self.ask(id, AtomEnum::WM_CLASS.into(), AtomEnum::STRING)?,
+            net_name: self.ask(id, self.atoms.net_wm_name, AtomEnum::ANY)?,
+            name: self.ask(id, AtomEnum::WM_NAME.into(), AtomEnum::ANY)?,
+            pid: self.ask(id, self.atoms.net_wm_pid, AtomEnum::CARDINAL)?,
+            gtk_bus: self.ask(id, self.atoms.gtk_bus, AtomEnum::ANY)?,
+            gtk_menubar: self.ask(id, self.atoms.gtk_menubar, AtomEnum::ANY)?,
+            gtk_app: self.ask(id, self.atoms.gtk_app, AtomEnum::ANY)?,
+            gtk_window: self.ask(id, self.atoms.gtk_window, AtomEnum::ANY)?,
         })
     }
 
-    fn run(mut self, shared: &Shared) {
-        loop {
-            let windows = self.poll();
-            match shared.lock() {
-                Ok(mut slot) => *slot = windows,
-                Err(_) => return,
+    fn window(&self, asked: AskedWindow<'_>) -> Option<X11Window> {
+        let class_raw = property(asked.class)?;
+        let mut parts = class_raw.split(|byte| *byte == 0).map(latin1);
+        let instance = parts.next().unwrap_or_default();
+        let class = parts.next().unwrap_or_default();
+        let title = self.text(asked.net_name).or_else(|| self.text(asked.name)).unwrap_or_default();
+        let pid = property(asked.pid).and_then(|raw| words(&raw).next());
+        let gtk = self.text(asked.gtk_bus).zip(self.text(asked.gtk_menubar)).map(|(bus, menubar)| Source::Gtk {
+            bus,
+            menubar,
+            app: self.text(asked.gtk_app),
+            window: self.text(asked.gtk_window),
+        });
+        Some(X11Window { id: asked.id, instance, class, title, pid, gtk })
+    }
+
+    fn concerns(&self, event: &Event) -> bool {
+        match event {
+            Event::PropertyNotify(change) if change.window == self.root => change.atom == self.atoms.net_client_list,
+            Event::PropertyNotify(change) => {
+                let atoms = &self.atoms;
+                [atoms.net_wm_name, atoms.net_wm_pid, atoms.gtk_bus, atoms.gtk_menubar, atoms.gtk_app, atoms.gtk_window]
+                    .into_iter()
+                    .chain([AtomEnum::WM_CLASS.into(), AtomEnum::WM_NAME.into()])
+                    .any(|atom| atom == change.atom)
             }
-            if std::sync::Arc::strong_count(shared) == 1 {
-                return;
-            }
-            std::thread::sleep(REFRESH);
+            Event::CreateNotify(_) | Event::DestroyNotify(_) | Event::MapNotify(_) | Event::ReparentNotify(_) => true,
+            _ => false,
         }
+    }
+
+    fn wait_for_change(&self) -> Option<()> {
+        while !self.concerns(&self.connection.wait_for_event().ok()?) {}
+        std::thread::sleep(SETTLE);
+        while self.connection.poll_for_event().ok()?.is_some() {}
+        Some(())
+    }
+
+    fn publish_changes(&self, publish: &dyn Fn(Vec<X11Window>)) -> Option<()> {
+        self.follow(self.root, EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE)?;
+        loop {
+            publish(self.snapshot()?);
+            self.wait_for_change()?;
+        }
+    }
+}
+
+fn watch(publish: &dyn Fn(Vec<X11Window>)) {
+    let Some(live) = connect() else {
+        return;
+    };
+    tracing::info!("connected to the X11 display for menu discovery");
+    live.publish_changes(publish);
+    tracing::info!("lost the X11 display; menu discovery over X11 paused");
+    publish(Vec::new());
+}
+
+fn store(shared: &Shared, changed: Option<&Changed>, windows: Vec<X11Window>) {
+    let mut known = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    if *known == windows {
+        return;
+    }
+    *known = windows;
+    drop(known);
+    if let Some(changed) = changed {
+        changed();
     }
 }
 
 impl X11Bridge {
+    pub fn on_change(&mut self, changed: impl Fn() + Send + Sync + 'static) {
+        self.changed = Some(Arc::new(changed));
+    }
+
     pub fn windows(&mut self) -> Vec<X11Window> {
-        if !self.started {
-            self.started = true;
-            let shared = std::sync::Arc::clone(&self.shared);
-            let spawned = std::thread::Builder::new()
+        let idle = self.watcher.as_ref().is_none_or(JoinHandle::is_finished);
+        if idle && self.started.is_none_or(|started| started.elapsed() >= RECONNECT) {
+            self.started = Some(Instant::now());
+            let (shared, changed) = (Arc::clone(&self.shared), self.changed.clone());
+            self.watcher = std::thread::Builder::new()
                 .name(String::from("glide-x11-menus"))
-                .spawn(move || Poller::default().run(&shared));
-            if let Err(err) = spawned {
-                tracing::warn!("could not start X11 menu discovery: {err}");
-            }
+                .spawn(move || watch(&|windows| store(&shared, changed.as_ref(), windows)))
+                .inspect_err(|err| tracing::warn!("could not start X11 menu discovery: {err}"))
+                .ok();
         }
-        self.shared.lock().map(|windows| windows.clone()).unwrap_or_default()
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -296,7 +351,10 @@ mod tests {
             eprintln!("no DISPLAY; skipping");
             return;
         }
-        let windows = Poller::default().poll();
+        let Some(windows) = connect().and_then(|live| live.snapshot()) else {
+            eprintln!("no X server; skipping");
+            return;
+        };
         assert!(
             windows.iter().all(|w| !w.class.is_empty() || !w.instance.is_empty()),
             "every listed window carries WM_CLASS: {windows:?}"
@@ -310,6 +368,22 @@ mod tests {
         let _ = bridge.windows();
         let _ = bridge.windows();
         assert!(started.elapsed() < Duration::from_millis(50), "reading the cache must not wait for X11 round trips");
+    }
+
+    #[test]
+    fn a_new_window_list_is_told_once() {
+        let told = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = Arc::clone(&told);
+        let changed: Changed = Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let shared = Shared::default();
+        store(&shared, Some(&changed), Vec::new());
+        for _ in 0..2 {
+            store(&shared, Some(&changed), vec![window(1, "Kate", "a.rs")]);
+        }
+        assert_eq!(told.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(shared.lock().unwrap().len(), 1);
     }
 
     #[test]

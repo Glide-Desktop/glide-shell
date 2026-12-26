@@ -217,10 +217,13 @@ impl GlideState {
     pub fn refresh_share_picker(&mut self) {
         if self.share_picker_active() {
             let screens = self.share_screens();
+            let Some(area) = self.share_picker_area() else {
+                return;
+            };
             if let Some(open) = self.live_share_picker()
                 && open.picker.screens() != screens
             {
-                open.picker.set_screens(screens);
+                open.picker.set_screens(screens, area);
                 self.queue_redraw();
             }
         }

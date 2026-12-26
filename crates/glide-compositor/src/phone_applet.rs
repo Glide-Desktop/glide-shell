@@ -11,6 +11,8 @@ const BUS_NAME: &str = "org.glide.Phone";
 const OBJECT_PATH: &str = "/org/glide/Phone";
 const INTERFACE: &str = "org.glide.Phone";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const FALLBACK_INTERVAL: Duration = Duration::from_mins(5);
+const PRESENTER_HOLD: Duration = Duration::from_millis(500);
 const RULES: [&str; 2] = [
     "type='signal',interface='org.glide.Phone',member='StateChanged'",
     "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.glide.Phone'",
@@ -101,16 +103,40 @@ pub fn parse_phone_state(devices_json: &str, ringing: bool) -> Option<PhoneState
     })
 }
 
-fn query_state(connection: &Connection) -> Option<PhoneState> {
+fn daemon_runs(connection: &Connection) -> zbus::Result<bool> {
+    Ok(DBusProxy::new(connection)?.name_has_owner(zbus::names::BusName::try_from(BUS_NAME)?)?)
+}
+
+fn query_state(connection: &Connection) -> zbus::Result<Option<PhoneState>> {
     let json: String = connection
         .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "ListDevicesJson", &())
-        .and_then(|reply| reply.body().deserialize())
-        .ok()?;
+        .and_then(|reply| reply.body().deserialize())?;
     let ringing: bool = connection
         .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "IsRinging", &())
         .and_then(|reply| reply.body().deserialize())
         .unwrap_or(false);
-    parse_phone_state(&json, ringing)
+    Ok(parse_phone_state(&json, ringing))
+}
+
+fn follow_signals(tx: mpsc::SyncSender<()>) -> anyhow::Result<()> {
+    let connection = Connection::session()?;
+    let bus = DBusProxy::new(&connection)?;
+    let messages = MessageIterator::from(&connection);
+    for rule in RULES {
+        bus.add_match_rule(zbus::MatchRule::try_from(rule)?)?;
+    }
+    std::thread::Builder::new().name("glide-phone-signals".into()).spawn(move || {
+        for message in messages {
+            if message.is_ok_and(|message| message.message_type() == zbus::message::Type::Signal) {
+                let _ = tx.try_send(());
+            }
+        }
+    })?;
+    Ok(())
+}
+
+const fn next_look(signalled: bool, answered: bool, ringing: bool) -> Duration {
+    if signalled && answered && !ringing { FALLBACK_INTERVAL } else { POLL_INTERVAL }
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -124,22 +150,9 @@ pub fn start(sink: impl Fn(Option<PhoneState>) + Send + 'static, presenter: impl
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     let _ = POKE.set(tx.clone());
 
-    if let Ok(signal_conn) = Connection::session()
-        && let Ok(bus) = DBusProxy::new(&signal_conn)
-    {
-        for rule in RULES {
-            if let Ok(match_rule) = zbus::MatchRule::try_from(rule) {
-                let _ = bus.add_match_rule(match_rule);
-            }
-        }
-        let _ = std::thread::Builder::new().name("glide-phone-signals".into()).spawn(move || {
-            for message in MessageIterator::from(&signal_conn) {
-                if message.is_ok() {
-                    let _ = tx.try_send(());
-                }
-            }
-        });
-    }
+    let signalled = follow_signals(tx)
+        .inspect_err(|err| tracing::info!("phone signals are unavailable ({err}); the phone stays polled"))
+        .is_ok();
 
     let _ = std::thread::Builder::new().name("glide-phone-applet".into()).spawn(move || {
         let mut query_conn = Connection::session().ok();
@@ -148,8 +161,12 @@ pub fn start(sink: impl Fn(Option<PhoneState>) + Send + 'static, presenter: impl
             if query_conn.is_none() {
                 query_conn = Connection::session().ok();
             }
-            let current = query_conn.as_ref().and_then(query_state);
-            if let Some(connection) = query_conn.as_ref() {
+            let daemon = query_conn.as_ref().map(daemon_runs);
+            let running = query_conn.as_ref().filter(|_| matches!(daemon, Some(Ok(true))));
+            let state = running.map(query_state);
+            let answered = matches!(daemon, Some(Ok(_))) && !matches!(state, Some(Err(_)));
+            let current = state.and_then(Result::ok).flatten();
+            if let Some(connection) = running {
                 for _ in 0..256 {
                     let event: Option<String> = connection
                         .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "TakePresenterEvent", &())
@@ -165,7 +182,8 @@ pub fn start(sink: impl Fn(Option<PhoneState>) + Send + 'static, presenter: impl
                 last.clone_from(&current);
                 sink(current);
             }
-            let _ = rx.recv_timeout(POLL_INTERVAL);
+            let ringing = last.as_ref().is_some_and(|phone| phone.ringing);
+            let _ = rx.recv_timeout(next_look(signalled, answered, ringing));
         }
     });
 }
@@ -238,6 +256,7 @@ impl crate::GlideState {
                     })
                     .or_else(|| self.space.outputs().next().cloned());
                 let Some(output) = output else { return };
+                let appears = self.session.presenter.is_none();
                 let position = self.session.presenter.as_ref().map_or((0.5, 0.5), |(position, _, _)| *position);
                 let ratio = self
                     .space
@@ -248,22 +267,33 @@ impl crate::GlideState {
                     std::time::Instant::now(),
                     output,
                 ));
-                let started = self.session.presenter.as_ref().map(|(_, at, _)| *at);
-                let timer = smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(500));
-                if let Err(err) = self.loop_handle.insert_source(timer, move |_, (), state| {
-                    if state.session.presenter.as_ref().is_some_and(|(_, at, _)| Some(*at) == started) {
-                        state.session.presenter = None;
-                        state.queue_redraw();
-                    }
-                    smithay::reexports::calloop::timer::TimeoutAction::Drop
-                }) {
-                    tracing::warn!(?err, "failed to arm presenter pointer timer");
+                if appears {
+                    self.arm_presenter_timer();
                 }
             }
             PresenterEvent::Move { .. } => return,
             PresenterEvent::Stop => self.session.presenter = None,
         }
         self.queue_redraw();
+    }
+
+    fn arm_presenter_timer(&self) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        let armed = self.loop_handle.insert_source(Timer::from_duration(PRESENTER_HOLD), |_, (), state| {
+            let Some((_, moved, _)) = state.session.presenter.as_ref() else {
+                return TimeoutAction::Drop;
+            };
+            let until = *moved + PRESENTER_HOLD;
+            if std::time::Instant::now() < until {
+                return TimeoutAction::ToInstant(until);
+            }
+            state.session.presenter = None;
+            state.queue_redraw();
+            TimeoutAction::Drop
+        });
+        if let Err(err) = armed {
+            tracing::warn!(?err, "failed to arm presenter pointer timer");
+        }
     }
     pub(crate) fn run_phone_action(&mut self, action: crate::topbar::TopbarAction) {
         use crate::topbar::{OpenPopup, TopbarAction};
@@ -318,6 +348,17 @@ impl crate::GlideState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phone_is_polled_only_when_a_signal_may_be_missing() {
+        assert_eq!(next_look(true, true, false), FALLBACK_INTERVAL);
+        assert_eq!(next_look(true, true, true), POLL_INTERVAL, "an alarm may end by itself without a signal");
+        assert_eq!(next_look(true, false, false), POLL_INTERVAL, "a daemon that is starting does not answer yet");
+        assert_eq!(next_look(false, true, false), POLL_INTERVAL);
+        for rule in RULES {
+            assert!(zbus::MatchRule::try_from(rule).is_ok(), "{rule}");
+        }
+    }
 
     #[test]
     fn prefers_connected_paired_device_over_offline_paired_device() {

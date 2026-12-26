@@ -78,9 +78,11 @@ impl SessionLockHandler for GlideState {
             state.size = Some(Size::from((u32::try_from(size.w).unwrap_or(0), u32::try_from(size.h).unwrap_or(0))));
         });
         surface.send_configure();
+        let lock_surface = surface.wl_surface().clone();
         if let Some(lock) = self.session_lock.as_mut() {
             lock.surfaces.insert(output, surface);
         }
+        self.sync_surface_scale(&lock_surface);
         self.focus_lock_surface();
         self.refocus_pointer();
         self.queue_redraw();
@@ -111,6 +113,7 @@ impl GlideState {
         if let Some(touch) = self.seat.get_touch() {
             touch.unset_grab(self);
         }
+        self.cancel_picker();
         let roots: Vec<WlSurface> =
             self.space.elements().filter_map(|window| window.toplevel().map(|t| t.wl_surface().clone())).collect();
         for root in roots {

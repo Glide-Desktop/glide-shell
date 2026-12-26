@@ -1,7 +1,9 @@
 use libdisplay_info::info::Info;
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
-use smithay::backend::renderer::element::{RenderElementStates, default_primary_scanout_output_compare};
+use smithay::backend::renderer::element::{
+    Id, RenderElementPresentationState, RenderElementState, RenderElementStates, default_primary_scanout_output_compare,
+};
 use smithay::desktop::utils::{
     OutputPresentationFeedback, surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
     update_surface_primary_scanout_output,
@@ -65,6 +67,7 @@ use smithay::{
 };
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
+use super::screenshot::Capture;
 use crate::{
     GlideState,
     cursor::{Cursor, PointerElement, PointerRenderElement},
@@ -145,8 +148,8 @@ fn backdrop_element(
     logical_size: (i32, i32),
 ) -> Option<GlideRenderElements> {
     let src = smithay::utils::Rectangle::from_size(smithay::utils::Size::<f64, Logical>::from((
-        f64::from(phys_w),
-        f64::from(phys_h),
+        f64::from(phys_w) / f64::from(BLUR_SHRINK),
+        f64::from(phys_h) / f64::from(BLUR_SHRINK),
     )));
     let size: smithay::utils::Size<i32, Logical> = logical_size.into();
     smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement::from_buffer(
@@ -191,6 +194,27 @@ fn mode_candidates(modes: &[smithay::reexports::drm::control::Mode]) -> Vec<(i32
         .collect()
 }
 
+impl SurfaceData {
+    fn show_wallpaper(&mut self, Composed { key, sharp, blurred }: Composed) {
+        let (width, height, fit, ..) = key;
+        let buffer = |bytes: &[u8], size: (i32, i32)| {
+            let opaque = fit.always_covers_the_output().then(|| vec![Rectangle::<i32, Buffer>::from_size(size.into())]);
+            MemoryRenderBuffer::from_slice(bytes, Fourcc::Argb8888, size, 1, Transform::Normal, opaque)
+        };
+        let same = same_screen(self.wallpaper_key, key);
+        self.wallpaper_old = self.wallpaper_buf.take().filter(|_| same).map(|buffer| (buffer, glide_ui::clock::now()));
+        self.wallpaper_buf = Some(buffer(&sharp, (width, height)));
+        self.wallpaper_blur_buf = Some(buffer(&blurred, blurred_size((width, height))));
+        self.wallpaper_blur_rgba = Some(std::sync::Arc::new(blurred));
+        self.wallpaper_key = Some(key);
+        self.wallpaper_wanted = None;
+    }
+}
+
+fn same_screen(shown: Option<WallpaperKey>, next: WallpaperKey) -> bool {
+    shown.is_some_and(|(w, h, _, _, scale)| (w, h, scale) == (next.0, next.1, next.4))
+}
+
 fn switch_mode(
     surface: &mut SurfaceData, renderer: &mut GlesRenderer, drm_mode: smithay::reexports::drm::control::Mode,
 ) -> bool {
@@ -205,6 +229,7 @@ fn switch_mode(
     }
     surface.output.change_current_state(Some(WlMode::from(drm_mode)), None, None, None);
     surface.wallpaper_key = None;
+    surface.debt.settle = true;
     true
 }
 
@@ -245,6 +270,54 @@ fn layer_elements(
 
 type WallpaperKey = (i32, i32, crate::config::WallpaperFit, u64, u64);
 
+struct Composed {
+    key: WallpaperKey,
+    sharp: Vec<u8>,
+    blurred: Vec<u8>,
+}
+
+fn compose_wallpaper(picture: &crate::wallpapers::Picture, key: WallpaperKey) -> Composed {
+    let (width, height, fit, _, fractional) = key;
+    let mut sharp = vec![0; usize::try_from(width * height * 4).unwrap_or_default()];
+    picture.draw(&mut sharp, width, height, fit);
+    let mut blurred = shrunk(&sharp, usize::try_from(width).unwrap_or_default());
+    let (small_w, small_h) = blurred_size((width, height));
+    let radius = backdrop_box_radius(f64::from_bits(fractional) / f64::from(BLUR_SHRINK));
+    glide_paint::box_blur_rgba(&mut blurred, small_w, small_h, radius);
+    glide_paint::saturate_in_place(&mut blurred, BACKDROP_SATURATION);
+    Composed { key, sharp, blurred }
+}
+
+fn compose_wallpaper_later(
+    handle: &smithay::reexports::calloop::LoopHandle<'static, GlideState>, crtc: crtc::Handle,
+    picture: crate::wallpapers::Picture, key: WallpaperKey,
+) -> bool {
+    let (sender, receiver) = smithay::reexports::calloop::channel::channel();
+    let source = handle.insert_source(receiver, move |event, (), state| {
+        if let smithay::reexports::calloop::channel::Event::Msg(composed) = event {
+            state.wallpaper_composed(crtc, composed);
+        }
+    });
+    let Ok(token) = source else {
+        return false;
+    };
+    let work = move || {
+        let _ = sender.send(compose_wallpaper(&picture, key));
+    };
+    let started = std::thread::Builder::new().name("glide-wallpaper".into()).spawn(work);
+    if let Err(err) = &started {
+        tracing::warn!(%err, "could not prepare the wallpaper in the background");
+        handle.remove(token);
+    }
+    started.is_ok()
+}
+
+#[derive(Default)]
+struct CoverIds {
+    masks: Vec<Id>,
+    dot: Vec<Id>,
+}
+
 struct SurfaceData {
     output: Output,
     global: Option<GlobalId>,
@@ -252,13 +325,16 @@ struct SurfaceData {
     modes: Vec<smithay::reexports::drm::control::Mode>,
     pending_repaint: Option<RegistrationToken>,
     redraw_queued: bool,
+    debt: RedrawDebt,
     flip_stall: FlipStallTracker,
     switched_off: bool,
     wallpaper_buf: Option<MemoryRenderBuffer>,
     wallpaper_blur_buf: Option<MemoryRenderBuffer>,
     wallpaper_blur_rgba: Option<std::sync::Arc<Vec<u8>>>,
     wallpaper_key: Option<WallpaperKey>,
+    wallpaper_wanted: Option<WallpaperKey>,
     wallpaper_old: Option<(MemoryRenderBuffer, std::time::Instant)>,
+    cover_ids: CoverIds,
     lock_backdrop: SolidColorBuffer,
     screenshot_flash: SolidColorBuffer,
     power_scrim: SolidColorBuffer,
@@ -389,11 +465,13 @@ pub fn init_tty(
 
                 for surface in device.surfaces.values_mut() {
                     surface.flip_stall.reset();
+                    surface.debt.settle = true;
                 }
                 let crtcs: Vec<_> = device.surfaces.keys().copied().collect();
                 for crtc in crtcs {
                     state.render_surface(crtc);
                 }
+                state.restore_gamma();
                 state.device_changed();
             }
         })
@@ -455,33 +533,40 @@ fn named_hotspot(image: &xcursor::parser::Image, scale: u32) -> Point<f64, Logic
     Point::from((f64::from(image.xhot) / scale, f64::from(image.yhot) / scale))
 }
 
-type CursorBuffers = Vec<(xcursor::parser::Image, u32, MemoryRenderBuffer)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorFrame {
+    icon: CursorIcon,
+    size: u32,
+    index: usize,
+    scale: u32,
+}
+
+type CursorBuffers = Vec<(CursorFrame, MemoryRenderBuffer)>;
 
 fn resolve_cursor_buffer(
     cursor: &mut Cursor, cursor_buffers: &mut CursorBuffers, icon: CursorIcon, scale: u32, elapsed: Duration,
 ) -> (MemoryRenderBuffer, Point<f64, Logical>) {
-    let image = cursor.image(icon, scale, elapsed);
-    let hotspot = named_hotspot(&image, scale);
-    (cached_cursor_buffer(cursor_buffers, image, scale), hotspot)
+    let size = cursor.nominal_size(scale);
+    let (image, index) = crate::cursor::frame_with_index(elapsed, size, cursor.images_for(icon));
+    let hotspot = named_hotspot(image, scale);
+    (cached_cursor_buffer(cursor_buffers, CursorFrame { icon, size, index, scale }, image), hotspot)
 }
 
 fn cached_cursor_buffer(
-    cursor_buffers: &mut CursorBuffers, image: xcursor::parser::Image, scale: u32,
+    cursor_buffers: &mut CursorBuffers, frame: CursorFrame, image: &xcursor::parser::Image,
 ) -> MemoryRenderBuffer {
-    if let Some((_, _, buffer)) =
-        cursor_buffers.iter().find(|(cached, cached_scale, _)| *cached_scale == scale && cached == &image)
-    {
+    if let Some((_, buffer)) = cursor_buffers.iter().find(|(cached, _)| *cached == frame) {
         return buffer.clone();
     }
     let buffer = MemoryRenderBuffer::from_slice(
         &image.pixels_rgba,
         Fourcc::Argb8888,
         (image.width.cast_signed(), image.height.cast_signed()),
-        scale.cast_signed().max(1),
+        frame.scale.cast_signed().max(1),
         Transform::Normal,
         None,
     );
-    cursor_buffers.push((image, scale, buffer.clone()));
+    cursor_buffers.push((frame, buffer.clone()));
     buffer
 }
 
@@ -489,11 +574,13 @@ fn resolve_magnified_cursor(
     cursor: &mut Cursor, cursor_buffers: &mut CursorBuffers, icon: CursorIcon, scale: u32, elapsed: Duration,
 ) -> (MemoryRenderBuffer, Point<f64, Logical>, crate::cursor::CursorView) {
     let scale = scale.max(1);
-    let base = cursor.image(icon, scale, elapsed);
-    let wanted = (f64::from(cursor.nominal_size(scale)) * crate::find_cursor::MAGNIFY).ceil() as u32;
-    let image = cursor.image_sized(icon, wanted, elapsed);
-    let (shown, view) = magnified_geometry(&base, &image, scale);
-    (cached_cursor_buffer(cursor_buffers, image, scale), shown, view)
+    let normal = cursor.nominal_size(scale);
+    let size = (f64::from(normal) * crate::find_cursor::MAGNIFY).ceil() as u32;
+    let images = cursor.images_for(icon);
+    let (base, _) = crate::cursor::frame_with_index(elapsed, normal, images);
+    let (image, index) = crate::cursor::frame_with_index(elapsed, size, images);
+    let (shown, view) = magnified_geometry(base, image, scale);
+    (cached_cursor_buffer(cursor_buffers, CursorFrame { icon, size, index, scale }, image), shown, view)
 }
 
 fn magnified_geometry(
@@ -513,10 +600,52 @@ fn magnified_geometry(
     (hotspot, crate::cursor::CursorView { src, size })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameOutcome {
-    Queued(smithay::backend::renderer::element::RenderElementStates),
-    NoDamage(smithay::backend::renderer::element::RenderElementStates),
+    Queued,
+    NoDamage,
     Failed,
+}
+
+fn states_by_surface(states: &RenderElementStates) -> RenderElementStates {
+    let rank = |state: &RenderElementState| {
+        (state.presentation_state != RenderElementPresentationState::Skipped, state.visible_area)
+    };
+    let mut merged = HashMap::with_capacity(states.states.len());
+    for (id, state) in &states.states {
+        let kept = merged.entry(id.unnamespaced()).or_insert(*state);
+        if rank(state) > rank(kept) {
+            *kept = *state;
+        }
+    }
+    RenderElementStates { states: merged }
+}
+
+fn note_primary_outputs(space: &Space<GlideWindow>, output: &Output, states: &RenderElementStates) {
+    for window in space.elements() {
+        let shown_on = space.outputs_for_element(window);
+        window.with_surfaces(|surface, surface_states| {
+            update_surface_primary_scanout_output(
+                surface,
+                output,
+                surface_states,
+                None,
+                states,
+                |current, current_state, next, next_state| {
+                    if shown_on.contains(current) {
+                        default_primary_scanout_output_compare(current, current_state, next, next_state)
+                    } else {
+                        next
+                    }
+                },
+            );
+        });
+    }
+    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        layer.with_surfaces(|surface, surface_states| {
+            update_surface_primary_scanout_output(surface, output, surface_states, None, states, |_, _, next, _| next);
+        });
+    }
 }
 
 fn take_presentation_feedback(
@@ -567,13 +696,39 @@ fn present_feedback(
     feedback.presented::<_, Monotonic>(time, refresh, u64::from(sequence), flags);
 }
 
+fn has_primary_output(window: &GlideWindow, output: &Output) -> bool {
+    let mut here = false;
+    window.with_surfaces(|surface, states| {
+        here |= surface_primary_scanout_output(surface, states).as_ref() == Some(output);
+    });
+    here
+}
+
+const HIDDEN_FRAME_THROTTLE: Duration = Duration::from_secs(1);
+
 const OVERVIEW_WALLPAPER_ZOOM: f64 = 1.06;
 
-const MIRROR_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+const OPAQUE_BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 const FLIP_WAIT: Duration = Duration::from_millis(100);
 
 const FLIP_RECOVERY_THRESHOLD: u32 = 3;
+
+#[derive(Debug, Default)]
+struct RedrawDebt {
+    owed: bool,
+    settle: bool,
+}
+
+impl RedrawDebt {
+    const fn finished(&mut self, outcome: FrameOutcome) {
+        match outcome {
+            FrameOutcome::Queued => self.owed |= std::mem::replace(&mut self.settle, false),
+            FrameOutcome::NoDamage => self.settle = false,
+            FrameOutcome::Failed => {}
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct FlipStallTracker {
@@ -711,7 +866,8 @@ fn stage_walls<'a>(
                 picture: surface.wallpaper_buf.clone()?,
                 blurred: surface.wallpaper_blur_rgba.clone()?,
                 pixels: (width, height),
-                fractional: f64::from_bits(fractional),
+                blurred_pixels: blurred_size((width, height)),
+                blurred_scale: f64::from_bits(fractional) / f64::from(BLUR_SHRINK),
                 generation,
             };
             Some((surface.output.name(), wall))
@@ -753,6 +909,34 @@ fn vblank_instant(metadata: Option<&DrmEventMetadata>, clock: &Clock<Monotonic>)
 const BACKDROP_BLUR_SIGMA: f64 = 22.0;
 
 const BACKDROP_SATURATION: f32 = 1.6;
+
+const BLUR_SHRINK: u8 = 4;
+
+fn blurred_size((width, height): (i32, i32)) -> (i32, i32) {
+    let shrink = i32::from(BLUR_SHRINK);
+    ((width + shrink - 1) / shrink, (height + shrink - 1) / shrink)
+}
+
+fn shrunk(pixels: &[u8], width: usize) -> Vec<u8> {
+    let (row, block) = (width * 4, usize::from(BLUR_SHRINK));
+    if row == 0 {
+        return Vec::new();
+    }
+    let mut small = Vec::with_capacity(pixels.len() / (block * block));
+    for rows in pixels.chunks(row * block) {
+        for start in (0..row).step_by(block * 4) {
+            let (mut sums, mut count) = ([0u32; 4], 0u32);
+            for line in rows.chunks_exact(row) {
+                for pixel in line[start..(start + block * 4).min(row)].chunks_exact(4) {
+                    sums.iter_mut().zip(pixel).for_each(|(sum, part)| *sum += u32::from(*part));
+                    count += 1;
+                }
+            }
+            small.extend(sums.map(|sum| ((sum + count / 2) / count.max(1)) as u8));
+        }
+    }
+    small
+}
 
 fn backdrop_box_radius(fractional_scale: f64) -> i32 {
     glide_paint::css_blur_box_radius((BACKDROP_BLUR_SIGMA * 2.0 * fractional_scale) as f32)
@@ -806,7 +990,7 @@ fn push_wallpaper_elements(
             origin,
             buffer,
             Some(blur_alpha),
-            src,
+            src.map(|src| src.downscale(f64::from(BLUR_SHRINK))),
             size,
             Kind::Unspecified,
         )
@@ -846,16 +1030,11 @@ fn window_alone(
 }
 
 fn capture_window_frame(
-    gles_renderer: &mut GlesRenderer, window: &GlideWindow, is_locked: bool, scale: Scale<f64>, fractional: f64,
+    gles_renderer: &mut GlesRenderer, capture: &mut Capture, window: &GlideWindow, is_locked: bool, scale: Scale<f64>,
+    fractional: f64,
 ) -> Option<glide_shell::image::Image> {
     let (alone, size) = window_alone(gles_renderer, window, is_locked, scale, fractional);
-    match super::screenshot::capture_elements(gles_renderer, &alone, size, fractional, Transform::Normal, [0.0; 4]) {
-        Ok(pixels) => glide_shell::image::Image::from_bgra(size.0.max(0) as u32, size.1.max(0) as u32, pixels),
-        Err(err) => {
-            tracing::error!(?err, "failed to capture window frame");
-            None
-        }
-    }
+    capture.changed_image(gles_renderer, &alone, size, fractional, [0.0; 4])
 }
 
 fn window_elements_on(
@@ -880,13 +1059,40 @@ fn window_elements_on(
     drawn
 }
 
+fn stable_ids(ids: &mut Vec<Id>, wanted: usize) -> impl Iterator<Item = Id> {
+    ids.resize_with(ids.len().max(wanted), Id::new);
+    ids.iter().take(wanted).cloned()
+}
+
+fn mask_covers(
+    ids: &mut Vec<Id>, masks: &[Rectangle<i32, Logical>], palette: (glide_theme::Appearance, glide_theme::Accent),
+    output_geometry: Rectangle<i32, Logical>, scale: Scale<f64>,
+) -> Vec<GlideRenderElements> {
+    let [r, g, b, a] = glide_theme::Tokens::new(palette.0, palette.1).island_bg.0;
+    let color = [r * a, g * a, b * a, a];
+    let shade = color.iter().fold(0, |shade, part| (shade << 8) | (part * 255.0).round() as usize);
+    stable_ids(ids, masks.len())
+        .zip(masks)
+        .map(|(id, rect)| {
+            let local = Rectangle::new(rect.loc - output_geometry.loc, rect.size);
+            GlideRenderElements::LockBackdrop(SolidColorRenderElement::new(
+                id,
+                local.to_f64().to_physical(scale).to_i32_round(),
+                smithay::backend::renderer::utils::CommitCounter::from(shade),
+                color,
+                Kind::Unspecified,
+            ))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)] // filtered desktop capture aggregates layers, masks, geometry, and rendering targets
 fn capture_filtered_desktop(
-    gles_renderer: &mut GlesRenderer, surface: &mut SurfaceData, space: &Space<GlideWindow>, windows: &[GlideWindow],
-    cursor: bool, pointer_element: &mut PointerElement, local_pointer: Option<Point<f64, Logical>>,
-    cursor_hotspot: Point<f64, Logical>, magnify: f64, masks: &[Rectangle<i32, Logical>],
-    palette: (glide_theme::Appearance, glide_theme::Accent), output_geometry: Rectangle<i32, Logical>,
-    output_mode: (i32, i32), logical_size: (i32, i32), buffer_size: (i32, i32), scale: Scale<f64>, fractional: f64,
+    gles_renderer: &mut GlesRenderer, capture: &mut Capture, surface: &mut SurfaceData, space: &Space<GlideWindow>,
+    windows: &[GlideWindow], cursor: bool, pointer_element: &mut PointerElement,
+    local_pointer: Option<Point<f64, Logical>>, cursor_hotspot: Point<f64, Logical>, magnify: f64,
+    covers: Vec<GlideRenderElements>, output_geometry: Rectangle<i32, Logical>, output_mode: (i32, i32),
+    logical_size: (i32, i32), buffer_size: (i32, i32), scale: Scale<f64>, fractional: f64,
 ) -> Option<glide_shell::image::Image> {
     let mut filtered_elements: Vec<GlideRenderElements> = Vec::new();
     if cursor && let Some(local) = local_pointer {
@@ -899,22 +1105,7 @@ fn capture_filtered_desktop(
             magnify,
         ));
     }
-    if !masks.is_empty() {
-        let tokens = glide_theme::Tokens::new(palette.0, palette.1);
-        let [r, g, b, a] = tokens.island_bg.0;
-        let covers = masks.iter().map(|rect| {
-            let local = Rectangle::new(rect.loc - output_geometry.loc, rect.size);
-            let geometry = local.to_f64().to_physical(scale).to_i32_round();
-            GlideRenderElements::LockBackdrop(SolidColorRenderElement::new(
-                smithay::backend::renderer::element::Id::new(),
-                geometry,
-                smithay::backend::renderer::utils::CommitCounter::default(),
-                [r * a, g * a, b * a, a],
-                Kind::Unspecified,
-            ))
-        });
-        filtered_elements.extend(covers);
-    }
+    filtered_elements.extend(covers);
 
     let space_windows: Vec<GlideWindow> = space.elements().rev().cloned().collect();
     let selected = crate::screen_share::filter_desktop_windows(&space_windows, windows);
@@ -922,27 +1113,13 @@ fn capture_filtered_desktop(
 
     push_wallpaper_elements(gles_renderer, surface, buffer_size, logical_size, 0.0, &mut filtered_elements);
 
-    match super::screenshot::capture_elements(
-        gles_renderer,
-        &filtered_elements,
-        output_mode,
-        fractional,
-        Transform::Normal,
-        [0.0, 0.0, 0.0, 1.0],
-    ) {
-        Ok(pixels) => {
-            glide_shell::image::Image::from_bgra(output_mode.0.max(0) as u32, output_mode.1.max(0) as u32, pixels)
-        }
-        Err(err) => {
-            tracing::error!(?err, "failed to capture filtered desktop frame");
-            None
-        }
-    }
+    capture.changed_image(gles_renderer, &filtered_elements, output_mode, fractional, OPAQUE_BLACK)
 }
 
 fn capture_multi_window(
-    gles_renderer: &mut GlesRenderer, windows: &[GlideWindow], is_locked: impl Fn(&GlideWindow) -> bool,
-    canvas: impl FnOnce(&[(u32, u32)]) -> (u32, u32), scale: Scale<f64>, fractional: f64,
+    gles_renderer: &mut GlesRenderer, capture: &mut Capture, windows: &[GlideWindow],
+    is_locked: impl Fn(&GlideWindow) -> bool, canvas: impl FnOnce(&[(u32, u32)]) -> (u32, u32), scale: Scale<f64>,
+    fractional: f64,
 ) -> Option<glide_shell::image::Image> {
     const BACKGROUND: [f32; 4] = [26.0 / 255.0, 26.0 / 255.0, 28.0 / 255.0, 1.0];
     let drawn: Vec<_> = windows
@@ -968,13 +1145,7 @@ fn capture_multi_window(
         })
         .collect();
     let size = (i32::try_from(canvas.0).ok()?, i32::try_from(canvas.1).ok()?);
-    match super::screenshot::capture_elements(gles_renderer, &placed, size, fractional, Transform::Normal, BACKGROUND) {
-        Ok(pixels) => glide_shell::image::Image::from_bgra(canvas.0, canvas.1, pixels),
-        Err(err) => {
-            tracing::error!(?err, "failed to capture the shared windows");
-            None
-        }
-    }
+    capture.changed_image(gles_renderer, &placed, size, fractional, BACKGROUND)
 }
 
 #[allow(clippy::too_many_arguments)] // one overview pass needs the renderer, its output, the icons, the wallpaper fit and both window lookups
@@ -1424,23 +1595,25 @@ impl GlideState {
         let modifiers = drm_output.with_compositor(|compositor| compositor.modifiers().to_vec());
         crate::gpu_log::log_output(&output.name(), drm_output.format(), &modifiers);
 
-        let global = output.create_global::<GlideState>(&self.display_handle);
         device.surfaces.insert(
             crtc,
             SurfaceData {
                 output: output.clone(),
-                global: Some(global),
+                global: Some(output.create_global::<GlideState>(&self.display_handle)),
                 drm_output,
                 modes: drm_modes,
                 pending_repaint: None,
                 redraw_queued: false,
+                debt: RedrawDebt { owed: false, settle: true },
                 flip_stall: FlipStallTracker::default(),
                 switched_off: false,
                 wallpaper_buf: None,
                 wallpaper_blur_buf: None,
                 wallpaper_blur_rgba: None,
                 wallpaper_key: None,
+                wallpaper_wanted: None,
                 wallpaper_old: None,
+                cover_ids: CoverIds::default(),
                 lock_backdrop: SolidColorBuffer::default(),
                 screenshot_flash: SolidColorBuffer::default(),
                 power_scrim: SolidColorBuffer::default(),
@@ -1477,7 +1650,7 @@ impl GlideState {
     }
 
     fn frame_finish(&mut self, crtc: crtc::Handle, metadata: &mut Option<DrmEventMetadata>) {
-        {
+        let owed = {
             let Some(device) = self.backend_data.device.as_mut() else {
                 return;
             };
@@ -1490,10 +1663,6 @@ impl GlideState {
             surface.flip_stalls.clear();
             surface.recovery_logs.clear();
             surface.frame_clock.presented(vblank_instant(metadata.as_ref(), &self.clock));
-            surface.origin = Origin::Vblank;
-            if let Some(token) = surface.estimated_vblank.take() {
-                self.loop_handle.remove(token);
-            }
             if let Some(stats) = surface.stats.as_mut() {
                 stats.presented(metadata.as_ref().map_or(0, |metadata| metadata.sequence));
             }
@@ -1506,15 +1675,32 @@ impl GlideState {
                 }
                 Err(err) => {
                     tracing::error!("failed to mark frame submitted: {:?}", err);
+                    surface.debt.owed = true;
                 }
+            }
+            if surface.debt.owed {
+                surface.origin = Origin::Vblank;
             }
 
             if let Some(lock) = self.session_lock.as_mut() {
                 lock.frame_presented(&output, self.space.outputs());
             }
-        }
+            surface.debt.owed
+        };
 
-        self.render_surface(crtc);
+        if owed {
+            self.render_surface(crtc);
+        }
+    }
+
+    fn wallpaper_composed(&mut self, crtc: crtc::Handle, composed: Composed) {
+        let surface = self.backend_data.device.as_mut().and_then(|device| device.surfaces.get_mut(&crtc));
+        let Some(surface) = surface.filter(|surface| surface.wallpaper_wanted == Some(composed.key)) else {
+            return;
+        };
+        surface.show_wallpaper(composed);
+        let output = surface.output.clone();
+        self.queue_redraw_output(&output);
     }
 
     #[must_use]
@@ -1689,6 +1875,10 @@ impl GlideState {
             }
         } else {
             let crtcs: Vec<crtc::Handle> = device.surfaces.keys().copied().collect();
+            for surface in device.surfaces.values_mut() {
+                surface.debt.settle = true;
+            }
+            self.resume_clock();
             for crtc in crtcs {
                 self.render_surface(crtc);
             }
@@ -1696,44 +1886,35 @@ impl GlideState {
     }
 
     pub fn queue_redraw(&mut self) {
-        if self.outputs_blanked {
-            return;
-        }
-        let Some(device) = self.backend_data.device.as_mut() else {
-            return;
-        };
-        let crtcs: Vec<crtc::Handle> = device
-            .surfaces
-            .iter_mut()
-            .filter_map(|(&crtc, surface)| {
-                if surface.redraw_queued {
-                    None
-                } else {
-                    surface.redraw_queued = true;
-                    Some(crtc)
-                }
-            })
-            .collect();
-        for crtc in crtcs {
-            self.loop_handle.insert_idle(move |state| state.render_surface(crtc));
-        }
+        self.queue_passes(|_| true, true);
     }
 
     pub fn queue_redraw_output(&mut self, output: &Output) {
+        let mirrors = self.mirrors_of(output);
+        self.queue_passes(|shown| shown == output || mirrors.contains(shown), true);
+    }
+
+    pub fn queue_content_redraw(&mut self, output: &Output) {
+        let mirrors = self.mirrors_of(output);
+        self.queue_passes(|shown| shown == output || mirrors.contains(shown), false);
+    }
+
+    fn mirrors_of(&self, output: &Output) -> Vec<Output> {
+        if self.space.outputs().next() == Some(output) { self.session.mirrors.clone() } else { Vec::new() }
+    }
+
+    fn queue_passes(&mut self, wanted: impl Fn(&Output) -> bool, settle: bool) {
         if self.outputs_blanked {
             return;
         }
         let Some(device) = self.backend_data.device.as_mut() else {
             return;
         };
-        let crtc = device.surfaces.iter_mut().find_map(|(&crtc, surface)| {
-            (surface.output == *output && !surface.redraw_queued).then(|| {
-                surface.redraw_queued = true;
-                crtc
-            })
-        });
-        if let Some(crtc) = crtc {
-            self.loop_handle.insert_idle(move |state| state.render_surface(crtc));
+        for (&crtc, surface) in device.surfaces.iter_mut().filter(|(_, surface)| wanted(&surface.output)) {
+            surface.debt.settle |= settle;
+            if !std::mem::replace(&mut surface.redraw_queued, true) {
+                self.loop_handle.insert_idle(move |state| state.render_surface(crtc));
+            }
         }
     }
 
@@ -1745,11 +1926,87 @@ impl GlideState {
         Some(glide_ui::clock::FramePass::enter(surface.frame_clock.target(std::time::Instant::now())))
     }
 
+    fn begin_pass(&mut self, crtc: crtc::Handle) -> Option<Origin> {
+        let DeviceData { surfaces, gles_renderer, .. } = self.backend_data.device.as_mut()?;
+        let surface = surfaces.get_mut(&crtc)?;
+        if let Some(token) = surface.pending_repaint.take() {
+            self.loop_handle.remove(token);
+        }
+
+        let source = std::mem::replace(&mut surface.origin, Origin::Idle);
+        surface.debt.owed = true;
+        let now = std::time::Instant::now();
+        match surface.flip_stall.check(now) {
+            FlipGuardAction::Ready => {}
+            FlipGuardAction::Wait => {
+                surface.redraw_queued = false;
+                if let Some(stats) = surface.stats.as_mut() {
+                    stats.flip_blocked();
+                }
+                return None;
+            }
+            FlipGuardAction::TimedOut { consecutive, waited } => {
+                surface.redraw_queued = false;
+                match surface.flip_stalls.hit(now) {
+                    crate::gpu_log::Report::First => tracing::warn!(
+                        target: "glide::gpu",
+                        output = %surface.output.name(),
+                        consecutive,
+                        ?waited,
+                        "no page-flip event within the flip wait; deferring render"
+                    ),
+                    crate::gpu_log::Report::Summary(count) => tracing::warn!(
+                        target: "glide::gpu",
+                        output = %surface.output.name(),
+                        count,
+                        consecutive,
+                        ?waited,
+                        "page flips keep timing out"
+                    ),
+                    crate::gpu_log::Report::Quiet => {}
+                }
+                if let Some(stats) = surface.stats.as_mut() {
+                    stats.flip_blocked();
+                }
+                self.schedule_repaint_at(crtc, now + FLIP_WAIT);
+                return None;
+            }
+            FlipGuardAction::Recover { consecutive, waited } => {
+                match surface.recovery_logs.hit(now) {
+                    crate::gpu_log::Report::First => tracing::error!(
+                        target: "glide::gpu",
+                        output = %surface.output.name(),
+                        ?crtc,
+                        consecutive,
+                        ?waited,
+                        "page-flip stalled past threshold; resetting DRM output state"
+                    ),
+                    crate::gpu_log::Report::Summary(count) => tracing::error!(
+                        target: "glide::gpu",
+                        output = %surface.output.name(),
+                        ?crtc,
+                        count,
+                        consecutive,
+                        ?waited,
+                        "DRM output keeps stalling and resetting"
+                    ),
+                    crate::gpu_log::Report::Quiet => {}
+                }
+                recover_output_surface(surface, gles_renderer, "flip_stall");
+            }
+        }
+        surface.debt.owed = false;
+        Some(source)
+    }
+
     #[profiling::function]
     fn render_surface(&mut self, crtc: crtc::Handle) {
         if !self.backend_data.session.is_active() || self.outputs_blanked {
             return;
         }
+        let Some(source) = self.begin_pass(crtc) else {
+            return;
+        };
         let _pass = self.enter_frame_pass(crtc);
         let surface_output = self
             .backend_data
@@ -1789,70 +2046,6 @@ impl GlideState {
             return;
         };
         surface.redraw_queued = false;
-
-        if let Some(token) = surface.pending_repaint.take() {
-            self.loop_handle.remove(token);
-        }
-
-        let source = std::mem::replace(&mut surface.origin, Origin::Idle);
-        let now = std::time::Instant::now();
-        match surface.flip_stall.check(now) {
-            FlipGuardAction::Ready => {}
-            FlipGuardAction::Wait => {
-                if let Some(stats) = surface.stats.as_mut() {
-                    stats.flip_blocked();
-                }
-                return;
-            }
-            FlipGuardAction::TimedOut { consecutive, waited } => {
-                match surface.flip_stalls.hit(now) {
-                    crate::gpu_log::Report::First => tracing::warn!(
-                        target: "glide::gpu",
-                        output = %surface.output.name(),
-                        consecutive,
-                        ?waited,
-                        "no page-flip event within the flip wait; deferring render"
-                    ),
-                    crate::gpu_log::Report::Summary(count) => tracing::warn!(
-                        target: "glide::gpu",
-                        output = %surface.output.name(),
-                        count,
-                        consecutive,
-                        ?waited,
-                        "page flips keep timing out"
-                    ),
-                    crate::gpu_log::Report::Quiet => {}
-                }
-                if let Some(stats) = surface.stats.as_mut() {
-                    stats.flip_blocked();
-                }
-                self.schedule_repaint_at(crtc, now + FLIP_WAIT);
-                return;
-            }
-            FlipGuardAction::Recover { consecutive, waited } => {
-                match surface.recovery_logs.hit(now) {
-                    crate::gpu_log::Report::First => tracing::error!(
-                        target: "glide::gpu",
-                        output = %surface.output.name(),
-                        ?crtc,
-                        consecutive,
-                        ?waited,
-                        "page-flip stalled past threshold; resetting DRM output state"
-                    ),
-                    crate::gpu_log::Report::Summary(count) => tracing::error!(
-                        target: "glide::gpu",
-                        output = %surface.output.name(),
-                        ?crtc,
-                        count,
-                        consecutive,
-                        ?waited,
-                        "DRM output keeps stalling and resetting"
-                    ),
-                    crate::gpu_log::Report::Quiet => {}
-                }
-                recover_output_surface(surface, gles_renderer, "flip_stall");
-            }
-        }
         let started = std::time::Instant::now();
         let late = match source {
             Origin::Vblank => surface.frame_clock.last_vblank().map(|at| started.saturating_duration_since(at)),
@@ -1920,34 +2113,13 @@ impl GlideState {
         let wallpaper_fit = self.wallpaper_fit;
         let picture = self.session.wallpapers.on(&output.name());
         let wallpaper_key = (phys_w, phys_h, wallpaper_fit, picture.generation, fractional.to_bits());
-        if surface.wallpaper_key != Some(wallpaper_key) {
-            let same_screen = surface
-                .wallpaper_key
-                .is_some_and(|(w, h, _, _, scale)| (w, h, scale) == (phys_w, phys_h, fractional.to_bits()));
-            surface.wallpaper_old =
-                surface.wallpaper_buf.take().filter(|_| same_screen).map(|buffer| (buffer, glide_ui::clock::now()));
-            let mut buf = vec![0; usize::try_from(phys_w * phys_h * 4).unwrap_or_default()];
-            picture.draw(&mut buf, phys_w, phys_h, wallpaper_fit);
-            let opaque_regions = wallpaper_fit
-                .always_covers_the_output()
-                .then(|| vec![Rectangle::<i32, Buffer>::from_size((phys_w, phys_h).into())]);
-            let make_buffer = |bytes: &[u8]| {
-                MemoryRenderBuffer::from_slice(
-                    bytes,
-                    Fourcc::Argb8888,
-                    (phys_w, phys_h),
-                    1,
-                    Transform::Normal,
-                    opaque_regions.clone(),
-                )
-            };
-            surface.wallpaper_buf = Some(make_buffer(&buf));
-            let mut blurred = buf.clone();
-            glide_paint::box_blur_rgba(&mut blurred, phys_w, phys_h, backdrop_box_radius(fractional));
-            glide_paint::saturate_in_place(&mut blurred, BACKDROP_SATURATION);
-            surface.wallpaper_blur_buf = Some(make_buffer(&blurred));
-            surface.wallpaper_blur_rgba = Some(std::sync::Arc::new(blurred));
-            surface.wallpaper_key = Some(wallpaper_key);
+        if surface.wallpaper_key == Some(wallpaper_key) {
+            surface.wallpaper_wanted = None;
+        } else if !same_screen(surface.wallpaper_key, wallpaper_key)
+            || (surface.wallpaper_wanted.replace(wallpaper_key) != Some(wallpaper_key)
+                && !compose_wallpaper_later(&self.loop_handle, crtc, picture.clone(), wallpaper_key))
+        {
+            surface.show_wallpaper(compose_wallpaper(&picture, wallpaper_key));
         }
 
         let logical_size =
@@ -2091,13 +2263,15 @@ impl GlideState {
         }
 
         let blur_pixels = surface.wallpaper_blur_rgba.clone();
-        let dock_backdrop = blur_pixels.as_ref().map(|pixels| crate::dock::Backdrop {
-            pixels: pixels.as_slice(),
-            width: phys_w,
-            height: phys_h,
-            fractional_scale: fractional,
-            generation: picture.generation,
-        });
+        let backdrop_size = blurred_size(output_mode);
+        let dock_backdrop =
+            blur_pixels.as_ref().zip(surface.wallpaper_key).map(|(pixels, key)| crate::dock::Backdrop {
+                pixels: pixels.as_slice(),
+                width: backdrop_size.0,
+                height: backdrop_size.1,
+                fractional_scale: fractional / f64::from(BLUR_SHRINK),
+                generation: key.3,
+            });
         let dock_hidden = backdrop_t.max(launcher_openness).max(self.dock.autohide_level()).clamp(0.0, 1.0);
         let dock = if locked || dock_hidden_here {
             Vec::new()
@@ -2295,7 +2469,7 @@ impl GlideState {
                             let buffer = MemoryRenderBuffer::from_slice(
                                 pixels,
                                 Fourcc::Argb8888,
-                                (phys_w, phys_h),
+                                blurred_size(output_mode),
                                 1,
                                 Transform::Normal,
                                 None,
@@ -2418,21 +2592,21 @@ impl GlideState {
             && at.elapsed() < std::time::Duration::from_millis(500)
         {
             let center = ((*x * f64::from(logical_size.0)) as i32, (*y * f64::from(logical_size.1)) as i32);
-            let dot = [(2, 0, 8, 1), (1, 1, 10, 1), (0, 2, 12, 8), (1, 10, 10, 1), (2, 11, 8, 1)].into_iter().map(
-                |(x, y, width, height)| {
+            let spans = [(2, 0, 8, 1), (1, 1, 10, 1), (0, 2, 12, 8), (1, 10, 10, 1), (2, 11, 8, 1)];
+            let dot =
+                stable_ids(&mut surface.cover_ids.dot, spans.len()).zip(spans).map(|(id, (x, y, width, height))| {
                     let rect = Rectangle::<i32, Logical>::new(
                         (center.0 + x - 6, center.1 + y - 6).into(),
                         (width, height).into(),
                     );
                     GlideRenderElements::LockBackdrop(SolidColorRenderElement::new(
-                        smithay::backend::renderer::element::Id::new(),
+                        id,
                         rect.to_f64().to_physical(scale).to_i32_round(),
                         smithay::backend::renderer::utils::CommitCounter::default(),
                         [1.0, 0.0, 0.0, 1.0],
                         Kind::Unspecified,
                     ))
-                },
-            );
+                });
             prepend(&mut elements, dot);
         }
         let magnified_pointer =
@@ -2497,10 +2671,7 @@ impl GlideState {
         if let Some(buffer) = surface.wallpaper_blur_buf.as_mut() {
             for rect in blur_patches {
                 let local = Rectangle::new(rect.loc - output_geometry.loc, rect.size);
-                let src = Rectangle::<f64, Logical>::new(
-                    (f64::from(local.loc.x) * fractional, f64::from(local.loc.y) * fractional).into(),
-                    (f64::from(local.size.w) * fractional, f64::from(local.size.h) * fractional).into(),
-                );
+                let src = local.to_f64().upscale(fractional / f64::from(BLUR_SHRINK));
                 if let Ok(element) =
                     smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement::from_buffer(
                         gles_renderer,
@@ -2528,7 +2699,7 @@ impl GlideState {
                 .into_iter()
                 .map(|element| relocate(RescaleRenderElement::from_element(element, (0, 0).into(), factor), offset))
                 .collect();
-            let failed = match surface.drm_output.render_frame(gles_renderer, &copied, MIRROR_CLEAR, frame_flags()) {
+            let outcome = match surface.drm_output.render_frame(gles_renderer, &copied, OPAQUE_BLACK, frame_flags()) {
                 Ok(result) if !result.is_empty => {
                     if result.needs_sync()
                         && let PrimaryPlaneElement::Swapchain(ref element) = result.primary_element
@@ -2539,7 +2710,7 @@ impl GlideState {
                     match surface.drm_output.queue_frame(None) {
                         Ok(()) => {
                             surface.flip_stall.on_queued(std::time::Instant::now());
-                            false
+                            FrameOutcome::Queued
                         }
                         Err(err) => {
                             let exhausted = matches!(err, FrameError::NoFreeSlotsError);
@@ -2552,43 +2723,30 @@ impl GlideState {
                                 );
                                 recover_output_surface(surface, gles_renderer, "no_free_slots");
                             }
-                            true
+                            FrameOutcome::Failed
                         }
                     }
                 }
-                Ok(_) => false,
+                Ok(_) => FrameOutcome::NoDamage,
                 Err(err) => {
                     let exhausted = matches!(err, RenderFrameError::PrepareFrame(FrameError::NoFreeSlotsError));
                     tracing::error!(target: "glide::gpu", output = %target.name(), ?err, "failed to render a mirrored frame");
                     if exhausted {
                         recover_output_surface(surface, gles_renderer, "no_free_slots");
                     }
-                    true
+                    FrameOutcome::Failed
                 }
             };
-            if failed {
+            surface.debt.finished(outcome);
+            if outcome == FrameOutcome::Failed {
                 self.schedule_repaint(crtc);
             }
             return;
         }
 
         let masks = if topbar_home { self.topbar.capture_mask(output_geometry) } else { Vec::new() };
-        if !masks.is_empty() {
-            let tokens = glide_theme::Tokens::new(self.shell_palette.0, self.shell_palette.1);
-            let [r, g, b, a] = tokens.island_bg.0;
-            let covers = masks.iter().map(|rect| {
-                let local = Rectangle::new(rect.loc - output_geometry.loc, rect.size);
-                let geometry = local.to_f64().to_physical(scale).to_i32_round();
-                GlideRenderElements::LockBackdrop(SolidColorRenderElement::new(
-                    smithay::backend::renderer::element::Id::new(),
-                    geometry,
-                    smithay::backend::renderer::utils::CommitCounter::default(),
-                    [r * a, g * a, b * a, a],
-                    Kind::Unspecified,
-                ))
-            });
-            elements.splice(cursor_count..cursor_count, covers);
-        }
+        let covers = mask_covers(&mut surface.cover_ids.masks, &masks, self.shell_palette, output_geometry, scale);
+        elements.splice(cursor_count..cursor_count, covers);
         let capture_frame = |renderer: &mut GlesRenderer, elements: &[GlideRenderElements]| {
             super::screenshot::capture_frame(renderer, elements, panel_mode, fractional, transform)
         };
@@ -2664,15 +2822,17 @@ impl GlideState {
             }
         }
 
-        if let Some(recording) = self.session.recording.as_mut() {
-            recording.missed |= recording.output() == &output && !recording.needs_frame(&output, now);
+        if let Some(recording) = self.session.recording.as_mut().filter(|recording| recording.output() == &output) {
+            recording.missed = !recording.needs_frame(&output, now);
         }
-        let needs_recording_frame = self.session.recording.as_ref().is_some_and(|r| r.needs_frame(&output, now));
-        if needs_recording_frame {
-            let (target, options, first_size) = {
-                let rec = self.session.recording.as_ref().unwrap();
-                (rec.target.clone(), rec.options, rec.first_frame.as_ref().map(|frame| (frame.width, frame.height)))
-            };
+        if let Some(recording) = self.session.recording.as_mut().filter(|recording| recording.needs_frame(&output, now))
+        {
+            let (target, options) = (recording.target.clone(), recording.options);
+            let first_size = recording.first_frame.as_ref().map(|frame| (frame.width, frame.height));
+            let mut capture = std::mem::take(&mut recording.capture);
+            if first_size.is_none() {
+                capture = Capture::default();
+            }
             let captured_image = match target {
                 crate::recording::Target::Window { ref window, .. } => {
                     let is_locked = self
@@ -2682,6 +2842,7 @@ impl GlideState {
                         .is_some_and(|state| state.maximized || state.fullscreen);
                     capture_multi_window(
                         gles_renderer,
+                        &mut capture,
                         std::slice::from_ref(window),
                         |_| is_locked,
                         |sizes| first_size.unwrap_or(sizes[0]),
@@ -2690,9 +2851,11 @@ impl GlideState {
                     )
                 }
                 crate::recording::Target::FilteredDesktop { ref windows, .. } => {
-                    let upright = output_mode;
+                    let covers =
+                        mask_covers(&mut surface.cover_ids.masks, &masks, self.shell_palette, output_geometry, scale);
                     capture_filtered_desktop(
                         gles_renderer,
+                        &mut capture,
                         surface,
                         &self.space,
                         windows,
@@ -2701,10 +2864,9 @@ impl GlideState {
                         local_pointer,
                         cursor_hotspot,
                         magnify,
-                        &masks,
-                        self.shell_palette,
+                        covers,
                         output_geometry,
-                        upright,
+                        output_mode,
                         logical_size,
                         (phys_w, phys_h),
                         scale,
@@ -2712,54 +2874,29 @@ impl GlideState {
                     )
                 }
                 crate::recording::Target::Area { area, .. } => {
-                    let upright = output_mode;
-                    let elems = if options.cursor { &elements[..] } else { &elements[cursor_count..] };
-                    match super::screenshot::capture_frame(gles_renderer, elems, upright, fractional, Transform::Normal)
-                    {
-                        Ok(pixels) => {
-                            if let Some(full) = glide_shell::image::Image::from_bgra(
-                                upright.0.max(0) as u32,
-                                upright.1.max(0) as u32,
-                                pixels,
-                            ) {
-                                let region = crate::shot::crop_region(area, fractional, (full.width, full.height));
-                                region.and_then(|r| full.crop(r))
-                            } else {
-                                None
-                            }
-                        }
-                        Err(err) => {
-                            tracing::error!(?err, "failed to capture recording frame for area");
-                            None
-                        }
-                    }
+                    let shown = &elements[if options.cursor { 0 } else { cursor_count }..];
+                    capture.changed_image(gles_renderer, shown, output_mode, fractional, OPAQUE_BLACK).and_then(
+                        |full| {
+                            let region = crate::shot::crop_region(area, fractional, (full.width, full.height));
+                            region.and_then(|region| full.crop(region))
+                        },
+                    )
                 }
                 crate::recording::Target::Screen(_) => {
-                    let upright = output_mode;
-                    let elems = if options.cursor { &elements[..] } else { &elements[cursor_count..] };
-                    match super::screenshot::capture_frame(gles_renderer, elems, upright, fractional, Transform::Normal)
-                    {
-                        Ok(pixels) => glide_shell::image::Image::from_bgra(
-                            upright.0.max(0) as u32,
-                            upright.1.max(0) as u32,
-                            pixels,
-                        ),
-                        Err(err) => {
-                            tracing::error!(?err, "failed to capture recording frame for screen");
-                            None
-                        }
-                    }
+                    let shown = &elements[if options.cursor { 0 } else { cursor_count }..];
+                    capture.changed_image(gles_renderer, shown, output_mode, fractional, OPAQUE_BLACK)
                 }
             };
-            if let Some(image) = captured_image
-                && let Some(recording) = self.session.recording.as_mut()
-            {
-                recording.deliver(image, now, self.session.recording_report.as_ref());
+            if let Some(recording) = self.session.recording.as_mut() {
+                recording.capture = capture;
+                if let Some(image) = captured_image {
+                    recording.deliver(image, now, self.session.recording_report.as_ref());
+                }
             }
         }
 
         for stream in &mut self.session.screen_shares {
-            stream.missed |= stream.output() == &output && !stream.needs_frame(&output, now);
+            stream.note_pass(&output, now);
         }
         let share_indices: Vec<usize> = self
             .session
@@ -2769,9 +2906,11 @@ impl GlideState {
             .filter_map(|(i, s)| s.needs_frame(&output, now).then_some(i))
             .collect();
         for idx in share_indices {
-            let (target, cursor) = {
-                let stream = &self.session.screen_shares[idx];
-                (stream.target.clone(), stream.options.cursor)
+            let (target, cursor, mut capture) = {
+                let stream = &mut self.session.screen_shares[idx];
+                let capture = std::mem::take(&mut stream.capture);
+                let started = stream.last_frame.is_some();
+                (stream.target.clone(), stream.options.cursor, if started { capture } else { Capture::default() })
             };
             let captured_image = match target {
                 crate::screen_share::ShareTarget::Window { ref window, .. } => {
@@ -2780,7 +2919,7 @@ impl GlideState {
                         .get(window)
                         .and_then(|id| self.layout.window_state(*id))
                         .is_some_and(|state| state.maximized || state.fullscreen);
-                    capture_window_frame(gles_renderer, window, is_locked, scale, fractional)
+                    capture_window_frame(gles_renderer, &mut capture, window, is_locked, scale, fractional)
                 }
                 crate::screen_share::ShareTarget::Screen { hidden: Some(_), .. } if !locked => {
                     let stream_id = self.session.screen_shares[idx].id;
@@ -2822,25 +2961,7 @@ impl GlideState {
                     frame.extend(&dock);
                     frame.extend(&windows);
                     frame.extend(&elements[wallpaper_at + masks.len()..]);
-                    let clear = [0.0, 0.0, 0.0, 1.0];
-                    match super::screenshot::capture_elements(
-                        gles_renderer,
-                        &frame,
-                        output_mode,
-                        fractional,
-                        Transform::Normal,
-                        clear,
-                    ) {
-                        Ok(pixels) => glide_shell::image::Image::from_bgra(
-                            output_mode.0.max(0) as u32,
-                            output_mode.1.max(0) as u32,
-                            pixels,
-                        ),
-                        Err(err) => {
-                            tracing::error!(?err, "failed to capture screen share frame without hidden windows");
-                            None
-                        }
-                    }
+                    capture.changed_image(gles_renderer, &frame, output_mode, fractional, OPAQUE_BLACK)
                 }
                 crate::screen_share::ShareTarget::MultiWindow { ref windows, .. } => {
                     let is_locked = |w: &GlideWindow| {
@@ -2851,35 +2972,27 @@ impl GlideState {
                     };
                     let limit = (output_mode.0.max(0) as u32 * 2, output_mode.1.max(0) as u32 * 2);
                     let canvas = |sizes: &[(u32, u32)]| crate::screen_share::multi_window_canvas(sizes, limit);
-                    capture_multi_window(gles_renderer, windows, is_locked, canvas, scale, fractional)
+                    capture_multi_window(gles_renderer, &mut capture, windows, is_locked, canvas, scale, fractional)
                 }
                 crate::screen_share::ShareTarget::Screen { .. } => {
-                    let upright = output_mode;
-                    let elems = if cursor { &elements[..] } else { &elements[cursor_count..] };
-                    match super::screenshot::capture_frame(gles_renderer, elems, upright, fractional, Transform::Normal)
-                    {
-                        Ok(pixels) => glide_shell::image::Image::from_bgra(
-                            upright.0.max(0) as u32,
-                            upright.1.max(0) as u32,
-                            pixels,
-                        ),
-                        Err(err) => {
-                            tracing::error!(?err, "failed to capture screen share frame for screen");
-                            None
-                        }
-                    }
+                    let shown = &elements[if cursor { 0 } else { cursor_count }..];
+                    capture.changed_image(gles_renderer, shown, output_mode, fractional, OPAQUE_BLACK)
                 }
             };
-            if let Some(image) = captured_image
-                && let Some(stream) = self.session.screen_shares.get_mut(idx)
-            {
-                stream.deliver(image, now, self.session.share_report.as_ref());
+            if let Some(stream) = self.session.screen_shares.get_mut(idx) {
+                stream.capture = capture;
+                if let Some(image) = captured_image {
+                    stream.deliver(image, now, self.session.share_report.as_ref());
+                }
             }
         }
 
+        for cursor in [true, false] {
+            self.screencopy.find_changes(&output, cursor, &elements[if cursor { 0 } else { cursor_count }..]);
+        }
         let mut capture_for = |cursor: bool| {
             let shown = &elements[if cursor { 0 } else { cursor_count }..];
-            self.screencopy.has_pending_for(&output, cursor).then(|| match capture_frame(gles_renderer, shown) {
+            self.screencopy.has_due_for(&output, cursor).then(|| match capture_frame(gles_renderer, shown) {
                 Ok(pixels) => Some(pixels),
                 Err(err) => {
                     tracing::error!(?err, "screen capture failed");
@@ -2890,20 +3003,11 @@ impl GlideState {
         let captured = capture_for(true);
         let captured_bare = capture_for(false);
 
-        if self.session.cast.frame_due(&output) {
-            let shared = captured.as_ref().and_then(Option::as_ref).filter(|_| transform == Transform::Normal);
-            match shared.cloned() {
-                Some(pixels) => self.session.cast.push_frame(pixels),
-                None => match super::screenshot::capture_frame(
-                    gles_renderer,
-                    &elements,
-                    output_mode,
-                    fractional,
-                    Transform::Normal,
-                ) {
-                    Ok(pixels) => self.session.cast.push_frame(pixels),
-                    Err(err) => tracing::warn!(?err, "could not capture a mirrored frame"),
-                },
+        if let Some(mut capture) = self.session.cast.begin_frame(&output) {
+            let format = Fourcc::Argb8888;
+            match capture.changed_pixels(gles_renderer, &elements, output_mode, fractional, OPAQUE_BLACK, format) {
+                Ok(pixels) => self.session.cast.push_frame(pixels, capture),
+                Err(err) => tracing::warn!(?err, "could not capture a mirrored frame"),
             }
         }
         elements.drain(cursor_count..cursor_count + masks.len());
@@ -2928,18 +3032,21 @@ impl GlideState {
         let built = std::time::Instant::now();
         let render_result = surface.drm_output.render_frame(gles_renderer, &elements, clear_color, frame_flags());
 
+        let states = render_result.as_ref().map(|res| states_by_surface(&res.states)).ok();
+        if let Some(states) = &states {
+            note_primary_outputs(&self.space, &output, states);
+        }
         let outcome = match render_result {
-            Ok(res) if res.is_empty => FrameOutcome::NoDamage(res.states),
+            Ok(res) if res.is_empty => FrameOutcome::NoDamage,
             Ok(res) => {
                 if res.needs_sync()
                     && let PrimaryPlaneElement::Swapchain(ref element) = res.primary_element
                 {
                     wait_for_sync(&element.sync, &output.name());
                 }
-                let feedback = take_presentation_feedback(&output, &self.space, &res.states);
-                let states = res.states;
+                let feedback = states.map(|states| take_presentation_feedback(&output, &self.space, &states));
                 drop(res.primary_element);
-                match surface.drm_output.queue_frame(Some(feedback)) {
+                match surface.drm_output.queue_frame(feedback) {
                     Ok(()) => {
                         static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
                         FIRST_FRAME.call_once(|| {
@@ -2951,7 +3058,7 @@ impl GlideState {
                         if let Some(stats) = surface.stats.as_mut() {
                             stats.queued(source);
                         }
-                        FrameOutcome::Queued(states)
+                        FrameOutcome::Queued
                     }
                     Err(err) => {
                         let exhausted = matches!(err, FrameError::NoFreeSlotsError);
@@ -2982,20 +3089,21 @@ impl GlideState {
                 FrameOutcome::Failed
             }
         };
-        if matches!(outcome, FrameOutcome::Queued(_) | FrameOutcome::NoDamage(_)) {
+        surface.debt.finished(outcome);
+        if outcome != FrameOutcome::Failed {
             surface.render_errors.clear();
         }
 
         if let Some(stats) = surface.stats.as_mut() {
             let now = std::time::Instant::now();
-            if matches!(outcome, FrameOutcome::NoDamage(_)) {
+            if outcome == FrameOutcome::NoDamage {
                 stats.no_damage();
             }
             stats.rendered(source, late, built - started, now - built, now);
             stats.report(&output.name(), now);
         }
 
-        if let FrameOutcome::Queued(_) = outcome
+        if outcome == FrameOutcome::Queued
             && let Some(lock) = self.session_lock.as_mut()
         {
             lock.frame_queued(&output);
@@ -3007,32 +3115,12 @@ impl GlideState {
             self.serve_screencopy(&output, (pixels.0.as_deref(), pixels.1.as_deref()), panel_mode.into(), presented);
         }
 
-        self.finish_frame(&outcome, crtc, &output);
+        self.finish_frame(outcome, crtc, &output);
     }
 
-    fn finish_frame(&mut self, outcome: &FrameOutcome, crtc: crtc::Handle, output: &Output) {
-        let states = match outcome {
-            FrameOutcome::Queued(states) | FrameOutcome::NoDamage(states) => Some(states),
-            FrameOutcome::Failed => None,
-        };
-
-        if let Some(states) = states {
-            self.space.elements().for_each(|window| {
-                window.with_surfaces(|s, surface_states| {
-                    update_surface_primary_scanout_output(
-                        s,
-                        output,
-                        surface_states,
-                        None,
-                        states,
-                        default_primary_scanout_output_compare,
-                    );
-                });
-            });
-        }
-
+    fn finish_frame(&mut self, outcome: FrameOutcome, crtc: crtc::Handle, output: &Output) {
         match outcome {
-            FrameOutcome::Queued(_) => {
+            FrameOutcome::Queued => {
                 if let Some(token) = self
                     .backend_data
                     .device
@@ -3044,7 +3132,7 @@ impl GlideState {
                 }
                 self.send_frame_callbacks(output);
             }
-            FrameOutcome::NoDamage(_) => self.defer_frame_callbacks(crtc),
+            FrameOutcome::NoDamage => self.defer_frame_callbacks(crtc),
             FrameOutcome::Failed => self.schedule_repaint(crtc),
         }
     }
@@ -3055,8 +3143,14 @@ impl GlideState {
         let now = self.start_time.elapsed();
         let throttle = Some(Duration::ZERO);
         let windows = self.space.elements_for_output(output).filter(|_| self.session_lock.is_none());
+        let seen_apart = self.session.share_picker.is_some()
+            || self.session.recording.is_some()
+            || !self.session.screen_shares.is_empty();
         windows.for_each(|window| {
-            window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+            let seen =
+                seen_apart || has_primary_output(window, output) || self.space.outputs_for_element(window).len() > 1;
+            let throttle = if seen { throttle } else { Some(HIDDEN_FRAME_THROTTLE) };
+            window.send_frame(output, now, throttle, |_, _| seen.then(|| output.clone()));
         });
         let overview_here = self
             .overview
@@ -3094,20 +3188,27 @@ impl GlideState {
         if self.outputs_blanked {
             return;
         }
-        let Some(device) = self.backend_data.device.as_ref() else {
+        let Some(device) = self.backend_data.device.as_mut() else {
             return;
         };
         let now = std::time::Instant::now();
         let pending: Vec<crtc::Handle> = device
             .surfaces
-            .iter()
-            .filter(|(_, surface)| {
+            .iter_mut()
+            .filter_map(|(&crtc, surface)| {
+                surface.debt.settle = true;
                 let flipping = surface.flip_stall.is_blocking_redraw(now);
-                surface.pending_repaint.is_none() && !surface.redraw_queued && !flipping
+                surface.debt.owed |= flipping;
+                (surface.pending_repaint.is_none() && !surface.redraw_queued && !flipping).then_some(crtc)
             })
-            .map(|(&crtc, _)| crtc)
             .collect();
         for crtc in pending {
+            self.schedule_repaint(crtc);
+        }
+    }
+
+    pub fn redraw_at_next_vblank(&mut self, output: &Output) {
+        if let Some(crtc) = self.crtc_for_output(output) {
             self.schedule_repaint(crtc);
         }
     }
@@ -3244,6 +3345,43 @@ impl DmabufHandler for GlideState {
 #[cfg(test)]
 mod scanout_tests {
     use super::*;
+
+    #[test]
+    fn a_shell_frame_is_followed_by_one_more_and_a_window_frame_is_not() {
+        let mut debt = RedrawDebt { owed: false, settle: true };
+        debt.finished(FrameOutcome::Failed);
+        assert!(debt.settle && !debt.owed, "a failed frame is tried again by its own timer");
+        debt.finished(FrameOutcome::Queued);
+        assert!(debt.owed && !debt.settle);
+        debt.owed = false;
+        debt.finished(FrameOutcome::Queued);
+        assert!(!debt.owed, "the follow-up and a frame of a window owe nothing");
+        debt.settle = true;
+        debt.finished(FrameOutcome::NoDamage);
+        assert!(!debt.owed && !debt.settle, "nothing changed, so nothing is left to settle");
+    }
+
+    #[test]
+    fn a_surface_drawn_in_several_parts_counts_once_and_is_seen_if_any_part_is() {
+        let state = |visible_area, presentation_state| RenderElementState {
+            visible_area,
+            presentation_state,
+            needs_capture: false,
+        };
+        let rendering = RenderElementPresentationState::Rendering { reason: None };
+        let (seen, covered) = (Id::new(), Id::new());
+        let states = RenderElementStates {
+            states: HashMap::from([
+                (seen.namespaced(1), state(0, RenderElementPresentationState::Skipped)),
+                (seen.namespaced(2), state(400, rendering)),
+                (seen.namespaced(3), state(100, rendering)),
+                (covered.namespaced(1), state(0, RenderElementPresentationState::Skipped)),
+            ]),
+        };
+        let merged = states_by_surface(&states);
+        assert_eq!(merged.element_render_state(seen.clone()).map(|state| state.visible_area), Some(400));
+        assert!(merged.element_was_presented(seen) && !merged.element_was_presented(covered));
+    }
 
     #[test]
     fn overlay_planes_stay_off_unless_asked_for() {
@@ -3411,5 +3549,17 @@ mod tests {
             FlipGuardAction::TimedOut { consecutive: 1, waited: FLIP_WAIT },
             "a real vblank must clear prior timeout streak"
         );
+    }
+
+    #[test]
+    fn the_blurred_wallpaper_is_kept_small_and_keeps_its_colours() {
+        let (width, height) = (6, 5);
+        let pixels: Vec<u8> =
+            (0..width * height).flat_map(|at| [if at % 6 < 4 { 40 } else { 200 }, 0, 0, 255]).collect();
+        let small = shrunk(&pixels, width);
+        assert_eq!(blurred_size((6, 5)), (2, 2));
+        assert_eq!(small, [40, 0, 0, 255, 200, 0, 0, 255].repeat(2));
+        assert_eq!(blurred_size((2560, 1600)), (640, 400));
+        assert!(shrunk(&[], 0).is_empty());
     }
 }

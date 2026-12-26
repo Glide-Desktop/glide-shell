@@ -15,6 +15,7 @@ const BAR_HEIGHT: i32 = 6;
 const TRAVEL: f64 = 6.0;
 const HOLD: Duration = Duration::from_millis(1500);
 const EXPECT: Duration = Duration::from_secs(2);
+pub(crate) const SETTLE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -80,6 +81,14 @@ pub(crate) struct Envelope {
 }
 
 impl Envelope {
+    pub fn holds_until(self) -> Instant {
+        self.updated + glide_theme::motion::t1() + HOLD
+    }
+
+    pub fn is_moving(self, now: Instant) -> bool {
+        now < self.updated + glide_theme::motion::t2() + SETTLE || now >= self.holds_until()
+    }
+
     pub fn alpha(self, now: Instant) -> f32 {
         let (rise, fall) = (glide_theme::motion::t1(), glide_theme::motion::t2());
         let entering = now.saturating_duration_since(self.since);
@@ -220,7 +229,12 @@ impl Osd {
             self.shown = None;
             return true;
         }
-        self.shown.is_some() || layout
+        self.shown.is_some_and(|shown| shown.envelope().is_moving(now)) || layout
+    }
+
+    #[must_use]
+    pub fn wakes(&self) -> [Option<Instant>; 2] {
+        [self.shown.map(|shown| shown.envelope().holds_until()), self.layout.next_wake()]
     }
 
     #[must_use]
@@ -334,6 +348,9 @@ mod tests {
             assert!(osd.alpha(now + glide_theme::motion::t1().mul_f64(0.4)) >= 0.99);
         }
         assert!(osd.alpha(now + glide_theme::motion::t1() + HOLD / 2) >= 0.99);
+        assert!(osd.tick(now));
+        assert!(!osd.tick(now + glide_theme::motion::t1() + HOLD / 2), "a still indicator pumps no frames");
+        assert_eq!(osd.wakes()[0].map(|at| osd.tick(at)), Some(true), "a timer starts the fade");
         let gone = now + glide_theme::motion::t1() + HOLD + glide_theme::motion::t2() + Duration::from_millis(10);
         assert!(osd.alpha(gone) <= 0.0);
         assert!(osd.tick(gone), "one last frame to clear it");

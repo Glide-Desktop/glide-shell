@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use smithay::{
+    backend::renderer::{damage::OutputDamageTracker, element::Element},
     output::Output,
     reexports::{
         wayland_protocols_wlr::screencopy::v1::server::{
@@ -9,6 +10,7 @@ use smithay::{
         },
         wayland_server::{
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+            backend::ClientId,
             protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_shm},
         },
     },
@@ -27,7 +29,20 @@ pub struct PendingCapture {
     pub region: Rectangle<i32, Physical>,
     pub with_damage: bool,
     pub cursor: bool,
+    client: ClientId,
+    pid: Option<i32>,
+    due: bool,
 }
+
+#[derive(Debug)]
+struct Seen {
+    client: ClientId,
+    output: Output,
+    cursor: bool,
+    tracker: OutputDamageTracker,
+}
+
+const SEEN_LIMIT: usize = 16;
 
 #[derive(Debug)]
 pub struct FrameState {
@@ -51,6 +66,7 @@ impl FrameState {
 #[derive(Debug)]
 pub struct ScreencopyState {
     pending: Vec<PendingCapture>,
+    seen: Vec<Seen>,
     recent: Vec<(i32, std::time::Instant)>,
     names: std::collections::HashMap<i32, String>,
 }
@@ -82,7 +98,7 @@ impl ScreencopyState {
         D: GlobalDispatch<ZwlrScreencopyManagerV1, std::sync::Arc<crate::privilege::Gate>> + 'static,
     {
         display.create_global::<D, ZwlrScreencopyManagerV1, _>(VERSION, gate);
-        Self { pending: Vec::new(), recent: Vec::new(), names: std::collections::HashMap::new() }
+        Self { pending: Vec::new(), seen: Vec::new(), recent: Vec::new(), names: std::collections::HashMap::new() }
     }
 
     fn record_copy(&mut self, pid: i32, now: std::time::Instant) {
@@ -95,8 +111,13 @@ impl ScreencopyState {
 
     pub fn recording_clients(&mut self, now: std::time::Instant) -> Vec<String> {
         self.recent.retain(|(_, at)| now.saturating_duration_since(*at) <= RECORDING_WINDOW);
-        let active = recording_pids(&self.recent, now);
-        self.names.retain(|pid, _| self.recent.iter().any(|(p, _)| p == pid));
+        let mut active = recording_pids(&self.recent, now);
+        let waiting = self
+            .pending
+            .iter()
+            .filter(|pending| pending.with_damage && self.seen.iter().any(|seen| seen.client == pending.client));
+        active.extend(waiting.filter_map(|pending| pending.pid));
+        self.names.retain(|pid, _| active.contains(pid) || self.recent.iter().any(|(p, _)| p == pid));
         let mut names: Vec<String> =
             active.iter().map(|pid| self.names.get(pid).cloned().unwrap_or_default()).collect();
         names.sort();
@@ -104,26 +125,39 @@ impl ScreencopyState {
         names
     }
 
-    pub fn take_for(&mut self, output: &Output) -> Vec<PendingCapture> {
-        let mut taken = Vec::new();
-        let mut index = 0;
-        while index < self.pending.len() {
-            if &self.pending[index].output == output {
-                taken.push(self.pending.remove(index));
-            } else {
-                index += 1;
-            }
+    pub fn take_due_for(&mut self, output: &Output) -> Vec<PendingCapture> {
+        self.pending.extract_if(.., |pending| pending.due && &pending.output == output).collect()
+    }
+
+    pub fn find_changes<E: Element>(&mut self, output: &Output, cursor: bool, elements: &[E]) {
+        let Self { pending, seen, .. } = self;
+        for pending in pending.iter_mut().filter(|pending| &pending.output == output && pending.cursor == cursor) {
+            pending.due = !pending.with_damage || {
+                let known = seen
+                    .iter()
+                    .position(|seen| seen.client == pending.client && &seen.output == output && seen.cursor == cursor);
+                let index = known.unwrap_or_else(|| {
+                    if seen.len() >= SEEN_LIMIT {
+                        seen.remove(0);
+                    }
+                    let tracker = OutputDamageTracker::from_output(output);
+                    seen.push(Seen { client: pending.client.clone(), output: output.clone(), cursor, tracker });
+                    seen.len() - 1
+                });
+                let changed = seen[index].tracker.damage_output(usize::from(known.is_some()), elements);
+                known.is_none() || changed.map_or(true, |(damage, _)| damage.is_some())
+            };
         }
-        taken
     }
 
     #[must_use]
-    pub fn has_pending_for(&self, output: &Output, cursor: bool) -> bool {
-        self.pending.iter().any(|pending| &pending.output == output && pending.cursor == cursor)
+    pub fn has_due_for(&self, output: &Output, cursor: bool) -> bool {
+        self.pending.iter().any(|pending| pending.due && &pending.output == output && pending.cursor == cursor)
     }
 
     pub fn fail_for(&mut self, output: &Output) {
-        for capture in self.take_for(output) {
+        self.seen.retain(|seen| &seen.output != output);
+        for capture in self.pending.extract_if(.., |pending| &pending.output == output) {
             capture.frame.failed();
         }
     }
@@ -240,19 +274,23 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for GlideState {
             return;
         }
 
+        let pid = client.get_credentials(dh).ok().map(|credentials| credentials.pid);
         state.screencopy.pending.push(PendingCapture {
             frame: frame.clone(),
             buffer,
-            output,
+            output: output.clone(),
             region: data.region,
             with_damage,
             cursor: data.cursor,
+            client: client.id(),
+            pid,
+            due: false,
         });
-        if let Ok(credentials) = client.get_credentials(dh) {
-            state.screencopy.record_copy(credentials.pid, std::time::Instant::now());
+        if let Some(pid) = pid {
+            state.screencopy.record_copy(pid, std::time::Instant::now());
             state.sync_screen_capture();
         }
-        state.queue_redraw();
+        state.redraw_at_next_vblank(&output);
     }
 
     fn destroyed(
@@ -304,7 +342,7 @@ impl GlideState {
         &mut self, output: &Output, (with_cursor, without): (Option<&[u8]>, Option<&[u8]>),
         size: smithay::utils::Size<i32, Physical>, presented: Duration,
     ) {
-        let captures = self.screencopy.take_for(output);
+        let captures = self.screencopy.take_due_for(output);
         if captures.is_empty() {
             return;
         }

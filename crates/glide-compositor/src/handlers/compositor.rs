@@ -121,12 +121,37 @@ impl CompositorHandler for GlideState {
     }
 }
 
-#[must_use]
-fn only_outputs_showing<T>(
-    before: Option<Rectangle<i32, Logical>>, after: Option<Rectangle<i32, Logical>>, shown_elsewhere: bool,
-    outputs: Vec<T>,
-) -> Option<Vec<T>> {
-    (before.is_some() && before == after && !shown_elsewhere && !outputs.is_empty()).then_some(outputs)
+#[derive(Debug, PartialEq, Eq)]
+enum RedrawScope<T> {
+    Everything,
+    Only(Vec<T>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Commit {
+    before: Option<Rectangle<i32, Logical>>,
+    after: Option<Rectangle<i32, Logical>>,
+    window: bool,
+    desktop_hidden: bool,
+    shown_elsewhere: bool,
+}
+
+fn redraw_scope<T>(commit: Commit, outputs: Vec<T>, viewers: Vec<T>) -> RedrawScope<T> {
+    let Commit { before, after, window, desktop_hidden, shown_elsewhere } = commit;
+    if !window {
+        return RedrawScope::Everything;
+    }
+    if desktop_hidden {
+        return RedrawScope::Only(viewers);
+    }
+    match (before, after) {
+        _ if shown_elsewhere => RedrawScope::Everything,
+        (None, None) => RedrawScope::Only(viewers),
+        (Some(before), Some(after)) if before == after && !outputs.is_empty() => {
+            RedrawScope::Only(outputs.into_iter().chain(viewers).collect())
+        }
+        _ => RedrawScope::Everything,
+    }
 }
 
 impl GlideState {
@@ -135,16 +160,22 @@ impl GlideState {
     }
 
     fn redraw_after_commit(&mut self, root: &WlSurface, bounds_before: Option<Rectangle<i32, Logical>>) {
-        let shown_elsewhere = self.overview.is_some()
-            || self.session_lock.is_some()
-            || self.dock.preview_index().is_some()
-            || self.session.share_picker.is_some()
-            || !self.session.screen_shares.is_empty();
+        let commit = Commit {
+            before: bounds_before,
+            after: self.window_bounds(root),
+            window: self.window_id_for_surface(root).is_some(),
+            desktop_hidden: self.desktop_hidden(),
+            shown_elsewhere: self.overview.is_some()
+                || self.dock.preview_index().is_some()
+                || self.session.share_picker.is_some(),
+        };
         let outputs =
             self.mapped_window(root).map(|window| self.space.outputs_for_element(&window)).unwrap_or_default();
-        match only_outputs_showing(bounds_before, self.window_bounds(root), shown_elsewhere, outputs) {
-            Some(outputs) => outputs.iter().for_each(|output| self.queue_redraw_output(output)),
-            None => self.queue_redraw(),
+        let recorded = self.session.recording.iter().map(|recording| recording.output().clone());
+        let shared = self.session.screen_shares.iter().map(|stream| stream.output().clone());
+        match redraw_scope(commit, outputs, recorded.chain(shared).collect()) {
+            RedrawScope::Only(outputs) => outputs.iter().for_each(|output| self.queue_content_redraw(output)),
+            RedrawScope::Everything => self.queue_redraw(),
         }
     }
 
@@ -264,17 +295,31 @@ impl ShmHandler for GlideState {
 
 #[cfg(test)]
 mod tests {
-    use super::only_outputs_showing;
+    use super::{Commit, RedrawScope, redraw_scope};
     use smithay::utils::Rectangle;
 
     #[test]
-    fn only_a_settled_window_redraws_just_its_own_monitors() {
+    fn a_window_commit_redraws_only_the_monitors_that_can_show_it() {
         let at = |x: i32| Some(Rectangle::new((x, 0).into(), (100, 100).into()));
-        assert_eq!(only_outputs_showing(at(0), at(0), false, vec!["left"]), Some(vec!["left"]));
-        assert_eq!(only_outputs_showing(at(0), at(50), false, vec!["left"]), None, "it moved or changed size");
-        assert_eq!(only_outputs_showing(None, at(0), false, vec!["left"]), None, "it has just appeared");
-        assert_eq!(only_outputs_showing(None, None, false, vec!["left"]), None, "not a mapped window");
-        assert_eq!(only_outputs_showing(at(0), at(0), true, vec!["left"]), None, "a preview shows it elsewhere");
-        assert_eq!(only_outputs_showing::<&str>(at(0), at(0), false, Vec::new()), None, "no monitor is known");
+        let settled =
+            Commit { before: at(0), after: at(0), window: true, desktop_hidden: false, shown_elsewhere: false };
+        let scope = |commit| redraw_scope(commit, vec!["left"], vec!["shared"]);
+        assert_eq!(scope(settled), RedrawScope::Only(vec!["left", "shared"]));
+        assert_eq!(scope(Commit { after: at(50), ..settled }), RedrawScope::Everything, "it moved or changed size");
+        assert_eq!(scope(Commit { before: None, ..settled }), RedrawScope::Everything, "it has just appeared");
+        assert_eq!(scope(Commit { after: None, ..settled }), RedrawScope::Everything, "it has just gone");
+        assert_eq!(scope(Commit { shown_elsewhere: true, ..settled }), RedrawScope::Everything, "a preview shows it");
+        assert_eq!(scope(Commit { window: false, ..settled }), RedrawScope::Everything, "a popup, cursor or lock");
+        assert_eq!(redraw_scope(settled, Vec::<&str>::new(), Vec::new()), RedrawScope::Everything, "no known monitor");
+        let away = Commit { before: None, after: None, ..settled };
+        assert_eq!(
+            redraw_scope(away, Vec::<&str>::new(), Vec::new()),
+            RedrawScope::Only(Vec::new()),
+            "not on a screen"
+        );
+        assert_eq!(scope(Commit { shown_elsewhere: true, ..away }), RedrawScope::Everything, "the overview shows it");
+        let locked = Commit { desktop_hidden: true, ..settled };
+        assert_eq!(scope(locked), RedrawScope::Only(vec!["shared"]), "only a share sees behind the lock screen");
+        assert_eq!(scope(Commit { window: false, ..locked }), RedrawScope::Everything, "the lock screen itself");
     }
 }

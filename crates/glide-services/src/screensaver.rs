@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -12,8 +12,11 @@ use zbus::{fdo::RequestNameReply, message::Header, names::BusName};
 
 pub const BUS_NAME: &str = "org.freedesktop.ScreenSaver";
 const PATHS: [&str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenSaver"];
-const OWNER_CHANGES: &str =
-    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+const BUS: &str = "org.freedesktop.DBus";
+
+fn owner_changes(name: &str) -> String {
+    format!("type='signal',sender='{BUS}',interface='{BUS}',member='NameOwnerChanged',arg0='{name}'")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
@@ -66,6 +69,10 @@ impl Cookies {
         self.held.len() != before
     }
 
+    fn owners(&self) -> HashSet<String> {
+        self.held.values().map(|(owner, _)| owner.clone()).collect()
+    }
+
     fn any(&self) -> bool {
         !self.held.is_empty()
     }
@@ -83,6 +90,13 @@ struct Shared {
     cookies: Mutex<Cookies>,
     active: AtomicBool,
     sink: Box<dyn Fn(Event) + Send + Sync>,
+    changes: mpsc::Sender<Change>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Active(bool),
+    Holders,
 }
 
 impl Shared {
@@ -92,6 +106,7 @@ impl Shared {
         let result = edit(&mut cookies);
         let after = cookies.any();
         drop(cookies);
+        let _ = self.changes.send(Change::Holders);
         if before != after {
             (self.sink)(Event::Inhibited(after));
         }
@@ -165,7 +180,6 @@ impl ScreenSaver {
 
 pub struct Handle {
     active: bool,
-    changes: mpsc::Sender<bool>,
     shared: Arc<Shared>,
 }
 
@@ -181,7 +195,9 @@ impl Handle {
     }
 
     pub fn set_active(&mut self, active: bool) {
-        if std::mem::replace(&mut self.active, active) != active && self.changes.send(active).is_err() {
+        if std::mem::replace(&mut self.active, active) != active
+            && self.shared.changes.send(Change::Active(active)).is_err()
+        {
             tracing::debug!(active, "the screen saver service is gone; its state was not announced");
         }
     }
@@ -208,8 +224,46 @@ fn took_over(message: &zbus::Message, own: Option<&str>) -> bool {
     owner_change(message).is_some_and(|(name, new_owner)| name == BUS_NAME && Some(new_owner.as_str()) == own)
 }
 
-fn announce(connection: &Connection, shared: &Shared, changes: mpsc::Receiver<bool>) {
-    for active in changes {
+fn bus_call<B: serde::Serialize + zbus::DynamicType>(
+    connection: &Connection, method: &str, body: &B,
+) -> zbus::Result<zbus::Message> {
+    connection.call_method(Some(BUS), "/org/freedesktop/DBus", Some(BUS), method, body)
+}
+
+fn follow_holders(connection: &Connection, shared: &Shared, followed: &mut HashSet<String>) {
+    let holders = shared.cookies.lock().unwrap_or_else(PoisonError::into_inner).owners();
+    followed.retain(|owner| {
+        let holds = holders.contains(owner);
+        if !holds && let Err(err) = bus_call(connection, "RemoveMatch", &(owner_changes(owner),)) {
+            tracing::debug!(?err, owner, "still told about an app that holds no cookie");
+        }
+        holds
+    });
+    for owner in holders {
+        if followed.contains(&owner) {
+            continue;
+        }
+        if let Err(err) = bus_call(connection, "AddMatch", &(owner_changes(&owner),)) {
+            tracing::warn!(?err, owner, "cannot follow an app that keeps the screen on");
+            continue;
+        }
+        let present = bus_call(connection, "NameHasOwner", &(owner.as_str(),))
+            .and_then(|reply| reply.body().deserialize::<bool>())
+            .unwrap_or(true);
+        if !present && shared.edit(|cookies| cookies.forget(&owner)) {
+            tracing::info!(owner, "an app holding the screen on was already gone");
+        }
+        followed.insert(owner);
+    }
+}
+
+fn announce(connection: &Connection, shared: &Shared, changes: mpsc::Receiver<Change>) {
+    let mut followed = HashSet::new();
+    for change in changes {
+        let Change::Active(active) = change else {
+            follow_holders(connection, shared, &mut followed);
+            continue;
+        };
         shared.active.store(active, Ordering::Relaxed);
         for path in PATHS {
             if let Err(err) = connection.emit_signal(None::<BusName<'_>>, path, BUS_NAME, "ActiveChanged", &(active,)) {
@@ -224,12 +278,13 @@ pub fn start(sink: impl Fn(Event) + Send + Sync + 'static) -> anyhow::Result<Han
 }
 
 fn serve(mut builder: Builder<'_>, sink: Box<dyn Fn(Event) + Send + Sync>) -> anyhow::Result<Handle> {
-    let shared = Arc::new(Shared { cookies: Mutex::default(), active: AtomicBool::new(false), sink });
+    let (changes, receiver) = mpsc::channel();
+    let shared = Arc::new(Shared { cookies: Mutex::default(), active: AtomicBool::new(false), sink, changes });
     for path in PATHS {
         builder = builder.serve_at(path, ScreenSaver(shared.clone()))?;
     }
     let connection = builder.build()?;
-    DBusProxy::new(&connection)?.add_match_rule(zbus::MatchRule::try_from(OWNER_CHANGES)?)?;
+    DBusProxy::new(&connection)?.add_match_rule(zbus::MatchRule::try_from(owner_changes(BUS_NAME).as_str())?)?;
     let watcher = (connection.clone(), shared.clone());
     let messages = MessageIterator::from(&watcher.0);
     let mut queued = match connection.request_name_with_flags(BUS_NAME, zbus::fdo::RequestNameFlags::empty())? {
@@ -259,12 +314,11 @@ fn serve(mut builder: Builder<'_>, sink: Box<dyn Fn(Event) + Send + Sync>) -> an
         }
     })?;
 
-    let (changes, receiver) = mpsc::channel();
     let announcer = shared.clone();
     std::thread::Builder::new()
         .name("glide-screensaver-state".into())
         .spawn(move || announce(&connection, &announcer, receiver))?;
-    Ok(Handle { active: false, changes, shared })
+    Ok(Handle { active: false, shared })
 }
 
 #[cfg(test)]
@@ -347,6 +401,11 @@ mod tests {
         assert_eq!(next(), Event::Inhibited(true));
         assert!(handle.inhibited(), "the handle reads the cookies themselves");
 
+        let bystander = daemon.client();
+        call(&bystander, PATHS[0], "Inhibit", &("bystander", "hold"));
+        drop(bystander);
+        wait_until("a client that leaves at once to be forgotten", || handle.apps() == ["player"]);
+
         let second = serve(daemon.builder(), Box::new(|_| {}));
         assert!(second.is_ok(), "a second owner waits in the queue instead of failing");
         let owner = DBusProxy::new(&player)
@@ -428,6 +487,7 @@ mod tests {
             sink: Box::new(move |event| {
                 let _ = sender.lock().unwrap_or_else(PoisonError::into_inner).send(event);
             }),
+            changes: mpsc::channel().0,
         };
         let first = shared.edit(|cookies| cookies.take("a"));
         let second = shared.edit(|cookies| cookies.take("b"));
@@ -439,13 +499,17 @@ mod tests {
     #[test]
     fn the_handle_announces_each_state_change_once() {
         let (changes, announced) = mpsc::channel();
-        let shared =
-            Arc::new(Shared { cookies: Mutex::default(), active: AtomicBool::new(false), sink: Box::new(|_| {}) });
-        let mut handle = Handle { active: false, changes, shared };
+        let shared = Arc::new(Shared {
+            cookies: Mutex::default(),
+            active: AtomicBool::new(false),
+            sink: Box::new(|_| {}),
+            changes,
+        });
+        let mut handle = Handle { active: false, shared };
         for active in [false, true, true, false] {
             handle.set_active(active);
         }
-        assert_eq!(announced.try_iter().collect::<Vec<_>>(), [true, false]);
+        assert_eq!(announced.try_iter().collect::<Vec<_>>(), [Change::Active(true), Change::Active(false)]);
         assert!(!handle.inhibited());
         handle.shared.edit(|cookies| cookies.take("a"));
         assert!(handle.inhibited());

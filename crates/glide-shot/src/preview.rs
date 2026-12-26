@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement};
 use smithay::utils::{Logical, Point, Rectangle, Size};
-use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, PixmapRef, Transform as Affine};
+use tiny_skia::{
+    FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, PixmapRef, Transform as Affine,
+};
 
 use super::compose::Image;
 use super::model::{Area, Pos};
@@ -338,7 +340,7 @@ impl PreviewCache {
     pub fn next_wake(&self, preview: &Preview) -> Option<Instant> {
         let tip_wake = self.hover_since.and_then(|since| {
             let due = since + glide_theme::component::TOOLTIP_DELAY;
-            (due > glide_ui::clock::now() && self.hover.target().is_some()).then_some(due)
+            (due > glide_ui::clock::now()).then_some(due)
         });
         match (tip_wake, preview.next_wake()) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -524,10 +526,11 @@ fn draw_preview_card(preview: &Preview, palette: &Palette, painter: &Painter, sc
             draw_play_triangle(&mut pixmap, triangle_at, s, palette.inverse_fg);
         }
 
-        let folder_glyph_at = (f_x as f32 + (f_w as f32 - 16.0) / 2.0, b_y as f32 + (BTN_H as f32 - 16.0) / 2.0, 16.0);
+        let folder_glyph_at =
+            ((f_x as f32 + (f_w as f32 - 16.0) / 2.0) * s, (b_y as f32 + (BTN_H as f32 - 16.0) / 2.0) * s, 16.0 * s);
         render::draw_glyph(&mut pixmap, Glyph::Save, folder_glyph_at, f_ink, f_fill);
 
-        let close_glyph_at = (close_x as f32 + 3.0, close_y as f32 + 3.0, 14.0);
+        let close_glyph_at = ((close_x as f32 + 3.0) * s, (close_y as f32 + 3.0) * s, 14.0 * s);
         render::draw_glyph(&mut pixmap, Glyph::Close, close_glyph_at, c_ink, c_fill);
     }
 
@@ -544,9 +547,15 @@ fn draw_thumbnail_into(pixmap: &mut PixmapMut<'_>, image: &Image, (dx, dy, dw, d
     let sx = dw / image.width as f32;
     let sy = dh / image.height as f32;
     let scale = sx.max(sy);
-    let offset_x = dx + (dw - image.width as f32 * scale) / 2.0;
-    let offset_y = dy + (dh - image.height as f32 * scale) / 2.0;
-    let transform = Affine::from_scale(scale, scale).post_translate(offset_x, offset_y);
+    let offset_x = (dw - image.width as f32 * scale) / 2.0;
+    let offset_y = (dh - image.height as f32 * scale) / 2.0;
+    let Some(mut small) = Pixmap::new(dw as u32, dh as u32) else { return };
+    let scaled = Affine::from_scale(scale, scale).post_translate(offset_x, offset_y);
+    let quality = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    small.draw_pixmap(0, 0, src_ref, &quality, scaled, None);
+    for pixel in small.data_mut().chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
 
     let mut clip_path = PathBuilder::new();
     clip_path.move_to(dx + radius, dy);
@@ -565,11 +574,11 @@ fn draw_thumbnail_into(pixmap: &mut PixmapMut<'_>, image: &Image, (dx, dy, dw, d
     let paint = Paint {
         anti_alias: true,
         shader: tiny_skia::Pattern::new(
-            src_ref,
+            small.as_ref(),
             tiny_skia::SpreadMode::Pad,
-            tiny_skia::FilterQuality::Bilinear,
+            FilterQuality::Nearest,
             1.0,
-            transform,
+            Affine::from_translate(dx, dy),
         ),
         ..Default::default()
     };
@@ -640,6 +649,24 @@ mod tests {
             chunk[3] = 255;
         }
         Arc::new(Image { width: w as u32, height: h as u32, data })
+    }
+
+    #[test]
+    fn the_thumbnail_keeps_its_colours_in_the_bgra_card() {
+        let red = Image { width: 40, height: 30, data: [255, 0, 0, 255].repeat(40 * 30) };
+        let mut card = Pixmap::new(60, 40).unwrap();
+        draw_thumbnail_into(&mut card.as_mut(), &red, (10.0, 5.0, 40.0, 30.0), 4.0);
+        let pixel = card.pixel(30, 20).unwrap();
+        assert_eq!((pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()), (0, 0, 255, 255), "BGRA memory order");
+        assert_eq!(card.pixel(5, 20).unwrap().alpha(), 0, "nothing is drawn beside the thumbnail");
+    }
+
+    #[test]
+    fn a_hovered_button_wakes_the_card_for_its_tooltip() {
+        let preview = Preview::screenshot(sample_image(), PathBuf::from("/tmp/shot.png"), None);
+        let now = glide_ui::clock::now();
+        let cache = PreviewCache { hover_since: Some(now), ..PreviewCache::default() };
+        assert_eq!(cache.next_wake(&preview), Some(now + glide_theme::component::TOOLTIP_DELAY));
     }
 
     #[test]

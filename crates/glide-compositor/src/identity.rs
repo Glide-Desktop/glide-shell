@@ -35,7 +35,7 @@ impl Identity {
     pub fn of_pid(pid: i32) -> Self {
         let flatpak =
             std::fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok().and_then(|info| flatpak_app(&info));
-        Self { program: program_of(pid), flatpak }
+        Self { program: glide_system::spawn::program_of(pid), flatpak }
     }
 
     #[must_use]
@@ -63,11 +63,6 @@ pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
         )
     };
     (status == 0 && credentials.pid > 0).then_some(credentials.pid)
-}
-
-#[must_use]
-pub fn program_of(pid: i32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok().filter(|path| path.is_absolute())
 }
 
 fn flatpak_app(info: &str) -> Option<String> {

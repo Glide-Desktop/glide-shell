@@ -1,9 +1,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pipewire::context::ContextRc;
+use pipewire::loop_::Timeout;
 use pipewire::main_loop::MainLoopRc;
 use pipewire::properties::properties;
 use pipewire::spa::param::ParamType;
@@ -15,12 +16,15 @@ use pipewire::spa::sys;
 use pipewire::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Rectangle, SpaTypes};
 use pipewire::stream::{Stream, StreamFlags, StreamRc, StreamState};
 
-const KEEPALIVE: Duration = Duration::from_millis(100);
+const KEEPALIVE: Duration = Duration::from_secs(1);
+const RETRY: Duration = Duration::from_millis(16);
 const MAX_FRAMERATE: Fraction = Fraction { num: 60, denom: 1 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Ready(u32),
+    Rate(u32),
+    Running(bool),
     Failed(String),
 }
 
@@ -33,12 +37,70 @@ pub struct Share<T: 'static> {
     messages: pipewire::channel::Sender<Message<T>>,
 }
 
+type Agreed = ((u32, u32), VideoFormat, u32);
+
 struct Shown<T> {
     frame: Option<(Arc<T>, (u32, u32))>,
     offered: (u32, u32),
-    agreed: Option<((u32, u32), VideoFormat)>,
+    agreed: Option<Agreed>,
     ready: bool,
+    streaming: bool,
+    retry: Duration,
+    due: Option<Instant>,
+    stopped: bool,
     failure: Option<String>,
+}
+
+impl<T> Shown<T> {
+    const fn new(offered: (u32, u32)) -> Self {
+        Self {
+            frame: None,
+            offered,
+            agreed: None,
+            ready: false,
+            streaming: false,
+            retry: RETRY,
+            due: None,
+            stopped: false,
+            failure: None,
+        }
+    }
+
+    fn paused(&mut self, node: u32) -> Event {
+        (self.streaming, self.due) = (false, None);
+        if std::mem::replace(&mut self.ready, true) { Event::Running(false) } else { Event::Ready(node) }
+    }
+
+    fn started(&mut self, now: Instant) {
+        (self.streaming, self.due) = (true, Some(now + RETRY));
+    }
+
+    fn agree(&mut self, agreed: Option<Agreed>, now: Instant) {
+        self.agreed = agreed;
+        if self.streaming {
+            self.due = Some(now + RETRY);
+        }
+    }
+
+    fn sent(&mut self, starved: bool, now: Instant) {
+        let wait = if starved { self.retry } else { KEEPALIVE };
+        self.retry = if starved { (self.retry * 2).min(KEEPALIVE) } else { RETRY };
+        self.due = self.streaming.then(|| now + wait);
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.due.is_some_and(|at| at <= now);
+        if due {
+            self.due = Some(now + KEEPALIVE);
+        }
+        due
+    }
+
+    fn wait(&self, now: Instant) -> Timeout {
+        self.due.map_or(Timeout::Infinite, |at| {
+            Timeout::Finite(at.saturating_duration_since(now) + Duration::from_millis(1))
+        })
+    }
 }
 
 fn bytes(object: Object) -> Result<Vec<u8>, String> {
@@ -115,19 +177,19 @@ fn copy(pixels: &[u8], out: &mut [u8], format: VideoFormat) {
     }
 }
 
-fn send<T: AsRef<[u8]>>(stream: &Stream, shown: &Shown<T>) {
-    let (Some((pixels, size)), Some((agreed, format))) = (&shown.frame, shown.agreed) else {
-        return;
+fn send<T: AsRef<[u8]>>(stream: &Stream, shown: &Shown<T>) -> bool {
+    let (Some((pixels, size)), Some((agreed, format, _))) = (&shown.frame, shown.agreed) else {
+        return false;
     };
     let pixels = (**pixels).as_ref();
     if *size != agreed || pixels.len() as u64 != u64::from(size.0) * u64::from(size.1) * 4 {
-        return;
+        return false;
     }
     let Some(mut buffer) = stream.dequeue_buffer() else {
-        return;
+        return true;
     };
     let Some(data) = buffer.datas_mut().first_mut() else {
-        return;
+        return false;
     };
     let mut written = 0;
     if let Some(out) = data.data()
@@ -140,12 +202,20 @@ fn send<T: AsRef<[u8]>>(stream: &Stream, shown: &Shown<T>) {
     *chunk.offset_mut() = 0;
     *chunk.stride_mut() = i32::try_from(size.0 * 4).unwrap_or(0);
     *chunk.size_mut() = u32::try_from(written).unwrap_or(0);
+    false
 }
 
-fn agreed(param: &Pod) -> Option<((u32, u32), VideoFormat)> {
+fn agreed(param: &Pod) -> Option<Agreed> {
     let mut info = VideoInfoRaw::new();
     info.parse(param).ok()?;
-    Some(((info.size().width, info.size().height), info.format()))
+    Some(((info.size().width, info.size().height), info.format(), frames_a_second(info.max_framerate())))
+}
+
+fn frames_a_second(most: Fraction) -> u32 {
+    if most.num == 0 || most.denom == 0 {
+        return MAX_FRAMERATE.num;
+    }
+    most.num.div_ceil(most.denom).clamp(1, MAX_FRAMERATE.num)
 }
 
 fn serve<T: AsRef<[u8]> + Send + Sync + 'static>(
@@ -168,13 +238,14 @@ fn serve<T: AsRef<[u8]> + Send + Sync + 'static>(
         },
     )
     .map_err(error)?;
-    let shown = Rc::new(RefCell::new(Shown { frame: None, offered: size, agreed: None, ready: false, failure: None }));
+    let shown = Rc::new(RefCell::new(Shown::new(size)));
 
     let fail = {
-        let (shown, main_loop) = (Rc::clone(&shown), main_loop.clone());
+        let shown = Rc::clone(&shown);
         move |reason: String| {
-            shown.borrow_mut().failure.get_or_insert(reason);
-            main_loop.quit();
+            let mut shown = shown.borrow_mut();
+            shown.failure.get_or_insert(reason);
+            shown.stopped = true;
         }
     };
     let _listener = stream
@@ -183,33 +254,42 @@ fn serve<T: AsRef<[u8]> + Send + Sync + 'static>(
             let (shown, report, fail) = (Rc::clone(&shown), Rc::clone(report), fail.clone());
             move |stream, (), _, state| match state {
                 StreamState::Error(reason) => fail(reason),
-                StreamState::Paused if !std::mem::replace(&mut shown.borrow_mut().ready, true) => {
-                    report(Event::Ready(stream.node_id()));
+                StreamState::Unconnected => fail("the PipeWire connection was lost".into()),
+                StreamState::Connecting => {}
+                StreamState::Paused => {
+                    let event = shown.borrow_mut().paused(stream.node_id());
+                    report(event);
                 }
                 StreamState::Streaming => {
+                    shown.borrow_mut().started(Instant::now());
+                    report(Event::Running(true));
                     let _ = stream.trigger_process();
                 }
-                _ => {}
             }
         })
         .param_changed({
-            let (shown, fail) = (Rc::clone(&shown), fail.clone());
+            let (shown, report, fail) = (Rc::clone(&shown), Rc::clone(report), fail.clone());
             move |stream, (), id, param| {
                 if id != ParamType::Format.as_raw() {
                     return;
                 }
                 let agreed = param.and_then(agreed);
-                shown.borrow_mut().agreed = agreed;
-                if let Some((size, _)) = agreed
-                    && let Err(reason) = offer(stream, buffers(size))
-                {
+                shown.borrow_mut().agree(agreed, Instant::now());
+                let Some((size, _, rate)) = agreed else {
+                    return;
+                };
+                report(Event::Rate(rate));
+                if let Err(reason) = offer(stream, buffers(size)) {
                     fail(reason);
                 }
             }
         })
         .process({
             let shown = Rc::clone(&shown);
-            move |stream, ()| send(stream, &shown.borrow())
+            move |stream, ()| {
+                let starved = send(stream, &shown.borrow());
+                shown.borrow_mut().sent(starved, Instant::now());
+            }
         })
         .register()
         .map_err(error)?;
@@ -221,35 +301,48 @@ fn serve<T: AsRef<[u8]> + Send + Sync + 'static>(
         .map_err(error)?;
 
     let _messages = messages.attach(main_loop.loop_(), {
-        let (shown, stream, main_loop) = (Rc::clone(&shown), stream.clone(), main_loop.clone());
+        let (shown, stream) = (Rc::clone(&shown), stream.clone());
         move |message| {
             let Message::Frame(pixels, size) = message else {
-                main_loop.quit();
+                shown.borrow_mut().stopped = true;
                 return;
             };
-            let resized = {
+            let (resized, streaming) = {
                 let mut shown = shown.borrow_mut();
                 shown.frame = Some((pixels, size));
-                std::mem::replace(&mut shown.offered, size) != size
+                shown.due = shown.streaming.then(|| Instant::now() + RETRY);
+                (std::mem::replace(&mut shown.offered, size) != size, shown.streaming)
             };
             if !resized {
-                let _ = stream.trigger_process();
+                if streaming {
+                    let _ = stream.trigger_process();
+                }
             } else if let Err(reason) = offer(&stream, format(size)) {
                 fail(reason);
             }
         }
     });
-    let keepalive = main_loop.loop_().add_timer({
-        let stream = stream.clone();
-        move |_| {
-            let _ = stream.trigger_process();
-        }
-    });
-    keepalive.update_timer(Some(KEEPALIVE), Some(KEEPALIVE)).into_result().map_err(|err| err.to_string())?;
-
-    main_loop.run();
+    run(&main_loop, &stream, &shown);
     let failure = shown.borrow_mut().failure.take();
     failure.map_or(Ok(()), Err)
+}
+
+fn run<T>(main_loop: &MainLoopRc, stream: &Stream, shown: &RefCell<Shown<T>>) {
+    let driver = main_loop.loop_();
+    // SAFETY: paired with the leave below, on the same thread. The loop has to stay entered between
+    // iterations: PipeWire's data thread runs `process` itself while no thread owns the loop.
+    unsafe { driver.enter() };
+    while !shown.borrow().stopped {
+        let wait = shown.borrow().wait(Instant::now());
+        // SAFETY: the loop is entered from just above until the leave below.
+        unsafe { driver.iterate_unguarded(wait) };
+        let due = shown.borrow_mut().take_due(Instant::now());
+        if due {
+            let _ = stream.trigger_process();
+        }
+    }
+    // SAFETY: paired with the enter above.
+    unsafe { driver.leave() };
 }
 
 impl<T: AsRef<[u8]> + Send + Sync + 'static> Share<T> {
@@ -301,6 +394,36 @@ mod tests {
         assert_eq!(out, [3, 2, 1, 4, 7, 6, 5, 8]);
         copy(&[1, 2, 3, 4, 5, 6, 7, 8], &mut out, VideoFormat::RGBx);
         assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_still_share_repeats_slowly_and_a_missing_buffer_is_tried_again_soon() {
+        let now = Instant::now();
+        let mut shown = Shown::<Vec<u8>>::new((1, 1));
+        shown.sent(false, now);
+        assert_eq!(shown.due, None, "nobody is watching, so nothing is woken");
+        shown.streaming = true;
+        shown.sent(false, now);
+        assert_eq!(shown.due, Some(now + KEEPALIVE));
+        assert!(!shown.take_due(now));
+        assert!(shown.take_due(now + KEEPALIVE));
+        assert_eq!(shown.due, Some(now + KEEPALIVE * 2), "it does not spin if nothing is sent");
+        shown.sent(true, now);
+        assert_eq!(shown.due, Some(now + RETRY));
+        shown.sent(true, now);
+        assert_eq!(shown.due, Some(now + RETRY * 2), "a viewer that holds every buffer is asked less and less");
+        shown.sent(false, now);
+        shown.sent(true, now);
+        assert_eq!(shown.due, Some(now + RETRY));
+    }
+
+    #[test]
+    fn the_rate_the_viewer_asked_for_is_kept_within_the_offer() {
+        assert_eq!(frames_a_second(Fraction { num: 30, denom: 1 }), 30);
+        assert_eq!(frames_a_second(Fraction { num: 30_000, denom: 1_001 }), 30);
+        assert_eq!(frames_a_second(Fraction { num: 0, denom: 1 }), 60);
+        assert_eq!(frames_a_second(Fraction { num: 144, denom: 1 }), 60);
+        assert_eq!(frames_a_second(Fraction { num: 1, denom: 5 }), 1);
     }
 
     #[test]

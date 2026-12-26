@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::power::PowerAction;
 use crate::state::GlideState;
+use crate::system_info::NETWORK_CHANGED;
 use crate::topbar::{Detail, PanelAction, PromptOutcome, RowTarget};
 
 pub const RESCAN_INTERVAL: Duration = Duration::from_secs(8);
@@ -460,9 +461,12 @@ fn background_scan(kind: crate::wifi_scan::Background) {
         return;
     }
     let Some(interface) = wireless_interface() else { return };
+    NO_SWITCH.store(false, Ordering::Release);
+    NETWORK_CHANGED.store(false, Ordering::Release);
     let Some(known) = known_profiles() else { return };
     let metered = device_metered(&interface);
     if !may_switch(&known, metered) {
+        NO_SWITCH.store(true, Ordering::Release);
         return;
     }
     let Some(before) = traffic(&interface) else { return };
@@ -488,6 +492,7 @@ fn device_metered(interface: &str) -> bool {
 }
 
 pub static AUTO_SWITCH: AtomicBool = AtomicBool::new(true);
+static NO_SWITCH: AtomicBool = AtomicBool::new(false);
 static SWITCHER: Mutex<Option<crate::wifi_scan::Switcher>> = Mutex::new(None);
 static SSIDS: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
 
@@ -599,11 +604,14 @@ fn run_request(request: NetRequest) {
             emit(NetEvent::WifiScanning(false));
         }
         NetRequest::RefreshWifi => {
-            if request_wifi_scan() {
+            let scanned = request_wifi_scan();
+            if scanned {
                 std::thread::sleep(WIFI_SCAN_SETTLE);
-                if let Some(networks) = list_wifi() {
-                    emit(NetEvent::Wifi(networks));
-                }
+            }
+            if let Some(networks) = list_wifi() {
+                emit(NetEvent::Wifi(networks));
+            }
+            if scanned {
                 emit(NetEvent::WifiScanned);
             }
         }
@@ -966,10 +974,15 @@ impl GlideState {
         let now = std::time::Instant::now();
         let detail = self.topbar.detail();
         if detail == Some(Detail::Wifi) {
-            request(NetRequest::ScanWifi);
             self.session.wifi_scan.scanned(now);
         } else {
-            self.session.wifi_scan.run(now, |kind| try_request(NetRequest::BackgroundScan(kind)));
+            let no_switch = NO_SWITCH.load(Ordering::Acquire) && !NETWORK_CHANGED.load(Ordering::Acquire);
+            self.session.wifi_scan.set_settled(no_switch || !AUTO_SWITCH.load(Ordering::Relaxed));
+            let blanked = self.outputs_blanked;
+            self.session.wifi_scan.run(now, |kind| {
+                !(blanked && kind == crate::wifi_scan::Background::WhenIdle)
+                    && try_request(NetRequest::BackgroundScan(kind))
+            });
         }
         if let Some(probe) = self.session.portal.due(now) {
             request(NetRequest::Captive(probe));
@@ -1396,7 +1409,6 @@ mod tests {
         assert_eq!(rescan_every(Detail::Wifi, false), WIFI_SCAN_SETTLE, "the next scan starts as the last settles");
         assert!(rescan_every(Detail::Wifi, true) > rescan_every(Detail::Wifi, false));
         assert_eq!(rescan_every(Detail::Bluetooth, true), RESCAN_INTERVAL);
-        assert!(PAGE_TICK < WIFI_SCAN_SETTLE, "the cached list is read between scans");
     }
 
     #[test]

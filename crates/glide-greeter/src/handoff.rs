@@ -21,7 +21,7 @@ use glide_shell::i18n::{Key, t};
 use glide_ui::clock;
 
 pub const ENV: &str = "GLIDE_HANDOFF";
-pub const MAX_WAIT: Duration = Duration::from_secs(4);
+pub const MAX_WAIT: Duration = Duration::from_secs(2);
 const SPINNER: i32 = 36;
 const LABEL_GAP: i32 = 16;
 const LABEL_H: i32 = 22;
@@ -221,7 +221,7 @@ pub struct Readiness {
 impl Readiness {
     #[must_use]
     pub const fn complete(self) -> bool {
-        self.status && self.apps && self.frames >= 2
+        self.apps && self.frames >= 2
     }
 }
 
@@ -328,15 +328,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readiness_needs_status_apps_and_two_frames() {
+    fn readiness_needs_apps_and_two_frames_but_not_the_system_status() {
         let mut ready = Readiness::default();
         assert!(!ready.complete());
-        ready.status = true;
         ready.apps = true;
         ready.frames = 1;
         assert!(!ready.complete(), "the first frame may still be settling");
         ready.frames = 2;
-        assert!(ready.complete());
+        assert!(ready.complete() && !ready.status, "a late system status does not hold the login");
     }
 
     #[test]

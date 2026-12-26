@@ -193,6 +193,7 @@ fn recorded(origin: Origin, mut read: Forms) -> Option<Record> {
         pinned: false,
         at: origin.at,
         opened: None,
+        lowered: std::cell::OnceCell::new(),
     })
 }
 

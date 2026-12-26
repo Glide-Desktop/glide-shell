@@ -96,8 +96,13 @@ pub(super) fn row_icon_rect(row: Rectangle<i32, Logical>) -> Rectangle<i32, Logi
     )
 }
 
-fn span(rows: &[ListRow]) -> i32 {
-    rows.iter().map(|row| row_height(*row)).sum()
+fn first_that_fits(rows: &[ListRow], height: i32) -> usize {
+    let mut left = height;
+    let fitting = rows.iter().rev().take_while(|row| {
+        left -= row_height(**row);
+        left >= 0
+    });
+    (rows.len() - fitting.count()).min(rows.len().saturating_sub(1))
 }
 
 fn scroll_to_show(rows: &[ListRow], scroll: usize, target: usize, height: i32) -> usize {
@@ -105,15 +110,11 @@ fn scroll_to_show(rows: &[ListRow], scroll: usize, target: usize, height: i32) -
         let header_above = target > 0 && matches!(rows[target - 1], ListRow::Header(_));
         return if header_above { target - 1 } else { target };
     }
-    let mut scroll = scroll;
-    while scroll < target && span(&rows[scroll..=target]) > height {
-        scroll += 1;
-    }
-    scroll
+    scroll.max(first_that_fits(&rows[..=target], height))
 }
 
 pub(super) fn max_scroll(rows: &[ListRow], height: i32) -> usize {
-    (0..rows.len()).find(|&start| span(&rows[start..]) <= height).unwrap_or(rows.len().saturating_sub(1))
+    first_that_fits(rows, height)
 }
 
 impl Launcher {
@@ -599,6 +600,22 @@ mod tests {
             launcher.move_selection(0, -1);
         }
         assert_eq!(launcher.list_scroll, 0, "the header comes back into view too");
+    }
+
+    fn span(rows: &[ListRow]) -> i32 {
+        rows.iter().map(|row| row_height(*row)).sum()
+    }
+
+    #[test]
+    fn the_scroll_limit_is_the_first_row_from_which_the_rest_fits() {
+        let rows = [&[ListRow::Header(crate::search::Section::Apps)][..], &[ListRow::Item(0); 9]].concat();
+        for height in [0, ROW_HEIGHT - 1, ROW_HEIGHT, ROW_HEIGHT * 3 + 1, span(&rows) - 1, span(&rows)] {
+            let slow = (0..rows.len()).find(|&start| span(&rows[start..]) <= height).unwrap_or(rows.len() - 1);
+            assert_eq!(max_scroll(&rows, height), slow, "{height}");
+        }
+        assert_eq!(max_scroll(&[], 100), 0);
+        assert_eq!(scroll_to_show(&rows, 2, 6, ROW_HEIGHT * 2), 5);
+        assert_eq!(scroll_to_show(&rows, 2, 3, ROW_HEIGHT * 2), 2, "a visible row does not move the list");
     }
 
     #[test]

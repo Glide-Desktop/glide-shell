@@ -4,7 +4,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -155,6 +155,10 @@ impl CappedWriter {
     fn flush_and_sync(&self) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).flush_and_sync();
     }
+
+    fn sync_handle(&self) -> Option<File> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).file.try_clone().ok()
+    }
 }
 
 impl Write for CappedWriter {
@@ -216,14 +220,29 @@ impl Visit for JsonFieldVisitor {
     }
 }
 
+fn start_syncer(files: Vec<File>) -> mpsc::SyncSender<()> {
+    let (wanted, requests) = mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new().name("glide-log-sync".into()).spawn(move || {
+        for () in requests {
+            for file in &files {
+                let _ = file.sync_data();
+            }
+        }
+    });
+    wanted
+}
+
 struct JsonlLayer {
     jsonl_writer: CappedWriter,
     text_writer: CappedWriter,
+    sync: mpsc::SyncSender<()>,
 }
 
 impl JsonlLayer {
-    const fn new(jsonl_writer: CappedWriter, text_writer: CappedWriter) -> Self {
-        Self { jsonl_writer, text_writer }
+    fn new(jsonl_writer: CappedWriter, text_writer: CappedWriter) -> Self {
+        let sync =
+            start_syncer([&jsonl_writer, &text_writer].into_iter().filter_map(CappedWriter::sync_handle).collect());
+        Self { jsonl_writer, text_writer, sync }
     }
 
     fn write_event_line(&self, event: &tracing::Event<'_>) {
@@ -259,7 +278,9 @@ impl JsonlLayer {
             let _ = writer.write_all(encoded.as_bytes());
         }
 
-        if *meta.level() <= tracing::Level::WARN {
+        if *meta.level() <= tracing::Level::WARN
+            && matches!(self.sync.try_send(()), Err(mpsc::TrySendError::Disconnected(())))
+        {
             self.jsonl_writer.flush_and_sync();
             self.text_writer.flush_and_sync();
         }

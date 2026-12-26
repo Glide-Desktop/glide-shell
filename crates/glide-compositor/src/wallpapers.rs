@@ -31,10 +31,13 @@ impl Picture {
     }
 }
 
+type Target = Option<(i32, i32)>;
+
 struct Own {
     stamp: FileStamp,
+    target: Target,
     generation: u64,
-    picture: Option<Arc<Pixmap>>,
+    picture: Option<(u64, Arc<Pixmap>)>,
 }
 
 #[derive(Default)]
@@ -42,32 +45,75 @@ pub struct Wallpapers {
     own: HashMap<String, Own>,
     loads: u64,
     slide: Option<(PathBuf, u64)>,
+    first: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Wallpapers {
     #[must_use]
-    pub fn on(&self, output: &str) -> Picture {
-        match self.own.get(output).and_then(|own| Some((own.generation, own.picture.clone()?))) {
-            Some((generation, picture)) => Picture { generation, own: Some(picture) },
-            None => Picture { generation: glide_paint::wallpaper_generation(), own: None },
+    pub fn on(&mut self, output: &str) -> Picture {
+        if let Some((generation, picture)) = self.own.get(output).and_then(|own| own.picture.clone()) {
+            return Picture { generation, own: Some(picture) };
+        }
+        self.finish_first();
+        Picture { generation: glide_paint::wallpaper_generation(), own: None }
+    }
+
+    fn finish_first(&mut self) {
+        if self.first.take().is_some_and(|loading| loading.join().is_err()) {
+            tracing::error!("the first wallpaper could not be prepared");
         }
     }
 
-    fn expect(&mut self, output: &str, stamp: FileStamp) -> Option<u64> {
-        if self.own.get(output).is_some_and(|own| own.stamp == stamp) {
+    fn expect(&mut self, output: &str, stamp: FileStamp, target: Target) -> Option<u64> {
+        if self.own.get(output).is_some_and(|own| own.stamp == stamp && own.target == target) {
             return None;
         }
         self.loads += 1;
         let generation = OWN_GENERATION | self.loads;
-        self.own.insert(output.to_string(), Own { stamp, generation, picture: None });
+        let picture = self.own.remove(output).and_then(|own| own.picture);
+        self.own.insert(output.to_string(), Own { stamp, target, generation, picture });
         Some(generation)
     }
 
     fn loaded(&mut self, output: &str, generation: u64, picture: Option<Pixmap>) {
         if let Some(own) = self.own.get_mut(output).filter(|own| own.generation == generation) {
-            own.picture = picture.map(Arc::new);
+            own.picture = picture.map(|picture| (generation, Arc::new(picture)));
         }
     }
+}
+
+const WORTH_SHRINKING: f32 = 0.75;
+
+fn fitted(picture: Pixmap, target: Target) -> Pixmap {
+    let Some((width, height)) = target else {
+        return picture;
+    };
+    let from = (picture.width() as f32, picture.height() as f32);
+    let (scale, ..) = glide_paint::fit_transform(WallpaperFit::Cover, from.0, from.1, width as f32, height as f32);
+    if scale > WORTH_SHRINKING {
+        return picture;
+    }
+    let side = |length: f32, screen: i32| {
+        let scaled = (length * scale).round().max(1.0) as i32;
+        scaled + (scaled - screen).rem_euclid(2)
+    };
+    let (width, height) = (side(from.0, width), side(from.1, height));
+    let Some(mut small) =
+        u32::try_from(width).ok().zip(u32::try_from(height).ok()).and_then(|(w, h)| Pixmap::new(w, h))
+    else {
+        return picture;
+    };
+    glide_paint::compose_wallpaper(small.data_mut(), width, height, &picture, WallpaperFit::Cover);
+    small
+}
+
+fn target(output: &Output, fit: WallpaperFit) -> Target {
+    if matches!(fit, WallpaperFit::Tile | WallpaperFit::Center) {
+        return None;
+    }
+    let sizes = output.modes().into_iter().chain(output.current_mode()).map(|mode| (mode.size.w, mode.size.h));
+    let largest = sizes.reduce(|most, size| (most.0.max(size.0), most.1.max(size.1)))?;
+    Some(crate::backend::screenshot::upright_size(largest, output.current_transform()))
 }
 
 fn read(path: &Path) -> Option<Pixmap> {
@@ -128,7 +174,20 @@ impl GlideState {
     pub fn show_wallpaper(&mut self, general: &GeneralConfig) {
         let Some(folder) = general.wallpaper_folder.clone() else {
             self.session.wallpapers.slide = None;
-            show(general.wallpaper.clone(), self.redraw_when_loaded());
+            let (path, sender) = (general.wallpaper.clone(), self.redraw_when_loaded());
+            self.session.wallpapers.finish_first();
+            if glide_paint::wallpaper_generation() > 0 {
+                show(path, sender);
+                return;
+            }
+            let work = {
+                let (path, sender) = (path.clone(), sender.clone());
+                move || show(path, sender)
+            };
+            match std::thread::Builder::new().name("glide-wallpaper".into()).spawn(work) {
+                Ok(loading) => self.session.wallpapers.first = Some(loading),
+                Err(_) => show(path, sender),
+            }
             return;
         };
         let step = step(SystemTime::now(), general.wallpaper_interval_minutes);
@@ -146,15 +205,18 @@ impl GlideState {
         self.load_slide(step);
     }
 
-    fn load_slide(&self, step: u64) {
+    fn load_slide(&mut self, step: u64) {
+        self.session.wallpapers.finish_first();
         let Some((folder, _)) = self.session.wallpapers.slide.as_ref() else {
             return;
         };
         let (folder, fallback) = (folder.clone(), self.session.config.general.wallpaper.clone());
         let sender = self.redraw_when_loaded();
         let work = move || show(slide(pictures_in(&folder), step).or(fallback), sender);
-        if let Err(err) = std::thread::Builder::new().name("glide-slideshow".into()).spawn(work) {
-            tracing::warn!(%err, "could not start the next wallpaper");
+        let first = glide_paint::wallpaper_generation() == 0;
+        match std::thread::Builder::new().name("glide-slideshow".into()).spawn(work) {
+            Ok(loading) => self.session.wallpapers.first = first.then_some(loading),
+            Err(err) => tracing::warn!(%err, "could not start the next wallpaper"),
         }
     }
 
@@ -170,7 +232,8 @@ impl GlideState {
             }
             return;
         };
-        let Some(generation) = self.session.wallpapers.expect(&name, FileStamp::of(&path)) else {
+        let target = target(output, self.wallpaper_fit);
+        let Some(generation) = self.session.wallpapers.expect(&name, FileStamp::of(&path), target) else {
             return;
         };
         let (sender, receiver) = channel::channel();
@@ -185,7 +248,7 @@ impl GlideState {
             return;
         }
         let work = move || {
-            let _ = sender.send(read(&path));
+            let _ = sender.send(read(&path).map(|picture| fitted(picture, target)));
         };
         if let Err(err) = std::thread::Builder::new().name("glide-wallpaper".into()).spawn(work) {
             tracing::warn!(%err, "could not load a monitor's wallpaper");
@@ -217,14 +280,30 @@ mod tests {
     fn a_monitor_keeps_the_shared_picture_until_its_own_is_read() {
         let mut wallpapers = Wallpapers::default();
         let stamp = |path: &str| FileStamp::of(Path::new(path));
-        let first = wallpapers.expect("DP-1", stamp("/nowhere/a.png")).expect("a load");
-        assert_eq!(wallpapers.expect("DP-1", stamp("/nowhere/a.png")), None, "the same file is not read twice");
+        let first = wallpapers.expect("DP-1", stamp("/nowhere/a.png"), None).expect("a load");
+        assert_eq!(wallpapers.expect("DP-1", stamp("/nowhere/a.png"), None), None, "the same file is not read twice");
         assert!(wallpapers.on("DP-1").own.is_none());
-        let second = wallpapers.expect("DP-1", stamp("/nowhere/b.png")).expect("a load");
+        let second = wallpapers.expect("DP-1", stamp("/nowhere/b.png"), None).expect("a load");
         wallpapers.loaded("DP-1", first, Pixmap::new(1, 1));
         assert!(wallpapers.on("DP-1").own.is_none(), "a late picture loses to a newer choice");
         wallpapers.loaded("DP-1", second, Pixmap::new(1, 1));
         assert_eq!(wallpapers.on("DP-1").generation, second);
         assert!(wallpapers.on("eDP-1").own.is_none());
+        let larger = wallpapers.expect("DP-1", stamp("/nowhere/b.png"), Some((8, 8))).expect("a load");
+        assert_eq!(wallpapers.on("DP-1").generation, second, "the shown picture stays until the new one is ready");
+        wallpapers.loaded("DP-1", larger, Pixmap::new(1, 1));
+        assert_eq!(wallpapers.on("DP-1").generation, larger);
+    }
+
+    #[test]
+    fn a_monitors_own_picture_is_kept_no_larger_than_the_monitor_needs() {
+        let size = |target| {
+            let small = fitted(Pixmap::new(600, 400).expect("a picture"), target);
+            (small.width(), small.height())
+        };
+        assert_eq!(size(Some((256, 160))), (256, 172), "enough to switch between Contain and Cover, and centred");
+        assert_eq!(size(Some((500, 300))), (600, 400), "too little to gain");
+        assert_eq!(size(Some((2000, 1000))), (600, 400), "never enlarged");
+        assert_eq!(size(None), (600, 400), "a tiled picture keeps its size");
     }
 }

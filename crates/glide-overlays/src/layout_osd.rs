@@ -6,7 +6,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Size},
 };
 
-use crate::osd::{Envelope, anchor_bottom};
+use crate::osd::{Envelope, SETTLE, anchor_bottom};
 use crate::raster::{Canvas, rect};
 
 pub const WIDTH: i32 = 296;
@@ -142,7 +142,13 @@ impl LayoutOsd {
             self.hide();
             return true;
         }
-        self.shown.is_some()
+        let rolling = self.roll.is_some_and(|roll| now < roll.started + glide_theme::motion::t3() + SETTLE);
+        self.shown.is_some_and(|shown| rolling || shown.is_moving(now))
+    }
+
+    #[must_use]
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.shown.map(Envelope::holds_until)
     }
 
     #[must_use]
@@ -509,6 +515,9 @@ mod tests {
         }
         assert!(osd.offset_y(settled(now)).abs() < 0.01);
         assert!(osd.is_shown(settled(now) + Duration::from_millis(900)), "it stays long enough to be read");
+        assert!(osd.tick(settled(now)), "one more frame once the code has rolled into place");
+        assert!(!osd.tick(now + Duration::from_millis(1200)), "a code at rest pumps no frames");
+        assert_eq!(osd.next_wake().map(|at| osd.tick(at)), Some(true), "a timer starts the fall");
         let gone = now + Duration::from_secs(3);
         assert!(!osd.is_shown(gone));
         assert!(osd.tick(gone));

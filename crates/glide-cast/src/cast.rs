@@ -60,7 +60,7 @@ impl Handle {
         self.shared.paused.load(Ordering::Acquire)
     }
 
-    pub fn push_frame(&self, pixels: Vec<u8>, size: (u32, u32)) {
+    pub fn push_frame(&self, pixels: Arc<Vec<u8>>, size: (u32, u32)) {
         if self.paused() {
             return;
         }
@@ -831,7 +831,7 @@ mod tests {
         let handle = Handle { stop, shared: Arc::clone(&shared) };
         assert_eq!(handle.mode().map(|mode| (mode.width, mode.height)), Some((640, 480)));
         for _ in 0..15 {
-            handle.push_frame(vec![0x40; 800 * 500 * 4], (800, 500));
+            handle.push_frame(Arc::new(vec![0x40; 800 * 500 * 4]), (800, 500));
             std::thread::sleep(Duration::from_millis(33));
         }
         let mut packet = [0; 2048];

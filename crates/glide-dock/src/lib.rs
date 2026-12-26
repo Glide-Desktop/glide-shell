@@ -1707,7 +1707,7 @@ impl Dock {
             || self.frame_until.is_some_and(|until| now < until)
             || preview
             || any_animating(&self.focus_wells, t2())
-            || self.is_bouncing(now)
+            || (!self.is_hidden() && self.is_bouncing(now))
             || self.badge_fades_animating()
             || self.hover.is_animating(t2())
             || (!run.is_zero() && self.run_changed.iter().any(|stamp| glide_ui::clock::since(*stamp) < run))
@@ -3099,6 +3099,17 @@ mod tests {
             assert!(smart.is_hidden());
             assert!(smart.update_autohide(false, false), "returns without a dwell");
             assert!(!smart.is_hidden());
+        }
+
+        #[test]
+        fn a_launch_behind_a_hidden_dock_pumps_no_frames() {
+            let mut dock = dock(DockAutohide::Always);
+            settle_hidden(&mut dock, false, false);
+            dock.begin_launch("app 0", "App 0", "true");
+            let _settled = glide_ui::clock::FramePass::enter(glide_ui::clock::now() + glide_theme::motion::t3() * 2);
+            assert!(dock.is_hidden() && !dock.is_animating());
+            dock.reveal_until = Some(glide_ui::clock::now() + Duration::from_secs(1));
+            assert!(dock.update_autohide(false, false) && dock.is_animating(), "it moves again once it is shown");
         }
 
         #[test]

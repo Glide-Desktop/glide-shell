@@ -17,8 +17,18 @@ fn progress(born: Instant) -> f32 {
         as f32
 }
 
+thread_local! {
+    static NEWEST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 fn born(surface: &WlSurface) -> Instant {
-    with_states(surface, |states| states.data_map.get_or_insert(|| Born(glide_ui::clock::now())).0)
+    with_states(surface, |states| states.data_map.get_or_insert(appear).0)
+}
+
+fn appear() -> Born {
+    let now = glide_ui::clock::now();
+    NEWEST.set(Some(now));
+    Born(now)
 }
 
 const POPUP_TRAVEL: f32 = 6.0;
@@ -34,8 +44,8 @@ pub fn alpha(surface: &WlSurface) -> f32 {
 }
 
 #[must_use]
-pub fn animating(surface: &WlSurface) -> bool {
-    !span().is_zero() && glide_ui::clock::since(born(surface)) < span()
+pub fn animating() -> bool {
+    NEWEST.get().is_some_and(|newest| glide_ui::clock::since(newest) < span())
 }
 
 #[cfg(test)]
@@ -52,6 +62,15 @@ mod tests {
         assert!(progress(now) < 0.5);
         let earlier = now.checked_sub(span() * 2).expect("the clock has run for longer than the fade");
         assert!((progress(earlier) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn frames_are_asked_for_only_while_the_newest_surface_fades_in() {
+        assert!(!animating(), "no surface has appeared yet");
+        appear();
+        assert_eq!(animating(), !span().is_zero());
+        NEWEST.set(Instant::now().checked_sub(span() * 2));
+        assert!(!animating());
     }
 
     #[test]

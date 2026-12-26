@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gstreamer as gst;
@@ -301,6 +301,14 @@ fn play(pipeline: &gst::Pipeline) -> Result<(), String> {
     Ok(())
 }
 
+struct Pixels(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Pixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Gate {
     pipeline: gst::Pipeline,
@@ -356,7 +364,7 @@ impl Stream {
         Gate { pipeline: self.pipeline.clone() }
     }
 
-    pub fn push_frame(&mut self, pixels: Vec<u8>, size: (u32, u32)) -> Result<(), String> {
+    pub fn push_frame(&mut self, pixels: Arc<Vec<u8>>, size: (u32, u32)) -> Result<(), String> {
         let expected = size.0 as usize * size.1 as usize * 4;
         if expected == 0 || pixels.len() != expected {
             return Err(format!("a {}×{} frame cannot hold {} bytes", size.0, size.1, pixels.len()));
@@ -365,7 +373,7 @@ impl Stream {
             self.video.set_caps(Some(&frame_caps(self.format, size)));
             self.size = size;
         }
-        self.video.push_buffer(gst::Buffer::from_mut_slice(pixels)).map(|_| ()).map_err(|err| err.to_string())
+        self.video.push_buffer(gst::Buffer::from_slice(Pixels(pixels))).map(|_| ()).map_err(|err| err.to_string())
     }
 
     pub(crate) fn request_keyframe(&self) {
@@ -591,10 +599,10 @@ mod tests {
         let port = receiver.local_addr().unwrap().port();
         let Some(small) = live(port) else { return };
         let mut stream = Stream::start(&small).unwrap();
-        let frame = vec![0x80; 640 * 480 * 4];
+        let frame = Arc::new(vec![0x80; 640 * 480 * 4]);
         let feed = |stream: &mut Stream, count: usize| {
             for _ in 0..count {
-                let _ = stream.push_frame(frame.clone(), (640, 480));
+                let _ = stream.push_frame(Arc::clone(&frame), (640, 480));
                 std::thread::sleep(std::time::Duration::from_millis(33));
             }
         };
@@ -697,9 +705,9 @@ mod tests {
         let port = receiver.local_addr().unwrap().port();
         let Some(small) = live(port) else { return };
         let mut stream = Stream::start(&small).unwrap();
-        let frame = vec![0x80; 640 * 480 * 4];
+        let frame = Arc::new(vec![0x80; 640 * 480 * 4]);
         for _ in 0..15 {
-            stream.push_frame(frame.clone(), (640, 480)).unwrap();
+            stream.push_frame(Arc::clone(&frame), (640, 480)).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(33));
         }
         let mut packet = [0; 2048];
@@ -728,11 +736,11 @@ mod tests {
         let port = receiver.local_addr().unwrap().port();
         let Some(small) = live(port) else { return };
         let mut stream = Stream::start(&small).unwrap();
-        assert!(stream.push_frame(vec![0; 16], (640, 480)).is_err(), "a short frame is refused");
+        assert!(stream.push_frame(Arc::new(vec![0; 16]), (640, 480)).is_err(), "a short frame is refused");
         for size in [(640, 480), (800, 500)] {
-            let frame = vec![0x60; size.0 as usize * size.1 as usize * 4];
+            let frame = Arc::new(vec![0x60; size.0 as usize * size.1 as usize * 4]);
             for _ in 0..10 {
-                stream.push_frame(frame.clone(), size).unwrap();
+                stream.push_frame(Arc::clone(&frame), size).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(33));
             }
         }
@@ -742,10 +750,10 @@ mod tests {
         while receiver.recv(&mut packet).is_ok() {
             receiver.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
         }
-        let frame = vec![0x60; 800 * 500 * 4];
+        let frame = Arc::new(vec![0x60; 800 * 500 * 4]);
         receiver.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
         for _ in 0..10 {
-            stream.push_frame(frame.clone(), (800, 500)).unwrap();
+            stream.push_frame(Arc::clone(&frame), (800, 500)).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(33));
         }
         receiver.recv(&mut packet).unwrap();

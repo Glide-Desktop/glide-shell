@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use glide_bus::{Connection, MessageIterator, fdo::DBusProxy};
@@ -26,6 +27,7 @@ const HEALTHY_RUN: Duration = Duration::from_secs(30);
 const BUS: &str = "org.freedesktop.DBus";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
+const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
 const BLUEZ: &str = "org.bluez";
 const POWER_PROFILES: [&str; 2] = ["net.hadess.PowerProfiles", "org.freedesktop.UPower.PowerProfiles"];
 const NETWORK_NOISE: [&str; 4] = ["Bitrate", "LastSeen", "LastScan", "AccessPoints"];
@@ -114,10 +116,32 @@ pub fn touches_levels(line: &str) -> bool {
     [" on sink #", " on source #", " on server", " on card #"].into_iter().any(|kind| line.contains(kind))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioEvent {
+    Started,
+    Line(String),
+}
+
+static AUDIO_LISTENER: Mutex<Option<mpsc::Sender<AudioEvent>>> = Mutex::new(None);
+
+pub fn follow_audio() -> mpsc::Receiver<AudioEvent> {
+    let (sender, inbox) = mpsc::channel();
+    *AUDIO_LISTENER.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+    inbox
+}
+
+fn tell_audio_listener(event: AudioEvent) {
+    if let Some(listener) = AUDIO_LISTENER.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        let _ = listener.send(event);
+    }
+}
+
 fn read_pactl(stdout: ChildStdout, _: Topics) {
+    tell_audio_listener(AudioEvent::Started);
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         if touches_levels(&line) {
             system_info::poke(Topics::AUDIO);
+            tell_audio_listener(AudioEvent::Line(line));
         }
     }
 }
@@ -398,7 +422,7 @@ pub fn name_topics(name: &str) -> Topics {
 }
 
 fn network_interface(interface: &str) -> Topics {
-    if interface.starts_with(NETWORK_MANAGER) && !interface.ends_with(".Statistics") {
+    if interface.starts_with(NETWORK_MANAGER) && !interface.ends_with(".Statistics") && interface != ACCESS_POINT {
         Topics::NETWORK
     } else {
         Topics::empty()
@@ -411,6 +435,7 @@ pub fn property_topics(interface: &str, keys: &[&str]) -> Topics {
     match interface {
         "org.bluez.Adapter1" if has("Powered") => Topics::BLUETOOTH,
         "org.bluez.Device1" if has("Connected") => Topics::BLUETOOTH,
+        ACCESS_POINT if has("Ssid") => Topics::NETWORK,
         name if POWER_PROFILES.contains(&name) => {
             if has("ActiveProfile") {
                 Topics::POWER
@@ -492,6 +517,12 @@ fn system_signal(message: &zbus::Message) -> Topics {
             else {
                 return Topics::empty();
             };
+            if name == ACCESS_POINT
+                && let Some(path) = header.path()
+                && let Some(strength) = changed.get("Strength").and_then(|value| u8::try_from(value).ok())
+            {
+                system_info::note_strength(path.as_str(), strength);
+            }
             let keys: Vec<&str> =
                 changed.keys().map(String::as_str).chain(invalidated.iter().map(String::as_str)).collect();
             property_topics(&name, &keys)
@@ -502,6 +533,7 @@ fn system_signal(message: &zbus::Message) -> Topics {
         "InterfacesRemoved" => body
             .deserialize::<(OwnedObjectPath, Vec<String>)>()
             .map_or(Topics::empty(), |(_, gone)| object_topics(&gone.iter().map(String::as_str).collect::<Vec<_>>())),
+        "AccessPointAdded" | "AccessPointRemoved" => Topics::empty(),
         _ => network_interface(&interface),
     }
 }
@@ -683,7 +715,8 @@ mod tests {
     #[test]
     fn bus_signals_wake_only_the_topic_they_change() {
         assert_eq!(property_topics("org.freedesktop.NetworkManager", &["State"]), Topics::NETWORK);
-        assert_eq!(property_topics("org.freedesktop.NetworkManager.AccessPoint", &["Strength"]), Topics::NETWORK);
+        assert_eq!(property_topics(ACCESS_POINT, &["Strength"]), Topics::empty(), "bars are read from the signal");
+        assert_eq!(property_topics(ACCESS_POINT, &["Ssid"]), Topics::NETWORK);
         assert_eq!(
             property_topics("org.freedesktop.NetworkManager.Device.Statistics", &["RxBytes"]),
             Topics::empty(),
@@ -699,9 +732,10 @@ mod tests {
         assert_eq!(property_topics("net.hadess.PowerProfiles", &["ActiveProfile"]), Topics::POWER);
         assert_eq!(property_topics("net.hadess.PowerProfiles", &["PerformanceDegraded"]), Topics::empty());
         assert_eq!(object_topics(&["org.bluez.Device1"]), Topics::empty(), "a discovered device is not connected");
-        assert_eq!(object_topics(&["org.bluez.Adapter1", "org.freedesktop.NetworkManager.AccessPoint"]), {
+        assert_eq!(object_topics(&["org.bluez.Adapter1", "org.freedesktop.NetworkManager.Device"]), {
             Topics::BLUETOOTH | Topics::NETWORK
         });
+        assert_eq!(object_topics(&[ACCESS_POINT]), Topics::empty(), "a scan that found a neighbour changes nothing");
         assert_eq!(name_topics("org.freedesktop.UPower.PowerProfiles"), Topics::POWER);
         assert_eq!(name_topics("org.bluez"), Topics::BLUETOOTH);
         assert_eq!(network_interface("org.freedesktop.NetworkManager.Device"), Topics::NETWORK);

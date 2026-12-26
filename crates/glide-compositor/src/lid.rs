@@ -3,6 +3,12 @@ use smithay::output::Output;
 
 use crate::GlideState;
 
+#[derive(Debug, Default)]
+pub struct Lid {
+    closed: bool,
+    blanked: bool,
+}
+
 #[must_use]
 pub fn is_internal(name: &str) -> bool {
     ["eDP", "LVDS", "DSI"].iter().any(|prefix| name.starts_with(prefix))
@@ -11,6 +17,10 @@ pub fn is_internal(name: &str) -> bool {
 #[must_use]
 pub fn panels_hidden(lid_closed: bool, connected: &[String]) -> bool {
     lid_closed && connected.iter().any(|name| !is_internal(name))
+}
+
+fn only_internal(connected: &[String]) -> bool {
+    !connected.is_empty() && connected.iter().all(|name| is_internal(name))
 }
 
 impl GlideState {
@@ -22,16 +32,41 @@ impl GlideState {
         if !closed {
             self.protocols.idle_notifier_state.notify_activity(&self.seat);
             self.idle.activity(std::time::Instant::now());
+            self.session.lid.blanked = false;
             if self.outputs_blanked {
                 self.set_outputs_blanked(false);
+                self.wake_face_unlock(crate::face_unlock::Trigger::Wake);
             }
             self.release_held_keys("lid opened");
             self.session.wifi_scan.wake(std::time::Instant::now());
         }
-        if self.session.lid_closed != closed {
+        if self.session.lid.closed != closed {
             tracing::info!(closed, "lid switch");
-            self.session.lid_closed = closed;
+            self.session.lid.closed = closed;
             self.apply_lid();
+            if closed {
+                self.darken_closed_panel();
+            }
+        }
+    }
+
+    fn darken_closed_panel(&mut self) {
+        let names: Vec<String> = self.connected_outputs().iter().map(Output::name).collect();
+        let watched = self.session.cast.label().is_some()
+            || self.session.recording.is_some()
+            || !self.session.screen_shares.is_empty();
+        if self.outputs_blanked || watched || !only_internal(&names) {
+            return;
+        }
+        tracing::info!("lid closed with no other display, blanking the panel");
+        self.set_outputs_blanked(true);
+        self.session.lid.blanked = true;
+    }
+
+    pub fn relight_after_lid(&mut self) {
+        if std::mem::take(&mut self.session.lid.blanked) && self.outputs_blanked {
+            self.set_outputs_blanked(false);
+            self.wake_face_unlock(crate::face_unlock::Trigger::Wake);
         }
     }
 
@@ -39,7 +74,8 @@ impl GlideState {
         let outputs = self.connected_outputs();
         let names: Vec<String> = outputs.iter().map(Output::name).collect();
         let mut changed = false;
-        if panels_hidden(self.session.lid_closed, &names) {
+        if panels_hidden(self.session.lid.closed, &names) {
+            self.relight_after_lid();
             let panels: Vec<Output> = outputs
                 .iter()
                 .filter(|output| is_internal(&output.name()) && self.space.output_geometry(output).is_some())
@@ -95,5 +131,12 @@ mod tests {
         assert!(!panels_hidden(true, &names(&["eDP-1"])));
         assert!(!panels_hidden(true, &[]));
         assert!(!panels_hidden(false, &names(&["eDP-1", "HDMI-A-1"])));
+    }
+
+    #[test]
+    fn a_closed_lid_darkens_the_panel_only_when_it_is_the_only_display() {
+        assert!(only_internal(&names(&["eDP-1"])));
+        assert!(!only_internal(&names(&["eDP-1", "DP-3"])));
+        assert!(!only_internal(&[]));
     }
 }

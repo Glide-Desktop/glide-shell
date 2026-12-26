@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
-use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use glide_system::status_hooks::AudioEvent;
 
 use glide_bus::{Connection, MessageIterator, Proxy, fdo::DBusProxy};
 use zbus::{OwnedObjectPath, OwnedVariant};
@@ -22,6 +23,7 @@ const STREAMING_GRACE: Duration = Duration::from_secs(3);
 const LOCAL_EDIT: Duration = Duration::from_millis(1500);
 const SINK_DEBOUNCE: Duration = Duration::from_millis(200);
 const UNPLUG_CONFIRM: Duration = Duration::from_secs(1);
+const PORT_SWITCH: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {
@@ -395,9 +397,24 @@ fn snapshot() -> Option<Outputs> {
 #[derive(Debug, Default)]
 pub struct JackWatch {
     previous: Option<Outputs>,
+    alert_until: Option<Instant>,
 }
 
 impl JackWatch {
+    pub fn concerned_by(&mut self, event: &AudioEvent, now: Instant) -> bool {
+        match event {
+            AudioEvent::Started => self.previous = None,
+            AudioEvent::Line(line) if !touches_outputs(line) => return false,
+            AudioEvent::Line(line) if line.contains("'change' on sink #") => {
+                return self.alert_until.is_some_and(|until| now < until)
+                    || self.previous.as_ref().is_none_or(|previous| !previous.plugged.is_empty());
+            }
+            AudioEvent::Line(_) => {}
+        }
+        self.alert_until = Some(now + PORT_SWITCH);
+        true
+    }
+
     pub fn observe(&mut self, mut read: impl FnMut() -> Option<Outputs>, wait: impl FnOnce()) -> bool {
         let Some(current) = read() else {
             return false;
@@ -429,33 +446,16 @@ pub fn touches_outputs(line: &str) -> bool {
     line.contains(" on sink #") || line.contains(" on card #") || line.contains(" on server")
 }
 
-fn subscribe() -> std::io::Result<mpsc::Receiver<()>> {
-    let mut child = Command::new("pactl")
-        .arg("subscribe")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("pactl subscribe has no output"))?;
-    let (lines, inbox) = mpsc::channel::<()>();
-    let reader = std::thread::Builder::new().name("glide-headset-pactl".into()).spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if touches_outputs(&line) && lines.send(()).is_err() {
-                break;
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    });
-    reader.map(|_| inbox)
-}
-
-fn follow_jack(inbox: &mpsc::Receiver<()>, sink: &impl Fn(Event)) {
+fn follow_jack(inbox: &mpsc::Receiver<AudioEvent>, sink: &impl Fn(Event)) {
     let mut watch = JackWatch::default();
     watch.observe(snapshot, || {});
-    while inbox.recv().is_ok() {
-        while inbox.recv_timeout(SINK_DEBOUNCE).is_ok() {}
+    while let Ok(event) = inbox.recv() {
+        if !watch.concerned_by(&event, Instant::now()) {
+            continue;
+        }
+        while let Ok(event) = inbox.recv_timeout(SINK_DEBOUNCE) {
+            watch.concerned_by(&event, Instant::now());
+        }
         if watch.observe(snapshot, || std::thread::sleep(UNPLUG_CONFIRM)) {
             sink(Event::Unplugged(Output::Jack));
         }
@@ -463,23 +463,12 @@ fn follow_jack(inbox: &mpsc::Receiver<()>, sink: &impl Fn(Event)) {
 }
 
 fn watch_jack(sink: impl Fn(Event) + Send + 'static) -> anyhow::Result<()> {
-    std::thread::Builder::new().name("glide-headset-jack".into()).spawn(move || {
-        let mut delay = Duration::ZERO;
-        loop {
-            let started = Instant::now();
-            match subscribe() {
-                Ok(inbox) => follow_jack(&inbox, &sink),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::info!("pactl is not installed; headphone unplugging is not watched");
-                    return;
-                }
-                Err(err) => tracing::debug!("pactl subscribe did not start: {err}"),
-            }
-            delay = glide_system::status_hooks::next_delay(delay, started.elapsed());
-            tracing::info!("pactl subscribe ended; watching headphones again in {delay:?}");
-            std::thread::sleep(delay);
-        }
-    })?;
+    if !glide_config::on_path("pactl") {
+        tracing::info!("pactl is not installed; headphone unplugging is not watched");
+        return Ok(());
+    }
+    let inbox = glide_system::status_hooks::follow_audio();
+    std::thread::Builder::new().name("glide-headset-jack".into()).spawn(move || follow_jack(&inbox, &sink))?;
     Ok(())
 }
 
@@ -806,6 +795,26 @@ mod tests {
         let pulled = outputs("not available", "[Out] Speaker", "alsa_output.analog");
         let mut watch = JackWatch::default();
         assert!(!watch.observe(reads(vec![Some(pulled)]), || panic!("nothing to compare with")));
+    }
+
+    #[test]
+    fn a_volume_change_is_looked_at_only_while_headphones_may_be_in_use() {
+        let volume = AudioEvent::Line("Event 'change' on sink #56".into());
+        let card = AudioEvent::Line("Event 'change' on card #45".into());
+        let now = Instant::now();
+        let mut watch = JackWatch::default();
+        assert!(watch.concerned_by(&volume, now), "nothing is known yet");
+        let speaker = outputs("not available", "[Out] Speaker", "alsa_output.analog");
+        watch.observe(reads(vec![Some(speaker.clone())]), || {});
+        assert!(!watch.concerned_by(&volume, now));
+        assert!(watch.concerned_by(&card, now), "a plug is a change of the card");
+        assert!(watch.concerned_by(&volume, now), "the sink switches its port a moment later");
+        assert!(!watch.concerned_by(&volume, now + PORT_SWITCH));
+        let plugged = outputs("available", "[Out] Headphones", "alsa_output.analog");
+        watch.observe(reads(vec![Some(plugged)]), || {});
+        assert!(watch.concerned_by(&volume, now + PORT_SWITCH));
+        assert!(watch.concerned_by(&AudioEvent::Started, now));
+        assert!(!watch.observe(reads(vec![Some(speaker)]), || panic!("a new sound server is a new start")));
     }
 
     #[test]

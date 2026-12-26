@@ -379,14 +379,26 @@ pub struct GlideState {
 pub struct WakeTimer {
     deadline: Option<std::time::Instant>,
     token: Option<smithay::reexports::calloop::RegistrationToken>,
+    fired: Option<std::time::Instant>,
+    bars_fired: Option<std::time::Instant>,
 }
 
 impl WakeTimer {
+    fn earliest_after(
+        fired: Option<std::time::Instant>, wakes: impl Iterator<Item = std::time::Instant>,
+    ) -> Option<std::time::Instant> {
+        wakes.filter(|at| fired.is_none_or(|fired| *at > fired)).min()
+    }
+
     fn waits_for(&self, deadline: Option<std::time::Instant>) -> bool {
         self.deadline == deadline
     }
 
-    const fn fired(&mut self) {
+    const fn fire(&mut self, bars_only: bool) {
+        self.bars_fired = self.deadline.take();
+        if !bars_only {
+            self.fired = self.bars_fired;
+        }
         self.token = None;
     }
 }
@@ -400,6 +412,7 @@ pub struct SessionServices {
     pub face_unlock: crate::face_unlock::FaceUnlock,
     pub presenter: Option<((f64, f64), std::time::Instant, smithay::output::Output)>,
     pub wake_timer: WakeTimer,
+    pub clock: Option<smithay::reexports::calloop::RegistrationToken>,
     pub launcher_catalogue: Option<Arc<crate::launcher::catalogue::Catalogue>>,
     pub launcher_epoch: u64,
     pub launcher_loads: u32,
@@ -452,8 +465,10 @@ pub struct SessionServices {
     pub tiled_from: HashMap<glide_layout::WindowId, glide_layout::Rectangle>,
     pub osd: crate::osd::Osd,
     pub find_cursor: crate::find_cursor::Finder,
+    pub overview_scroll: crate::system_info::ScrollAccumulator,
+    pub swallowed_buttons: Vec<u32>,
     pub super_tap: crate::super_keys::SuperTap,
-    pub lid_closed: bool,
+    pub lid: crate::lid::Lid,
     pub appearance_schedule: bool,
     pub lid_hidden: Vec<Output>,
     pub arrangement: crate::config::Arrangement,
@@ -690,6 +705,59 @@ impl GlideState {
         }
 
         self.apply_keyboard_focus();
+        self.sync_surface_scales();
+        self.refresh_idle_inhibit();
+    }
+
+    fn output_of_window(&self, id: glide_layout::WindowId) -> Option<&Output> {
+        let area = logical_rect(self.layout.output_geometry_for_window(id));
+        self.space.outputs().find(|output| self.space.output_geometry(output) == Some(area))
+    }
+
+    fn output_showing(&self, surface: &WlSurface) -> Option<Output> {
+        let lock = self.session_lock.as_ref();
+        self.toplevel_window_of(surface)
+            .and_then(|id| self.output_of_window(id))
+            .or_else(|| {
+                self.space.outputs().find(|output| {
+                    layer_map_for_output(output).layer_for_surface(surface, WindowSurfaceType::ALL).is_some()
+                })
+            })
+            .or_else(|| lock?.surfaces.iter().find(|(_, lock)| lock.wl_surface() == surface).map(|(output, _)| output))
+            .cloned()
+            .or_else(|| self.pointer_output().map(|(output, _)| output))
+    }
+
+    pub(crate) fn sync_surface_scale(&self, surface: &WlSurface) {
+        let Some(output) = self.output_showing(surface) else {
+            return;
+        };
+        with_states(surface, |states| prefer_scale_of(&output, states));
+    }
+
+    pub(crate) fn sync_cursor_scale(&self) {
+        if let smithay::input::pointer::CursorImageStatus::Surface(surface) = &self.cursor_status {
+            self.sync_surface_scale(surface);
+        }
+    }
+
+    pub(crate) fn sync_surface_scales(&self) {
+        for (&id, window) in &self.window_map {
+            if let Some(output) = self.output_of_window(id) {
+                window.window().with_surfaces(|_, states| prefer_scale_of(output, states));
+            }
+        }
+        for output in self.space.outputs() {
+            for layer in layer_map_for_output(output).layers() {
+                layer.with_surfaces(|_, states| prefer_scale_of(output, states));
+            }
+        }
+        for (output, lock) in self.session_lock.iter().flat_map(|lock| &lock.surfaces) {
+            smithay::desktop::utils::with_surfaces_surface_tree(lock.wl_surface(), |_, states| {
+                prefer_scale_of(output, states);
+            });
+        }
+        self.sync_cursor_scale();
     }
 
     pub fn cleanup_dead_windows(&mut self) {
@@ -794,6 +862,12 @@ impl GlideState {
     #[must_use]
     pub const fn screen_locked(&self) -> bool {
         self.session_lock.is_some() || self.greeter.is_some()
+    }
+
+    #[must_use]
+    pub fn desktop_hidden(&self) -> bool {
+        self.session_lock.is_some()
+            || self.greeter.as_ref().is_some_and(|greeter| !(greeter.is_lock() && greeter.is_translucent()))
     }
 
     pub fn apply_keyboard_focus(&mut self) {
@@ -1164,6 +1238,7 @@ impl GlideState {
         if !self.layout.open_overview() {
             return None;
         }
+        self.session.overview_scroll = crate::system_info::ScrollAccumulator::default();
         let entries = self.overview_entries(place);
         let ui = crate::overview::OverviewUi::new(
             &entries,
@@ -1526,9 +1601,16 @@ impl GlideState {
         self.queue_redraw();
     }
 
+    fn is_surface_shown(&self, surface: &WlSurface) -> bool {
+        smithay::utils::IsAlive::alive(surface)
+            && self
+                .toplevel_window_of(surface)
+                .map_or_else(|| self.layer_for_surface(surface).is_some(), |id| self.layout.is_visible(id))
+    }
+
     #[must_use]
     pub fn is_idle_inhibited(&self) -> bool {
-        self.idle_inhibited_surfaces.iter().any(smithay::utils::IsAlive::alive)
+        self.idle_inhibited_surfaces.iter().any(|surface| self.is_surface_shown(surface))
             || self.session.screensaver.as_ref().is_some_and(crate::screensaver::Handle::inhibited)
     }
 
@@ -1537,7 +1619,7 @@ impl GlideState {
         let mut apps: Vec<String> = self
             .idle_inhibited_surfaces
             .iter()
-            .filter(|surface| smithay::utils::IsAlive::alive(*surface))
+            .filter(|surface| self.is_surface_shown(surface))
             .filter_map(|surface| self.surface_app_id(surface))
             .collect();
         apps.extend(self.session.screensaver.as_ref().map(crate::screensaver::Handle::apps).unwrap_or_default());
@@ -1556,6 +1638,7 @@ impl GlideState {
         match event {
             Event::Inhibited(_) => self.refresh_idle_inhibit(),
             Event::Lock => self.lock_screen(),
+            Event::Activity if self.screen_locked() => {}
             Event::Activity => {
                 self.idle.activity(std::time::Instant::now());
                 if self.outputs_blanked {
@@ -1892,35 +1975,104 @@ impl GlideState {
         self.queue_animation_redraw();
     }
 
+    pub fn start_clock(&mut self) -> anyhow::Result<()> {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        let token = self
+            .loop_handle
+            .insert_source(Timer::from_duration(clock_tick(self.outputs_blanked)), |_, (), state| {
+                state.tick_clock();
+                TimeoutAction::ToDuration(clock_tick(state.outputs_blanked))
+            })
+            .map_err(|err| anyhow::anyhow!("failed to start the topbar clock: {err}"))?;
+        self.session.clock = Some(token);
+        Ok(())
+    }
+
+    pub fn resume_clock(&mut self) {
+        let Some(token) = self.session.clock.take() else {
+            return;
+        };
+        self.loop_handle.remove(token);
+        self.tick_clock();
+        if let Err(err) = self.start_clock() {
+            tracing::error!("{err}");
+        }
+    }
+
+    fn tick_clock(&mut self) {
+        crate::reap_child_processes();
+        let clock = self.refresh_topbar();
+        let expired = self.notifications.tick();
+        self.tick_wallpaper();
+        let night = self.tick_night_light();
+        let appearance = self.tick_appearance_schedule();
+        let plates = self.tick_icon_plates();
+        let netbird = self.tick_netbird();
+        let dock_icons = self.dock.icons.expire_missing();
+        let shell_icons = self.launcher_icons.expire_missing();
+        if shell_icons {
+            self.forget_launcher_catalogue();
+        }
+        self.keep_launcher_catalogue();
+        self.tick_keychain_idle(std::time::Instant::now());
+        self.tick_network_scans();
+        if clock || expired || night || appearance || plates || netbird || dock_icons || shell_icons {
+            self.queue_redraw();
+        }
+    }
+
     pub fn sync_wake_timer(&mut self) {
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
         let now = glide_ui::clock::now();
+        let cursor = self.next_cursor_frame().map(|left| now + left.max(std::time::Duration::from_millis(1)));
         let shot = self.session.shot.as_ref().and_then(|shot| shot.cache.next_wake());
         let preview = self.session.shot_preview.as_ref().and_then(|preview| preview.next_wake(now));
         let recording = self.session.recording.as_ref().and_then(crate::recording::Session::next_wake);
-        let share = self.session.screen_shares.iter().filter_map(crate::screen_share::Stream::next_wake).min();
-        let cursor = self.next_cursor_frame().map(|left| now + left.max(std::time::Duration::from_millis(1)));
-        let wanted = [self.topbar.next_wake(), self.dock.next_wake(), shot, preview, share, recording, cursor]
-            .into_iter()
-            .flatten()
-            .min();
+        let shares = self.session.screen_shares.iter().filter_map(crate::screen_share::Stream::next_wake);
+        let osd = self.session.osd.wakes().into_iter().chain([self.session.find_cursor.next_wake()]);
+        let single = [self.dock.next_wake(), shot, preview, recording, cursor].into_iter().chain(osd).flatten();
+        let timer = &self.session.wake_timer;
+        let rest = WakeTimer::earliest_after(timer.fired, self.topbar.wakes().chain(shares).chain(single));
+        let bars = WakeTimer::earliest_after(timer.bars_fired, self.topbar.next_bars());
+        let wanted = rest.into_iter().chain(bars).min();
         if self.session.wake_timer.waits_for(wanted) {
             return;
         }
-        if let Some(token) = std::mem::take(&mut self.session.wake_timer).token {
+        if let Some(token) = self.session.wake_timer.token.take() {
             self.loop_handle.remove(token);
         }
+        self.session.wake_timer.deadline = None;
         let Some(at) = wanted else {
             return;
         };
-        let armed = self.loop_handle.insert_source(Timer::from_deadline(at), |_, (), state| {
-            state.session.wake_timer.fired();
-            state.queue_redraw();
+        let bars_only = rest != Some(at);
+        let armed = self.loop_handle.insert_source(Timer::from_deadline(at), move |_, (), state| {
+            state.session.wake_timer.fire(bars_only);
+            if bars_only {
+                state.queue_bars_redraw();
+            } else {
+                state.queue_redraw();
+            }
             TimeoutAction::Drop
         });
         match armed {
-            Ok(token) => self.session.wake_timer = WakeTimer { deadline: Some(at), token: Some(token) },
+            Ok(token) => {
+                self.session.wake_timer.deadline = Some(at);
+                self.session.wake_timer.token = Some(token);
+            }
             Err(err) => tracing::warn!(?err, "failed to arm the shell wake timer"),
+        }
+    }
+
+    fn queue_bars_redraw(&mut self) {
+        let outputs: Vec<Output> = self
+            .space
+            .outputs()
+            .filter(|output| self.space.output_geometry(output).is_some_and(|area| self.topbar.bars_on(area)))
+            .cloned()
+            .collect();
+        for output in outputs {
+            self.queue_redraw_output(&output);
         }
     }
 
@@ -3175,8 +3327,10 @@ impl GlideState {
     #[must_use]
     pub fn dock_obstructed(&self) -> bool {
         let dock = self.dock.rect(self.dock_area());
-        self.layout
-            .visible_windows()
+        self.window_map
+            .keys()
+            .filter(|id| self.layout.is_visible(**id))
+            .filter_map(|id| self.layout.window_state(*id))
             .any(|state| !state.minimized && logical_rect(state.frame_geometry()).overlaps(dock))
     }
 
@@ -3387,6 +3541,8 @@ impl GlideState {
             self.refresh_topbar();
             self.announce_workspace();
             self.sync_workspaces_if_changed();
+            self.sync_cursor_scale();
+            self.queue_redraw();
         }
     }
 
@@ -3514,24 +3670,6 @@ impl GlideState {
     #[must_use]
     pub fn any_window_open_animating(&self) -> bool {
         self.window_map.values().any(crate::window::GlideWindow::is_open_animating)
-    }
-
-    #[must_use]
-    pub fn any_surface_fading_in(&self) -> bool {
-        use smithay::wayland::shell::wlr_layer::Layer;
-        let popups = self.window_map.values().any(|window| {
-            window.window().toplevel().is_some_and(|toplevel| {
-                PopupManager::popups_for_surface(toplevel.wl_surface())
-                    .any(|(popup, _)| crate::surface_fade::animating(popup.wl_surface()))
-            })
-        });
-        popups
-            || self.space.outputs().any(|output| {
-                let map = layer_map_for_output(output);
-                [Layer::Overlay, Layer::Top].into_iter().any(|layer| {
-                    map.layers_on(layer).any(|surface| crate::surface_fade::animating(surface.wl_surface()))
-                })
-            })
     }
 
     pub fn refresh_painter_font(&self) {
@@ -4129,6 +4267,9 @@ impl GlideState {
             && glide_config::facekey::binary().is_some()
             && glide_config::facekey::enrolled(&user.username);
         self.session.face_unlock.begin_lock(std::time::Instant::now());
+        if self.outputs_blanked {
+            self.session.face_unlock.screen_off();
+        }
         let mut ui = crate::greeter::GreeterUi::lock(user, self.shell_palette.1);
         ui.reserve_face(face);
         ui.set_status(self.lock_status());
@@ -4157,6 +4298,7 @@ impl GlideState {
     pub fn wake_face_unlock(&mut self, trigger: crate::face_unlock::Trigger) {
         let allowed = self.greeter.as_ref().is_some_and(crate::greeter::GreeterUi::face_allowed);
         if !allowed
+            || self.outputs_blanked
             || !self.session.face_unlock.config.lock_screen
             || !self.session.face_unlock.wants_start(std::time::Instant::now(), trigger)
         {
@@ -4226,6 +4368,13 @@ impl GlideState {
                     if face.is_none() {
                         greeter.reserve_face(false);
                     }
+                }
+            }
+            Outcome::Rest => {
+                if let Some(greeter) =
+                    self.greeter.as_mut().filter(|greeter| greeter.face() == Some(crate::greeter::FaceState::Looking))
+                {
+                    greeter.set_face(None);
                 }
             }
             Outcome::Unlock => {
@@ -4434,10 +4583,15 @@ impl GlideState {
 
     pub fn tick_idle(&mut self) {
         use crate::{idle::Step, system_info::BatteryState};
-        let inhibited = self.is_idle_inhibited() || self.topbar.caffeinated() || self.session.cast.keeps_awake();
+        let holds = crate::idle::Holds {
+            inhibited: self.is_idle_inhibited() || self.topbar.caffeinated(),
+            casting: self.session.cast.keeps_awake(),
+        };
+        let under_lock =
+            self.session_lock.is_some() || self.greeter.as_ref().is_some_and(crate::greeter::GreeterUi::is_lock);
         let on_battery =
             self.topbar.system_status().battery.is_some_and(|battery| battery.state == BatteryState::Discharging);
-        for step in self.idle.poll(std::time::Instant::now(), inhibited, on_battery).into_iter().flatten() {
+        for step in self.idle.poll(std::time::Instant::now(), holds, under_lock, on_battery).into_iter().flatten() {
             match step {
                 Step::Blank => {
                     tracing::info!("idle timeout reached; blanking outputs");
@@ -4986,6 +5140,16 @@ impl GlideState {
                 for waiter in stream.waiters.0.drain(..) {
                     crate::ipc::reply(&waiter, &answer);
                 }
+                stream.running = false;
+            }
+            glide_cast::share::Event::Rate(fps) => stream.options.framerate = fps,
+            glide_cast::share::Event::Running(running) => {
+                stream.running = running;
+                stream.missed = false;
+                let output = stream.output().clone();
+                if running {
+                    self.queue_redraw_output(&output);
+                }
             }
             glide_cast::share::Event::Failed(reason) => {
                 tracing::error!(%reason, "screen sharing failed");
@@ -5276,13 +5440,17 @@ pub fn client_is_unrestricted(client: &smithay::reexports::wayland_server::Clien
 
 impl FractionalScaleHandler for GlideState {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let scale = self.space.outputs().next().map_or(1.0, |output| output.current_scale().fractional_scale());
-        with_states(&surface, |states| {
-            with_fractional_scale(states, |fractional| {
-                fractional.set_preferred_scale(scale);
-            });
-        });
+        self.sync_surface_scale(&surface);
     }
+}
+
+const fn clock_tick(blanked: bool) -> std::time::Duration {
+    if blanked { std::time::Duration::from_secs(5) } else { crate::qs_net::PAGE_TICK }
+}
+
+fn prefer_scale_of(output: &Output, states: &smithay::wayland::compositor::SurfaceData) {
+    let scale = output.current_scale().fractional_scale();
+    with_fractional_scale(states, |fractional| fractional.set_preferred_scale(scale));
 }
 
 pub const BATTERY_NOTICE_ID: u32 = u32::MAX - 3;
@@ -5330,19 +5498,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_wake_that_fired_does_not_hold_back_the_others() {
+        let base = std::time::Instant::now();
+        let at = |ms| base + std::time::Duration::from_millis(ms);
+        let next = |fired, wakes: &[u64]| super::WakeTimer::earliest_after(fired, wakes.iter().map(|ms| at(*ms)));
+        let mut timer = super::WakeTimer { deadline: next(None, &[5, 9]), ..Default::default() };
+        assert_eq!(timer.deadline, Some(at(5)), "a deadline that already passed still fires");
+        timer.fire(false);
+        assert!(timer.waits_for(None));
+        assert_eq!(next(timer.fired, &[5, 9]), Some(at(9)), "a source that kept its old deadline is ignored");
+        assert_eq!(next(timer.bars_fired, &[5]), None);
+        timer.deadline = Some(at(20));
+        timer.fire(true);
+        assert_eq!(next(timer.fired, &[9]), Some(at(9)), "a step of the bars does not use up another wake");
+        assert_eq!(next(timer.bars_fired, &[20, 30]), Some(at(30)));
+    }
+
+    #[test]
     fn a_wake_deadline_that_fired_is_not_armed_again_while_nothing_redraws_its_owner() {
         let due = std::time::Instant::now();
         let mut timer = WakeTimer::default();
         assert!(timer.waits_for(None), "nothing to arm at rest");
         assert!(!timer.waits_for(Some(due)), "a new deadline is armed");
         timer.deadline = Some(due);
-        timer.fired();
+        assert!(!timer.waits_for(None), "a withdrawn one is forgotten");
+        timer.fire(false);
+        let next = |wakes: &[std::time::Instant]| WakeTimer::earliest_after(timer.fired, wakes.iter().copied());
         assert!(
-            timer.waits_for(Some(due)),
+            timer.waits_for(next(&[due])),
             "a bar that is not drawn keeps its old deadline and must not spin the loop"
         );
-        assert!(!timer.waits_for(Some(due + std::time::Duration::from_secs(1))), "the next deadline is armed");
-        assert!(!timer.waits_for(None), "and a withdrawn one is forgotten");
+        let later = due + std::time::Duration::from_secs(1);
+        assert!(!timer.waits_for(next(&[due, later])), "the next deadline is armed");
     }
 
     #[test]

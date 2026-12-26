@@ -41,7 +41,7 @@ impl PointerConstraintsHandler for GlideState {
             .find(|window| window.wl_surface().as_deref() == Some(hint_surface))
             .and_then(|window| {
                 let loc = self.space.element_location(window)?;
-                Some(loc.to_f64() + window.geometry().loc.to_f64())
+                Some((loc - window.geometry().loc).to_f64())
             })
             .or_else(|| {
                 self.space.outputs().find_map(|output| {

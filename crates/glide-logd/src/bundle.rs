@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -17,6 +17,8 @@ use crate::{journal, store::dir_recursive_bytes};
 
 const DEFAULT_MAX_FILE_BYTES: usize = 256 * 1024;
 const BUNDLE_TAIL_BYTES: usize = 2 * 1024 * 1024;
+const PRIVATE_DIR: u32 = 0o700;
+const PRIVATE_FILE: u32 = 0o600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrashBundleManifest {
@@ -42,7 +44,8 @@ pub fn detect_trigger(entry: &LogEntry) -> Option<String> {
     }
 
     if entry.source == "journal-kernel" {
-        if msg_lower.contains("pcie bus error") || msg_lower.contains("aer:") || msg_lower.contains("aer ") {
+        let error = msg_lower.contains("error");
+        if msg_lower.contains("pcie bus error") || (msg_lower.contains("aer:") && error) {
             return Some("kernel-pcie-aer".to_owned());
         }
         if msg_lower.contains("out of memory")
@@ -51,11 +54,11 @@ pub fn detect_trigger(entry: &LogEntry) -> Option<String> {
         {
             return Some("kernel-oom".to_owned());
         }
-        if msg_lower.contains("xid")
-            || msg_lower.contains("nvrm")
+        if msg_lower.contains("nvrm: xid")
+            || (msg_lower.contains("nvrm") && (error || msg_lower.contains("fail")))
             || msg_lower.contains("gpu hang")
             || msg_lower.contains("gpu reset")
-            || msg_lower.contains("drm:.*error")
+            || (msg_lower.contains("drm:") && error)
             || (msg_lower.contains("drm") && entry.level >= LogLevel::Error)
             || msg_lower.contains("hung_task")
         {
@@ -82,7 +85,10 @@ pub fn detect_trigger(entry: &LogEntry) -> Option<String> {
         return Some("drm-gpu-error".to_owned());
     }
 
-    if (entry.source == "compositor" || entry.source == "greeter") && entry.level >= LogLevel::Error {
+    if (entry.source == "compositor" || entry.source == "greeter")
+        && entry.level >= LogLevel::Error
+        && entry.target.starts_with("glide")
+    {
         return Some("compositor-error".to_owned());
     }
 
@@ -196,24 +202,45 @@ pub fn prune_bundles(bundle_dirs: &[PathBuf], keep: usize) {
     }
 }
 
+fn create_private(path: &Path) -> std::io::Result<File> {
+    File::options().write(true).create_new(true).mode(PRIVATE_FILE).open(path)
+}
+
+pub fn make_bundles_private(bundle_dirs: &[PathBuf]) {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let own = unsafe { libc::geteuid() };
+    let restrict = |path: &Path| {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let mode = if meta.is_dir() { PRIVATE_DIR } else { PRIVATE_FILE };
+        let open = (meta.is_dir() || meta.is_file()) && meta.uid() == own && meta.mode() & 0o7777 != mode;
+        open && fs::set_permissions(path, fs::Permissions::from_mode(mode)).is_ok()
+    };
+    for entry in bundle_dirs.iter().filter_map(|base| fs::read_dir(base).ok()).flatten().flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with("glide-bundle-") && restrict(&path) && path.is_dir() {
+            for file in fs::read_dir(&path).into_iter().flatten().flatten() {
+                restrict(&file.path());
+            }
+        }
+    }
+}
+
 fn write_bundle_to_dir(base: &Path, id: &str, payload: &[(&str, &[u8])]) -> Result<(PathBuf, PathBuf, u64)> {
     fs::create_dir_all(base)?;
     let bundle_dir = base.join(id);
-    fs::create_dir_all(&bundle_dir)?;
-    let _ = fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o755));
+    fs::DirBuilder::new().mode(PRIVATE_DIR).create(&bundle_dir)?;
 
     for (name, bytes) in payload {
-        let file_path = bundle_dir.join(name);
-        let mut f = File::create(&file_path)?;
+        let mut f = create_private(&bundle_dir.join(name))?;
         f.write_all(bytes)?;
         f.flush()?;
         let _ = f.sync_all();
-        let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644));
     }
 
     let archive_path = base.join(format!("{id}.tar.gz"));
     write_tar_gz(&archive_path, id, payload)?;
-    let _ = fs::set_permissions(&archive_path, fs::Permissions::from_mode(0o644));
 
     let total_bytes = dir_recursive_bytes(&bundle_dir) + fs::metadata(&archive_path).map_or(0, |m| m.len());
     Ok((bundle_dir, archive_path, total_bytes))
@@ -221,7 +248,7 @@ fn write_bundle_to_dir(base: &Path, id: &str, payload: &[(&str, &[u8])]) -> Resu
 
 pub fn write_tar_gz(dest: &Path, root_dir: &str, files: &[(&str, &[u8])]) -> Result<()> {
     let tmp = dest.with_extension("tar.gz.tmp");
-    let file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let file = create_private(&tmp).with_context(|| format!("create {}", tmp.display()))?;
     let mut gz = GzEncoder::new(file, Compression::default());
     let mtime = u64::try_from(now_ms().div_euclid(1_000)).unwrap_or(0);
 
@@ -427,6 +454,48 @@ mod tests {
     use super::*;
     use flate2::read::GzDecoder;
 
+    fn entry(source: &str, level: LogLevel, target: &str, message: &str) -> LogEntry {
+        LogEntry {
+            id: 0,
+            ts_ms: 0,
+            ts_iso: String::new(),
+            session_id: String::new(),
+            source: source.into(),
+            level,
+            target: target.into(),
+            thread: None,
+            pid: None,
+            message: message.into(),
+            fields: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn only_lines_that_name_a_failure_ask_for_a_bundle() {
+        let kernel = |message| detect_trigger(&entry("journal-kernel", LogLevel::Info, "kernel", message));
+        for harmless in [
+            "r8169 0000:02:00.0 eth0: RTL8168h/8111h, 98:fa:9b:00:00:00, XID 541, IRQ 89",
+            "pcieport 0000:00:01.0: AER: enabled with IRQ 122",
+            "NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64",
+            "[drm] Initialized i915 1.6.0 for 0000:00:02.0 on minor 1",
+        ] {
+            assert_eq!(kernel(harmless), None, "{harmless}");
+        }
+        for (failure, reason) in [
+            ("pcieport 0000:00:01.0: AER: Uncorrected (Fatal) error received", "kernel-pcie-aer"),
+            ("NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.", "kernel-gpu-error"),
+            ("NVRM: GPU 0000:01:00.0: RmInitAdapter failed! (0x26:0x56:1463)", "kernel-gpu-error"),
+            ("[drm:intel_cpu_fifo_underrun_irq_handler [i915]] *ERROR* CPU pipe A FIFO underrun", "kernel-gpu-error"),
+        ] {
+            assert_eq!(kernel(failure).as_deref(), Some(reason), "{failure}");
+        }
+        let compositor =
+            |target, message| detect_trigger(&entry("compositor", LogLevel::Error, target, message)).is_some();
+        assert!(!compositor("smithay::wayland::shell::xdg", "surface missing from known popups"));
+        assert!(compositor("smithay::backend::drm", "the device is gone"));
+        assert!(compositor("glide::config", "the settings cannot be read"));
+    }
+
     #[test]
     fn pruning_keeps_the_newest_bundles_and_foreign_files() {
         let dir = std::env::temp_dir().join(format!("glide-prune-{}", std::process::id()));
@@ -484,6 +553,16 @@ mod tests {
         assert!(Path::new(&summary.dir_path).is_dir());
         let archive = PathBuf::from(summary.archive_path.as_ref().unwrap());
         assert!(archive.is_file());
+
+        let dir = PathBuf::from(&summary.dir_path);
+        let journal = dir.join("journal-user.json");
+        let modes = || [&dir, &journal, &archive].map(|path| fs::metadata(path).unwrap().mode() & 0o777);
+        assert_eq!(modes(), [0o700, 0o600, 0o600]);
+        for (path, mode) in [(&journal, 0o644), (&archive, 0o644), (&dir, 0o755)] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        make_bundles_private(std::slice::from_ref(&bdir));
+        assert_eq!(modes(), [0o700, 0o600, 0o600], "a bundle of an older version is closed at the next start");
 
         let mut decoder = GzDecoder::new(File::open(&archive).unwrap());
         let mut tar_bytes = Vec::new();

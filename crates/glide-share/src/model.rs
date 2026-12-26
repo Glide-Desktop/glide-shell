@@ -197,7 +197,7 @@ impl Picker {
         }
     }
 
-    pub fn set_screens(&mut self, screens: Vec<Screen>) {
+    pub fn set_screens(&mut self, screens: Vec<Screen>, area: Rect) {
         let name = self.screens.get(self.screen).map(|screen| screen.name.clone());
         self.screen = screens.iter().position(|screen| Some(&screen.name) == name.as_ref()).unwrap_or(0);
         self.screens = screens;
@@ -210,6 +210,7 @@ impl Picker {
         };
         self.focus = self.focus.filter(|focus| !gone(focus));
         self.hovered = None;
+        self.scroll = self.scroll.min(Self::most_scroll(&self.groups(), area.size.w));
     }
 
     #[must_use]
@@ -602,7 +603,7 @@ mod tests {
         assert_eq!((picker.desk(0), picker.shows_home()), (1, false));
         let mut screens = picker.screens().to_vec();
         screens[0].desks.pop();
-        picker.set_screens(screens);
+        picker.set_screens(screens, area());
         assert_eq!(picker.desk(0), 0, "a desktop that is gone falls back to the active one");
     }
 
@@ -637,9 +638,19 @@ mod tests {
         let mut screens = picker.screens().to_vec();
         screens[0].desks[0].insert(0, entry(60));
         screens.reverse();
-        picker.set_screens(screens);
+        picker.set_screens(screens, area());
         assert_eq!((picker.screen(), picker.counts()), (1, (1, 4)));
         assert!(picker.marked(2) && !picker.marked(60));
+    }
+
+    #[test]
+    fn a_shelf_that_got_shorter_scrolls_back_into_view() {
+        let mut picker = picker(20);
+        assert!(picker.scroll_by(area(), 100));
+        let mut screens = picker.screens().to_vec();
+        screens.iter_mut().flat_map(|screen| &mut screen.desks).for_each(|desk| desk.truncate(1));
+        picker.set_screens(screens, area());
+        assert_eq!(picker.scroll(), 0);
     }
 
     #[test]

@@ -482,7 +482,7 @@ impl DetailPanel {
     }
 
     pub(super) fn is_animating(&self) -> bool {
-        self.slide.is_animating() || self.spinning() || self.accordion.is_animating() || self.scroll.is_animating()
+        self.slide.is_animating() || self.scanning() || self.accordion.is_animating() || self.scroll.is_animating()
     }
 
     fn drawn_offset(&self) -> i32 {
@@ -493,8 +493,14 @@ impl DetailPanel {
         (self.scroll.target().round() as i32).clamp(0, self.overflow.max(0))
     }
 
-    fn spinning(&self) -> bool {
-        self.view.is_some() && (self.scan.running || self.pending.is_some() || self.netbird.row().1)
+    fn scanning(&self) -> bool {
+        self.view == Some(Detail::Wifi) && self.scan.running
+    }
+
+    pub(super) fn spinning(&self) -> bool {
+        self.scanning()
+            || self.view.is_some() && self.pending.is_some()
+            || self.view == Some(Detail::Vpn) && self.netbird.row().1
             || self.radio_pending.is_some()
     }
 
@@ -1304,7 +1310,6 @@ impl Topbar {
         }
         panel.scan.age = age;
         panel.bump();
-        self.touch();
         true
     }
 
@@ -1821,7 +1826,7 @@ pub(super) fn push_spinner<R>(
     R: crate::raster::ShellRenderer,
 {
     let colour = topbar.theme.active_background;
-    let step = u8::try_from(now_ms() % SPIN_PERIOD_MS * u128::from(SPIN_STEPS) / SPIN_PERIOD_MS).unwrap_or(0);
+    let step = spin_step(now_ms());
     let side = at.size.w;
     let Some(buffer) = topbar
         .qs_spin_cache
@@ -1841,7 +1846,7 @@ fn push_marks<R>(
 {
     let colour = topbar.theme.active_background;
     let ms = now_ms();
-    let step = u8::try_from(ms % SPIN_PERIOD_MS * u128::from(SPIN_STEPS) / SPIN_PERIOD_MS).unwrap_or(0);
+    let step = spin_step(ms);
     for spinner in &marks.spinners {
         if !clip.contains(spinner.loc) {
             continue;
@@ -2393,6 +2398,16 @@ pub(super) fn motion_marks(panel: &DetailPanel, items: &[DetailItem], painter: &
 
 pub(super) fn now_ms() -> u128 {
     glide_ui::clock::now().saturating_duration_since(*SPIN_EPOCH).as_millis()
+}
+
+pub(super) fn spin_step(ms: u128) -> u8 {
+    u8::try_from(ms % SPIN_PERIOD_MS * u128::from(SPIN_STEPS) / SPIN_PERIOD_MS).unwrap_or(0)
+}
+
+pub(super) fn next_change<T: PartialEq>(shown: impl Fn(u128) -> T) -> std::time::Instant {
+    let now = now_ms();
+    let after = (1..1000).find(|after| shown(now + u128::from(*after)) != shown(now)).unwrap_or(1000);
+    *SPIN_EPOCH + std::time::Duration::from_millis(u64::try_from(now).unwrap_or(0) + after)
 }
 
 static SPIN_EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
@@ -3422,8 +3437,14 @@ mod tests {
         let idle = marks(&bar);
         assert!(idle.spinners.is_empty() && idle.sweep.is_none());
         bar.begin_connect("Cafe");
+        assert!(bar.qs_panel.spinning() && !bar.qs_panel.scan.running);
+        let step = std::time::Duration::from_millis((SPIN_PERIOD_MS / u128::from(SPIN_STEPS) + 1) as u64);
+        let wake = bar.wakes().min().expect("a timer turns the spinner");
+        assert!(wake <= glide_ui::clock::now() + step);
+        let at = wake.duration_since(*SPIN_EPOCH).as_millis();
+        assert_ne!(spin_step(at), spin_step(at - 1), "and wakes when it shows the next picture");
         bar.apply_net_event(NetEvent::WifiScanning(true));
-        assert!(bar.qs_panel.spinning() && bar.qs_panel.is_animating(), "the frame pump runs while it spins");
+        assert!(bar.qs_panel.spinning() && bar.qs_panel.is_animating(), "the frame pump runs for the smooth sweep");
         let busy = marks(&bar);
         assert_eq!(busy.spinners.len(), 2, "the connecting row and the section");
         assert!(busy.sweep.is_some());

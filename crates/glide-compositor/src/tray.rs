@@ -42,6 +42,7 @@ pub struct TrayService {
     known: BTreeSet<String>,
     icon_theme: Arc<Mutex<Option<String>>>,
     xembed: Option<crate::xembed::Bridge>,
+    x11: bool,
     menus: HashMap<String, Source>,
     pending: Option<(u16, Source, Instant, (i32, i32))>,
     open: Option<Source>,
@@ -188,6 +189,19 @@ pub fn wants_menu(icon: &TrayIcon, button: TrayButton) -> bool {
 }
 
 impl GlideState {
+    pub fn allow_x11_tray(&mut self, wanted: bool) {
+        self.tray.x11 = std::env::var_os("DISPLAY").is_some();
+        self.sync_x11_tray(wanted);
+    }
+
+    fn sync_x11_tray(&mut self, wanted: bool) {
+        if !wanted || !self.tray.x11 {
+            self.tray.xembed = None;
+        } else if self.tray.xembed.is_none() {
+            self.tray.xembed = crate::xembed::Bridge::start();
+        }
+    }
+
     pub fn configure_tray(&mut self, topbar: &crate::config::TopbarConfig, icon_theme: Option<String>) {
         if self.topbar.set_tray_enabled(topbar.tray) {
             self.queue_redraw();
@@ -198,11 +212,7 @@ impl GlideState {
             *current = icon_theme;
             changed
         };
-        if topbar.tray && self.tray.xembed.is_none() {
-            self.tray.xembed = crate::xembed::Bridge::start();
-        } else if !topbar.tray {
-            self.tray.xembed = None;
-        }
+        self.sync_x11_tray(topbar.tray);
         let waiting = self.tray.retry.is_some();
         if topbar.tray && !self.tray.started && !waiting {
             self.start_tray();

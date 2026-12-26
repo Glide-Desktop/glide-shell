@@ -127,17 +127,46 @@ pub struct Backdrop<'a> {
 impl Backdrop<'_> {
     #[must_use]
     pub fn blit(&self, dst: &mut [u8], width: i32, height: i32, radius: f32, rect: Rect, scale: i32) -> bool {
-        let to_src = |v: i32| (f64::from(v) * self.fractional_scale).round() as i32;
-        glide_paint::blit_rounded_backdrop(
-            dst,
-            width * scale,
-            height * scale,
-            radius * scale as f32,
-            self.pixels,
-            self.width,
-            self.height,
-            (to_src(rect.loc.x), to_src(rect.loc.y), to_src(rect.size.w).max(1), to_src(rect.size.h).max(1)),
-        )
+        let (dst_w, dst_h) = (width * scale, height * scale);
+        let Some(patch) = self.patch(dst_w, dst_h, rect) else {
+            return false;
+        };
+        let whole = (0, 0, dst_w, dst_h);
+        glide_paint::blit_rounded_backdrop(dst, dst_w, dst_h, radius * scale as f32, &patch, dst_w, dst_h, whole)
+    }
+
+    fn patch(&self, width: i32, height: i32, rect: Rect) -> Option<Vec<u8>> {
+        let row = usize::try_from(self.width).ok().filter(|row| *row > 0)? * 4;
+        let rows = usize::try_from(self.height).ok().filter(|rows| *rows > 0)?;
+        if width <= 0 || height <= 0 || self.pixels.len() < row * rows {
+            return None;
+        }
+        let columns = self.samples(rect.loc.x, rect.size.w, width, self.width);
+        let mut patch = Vec::with_capacity(columns.len() * usize::try_from(height).ok()? * 4);
+        for (above, below, down) in self.samples(rect.loc.y, rect.size.h, height, self.height) {
+            let (above, below) = (&self.pixels[above * row..][..row], &self.pixels[below * row..][..row]);
+            for &(left, right, across) in &columns {
+                for channel in 0..4 {
+                    let mix = |line: &[u8]| {
+                        u32::from(line[left * 4 + channel]) * (256 - across)
+                            + u32::from(line[right * 4 + channel]) * across
+                    };
+                    patch.push(((mix(above) * (256 - down) + mix(below) * down + (1 << 15)) >> 16) as u8);
+                }
+            }
+        }
+        Some(patch)
+    }
+
+    fn samples(&self, start: i32, length: i32, count: i32, limit: i32) -> Vec<(usize, usize, u32)> {
+        let last = f64::from(limit - 1);
+        (0..count)
+            .map(|index| {
+                let along = f64::from(start) + (f64::from(index) + 0.5) * f64::from(length) / f64::from(count);
+                let at = (along * self.fractional_scale - 0.5).clamp(0.0, last);
+                (at.floor() as usize, at.ceil() as usize, (at.fract() * 256.0).round() as u32)
+            })
+            .collect()
     }
 }
 
@@ -296,6 +325,23 @@ impl<B: AsMut<[u8]>> Canvas<'_, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_backdrop_is_drawn_smoothly_at_the_place_it_covers() {
+        let pixels: Vec<u8> = [0u8, 100, 200, 200].into_iter().flat_map(|shade| [shade, shade, shade, 255]).collect();
+        let backdrop = Backdrop { pixels: &pixels, width: 4, height: 1, fractional_scale: 0.25, generation: 1 };
+        let area = Rectangle::new((2, 0).into(), (8, 1).into());
+        let shades = |scale: i32| {
+            let mut dst = vec![0; (8 * scale * scale * 4) as usize];
+            assert!(backdrop.blit(&mut dst, 8, 1, 0.0, area, scale));
+            dst.chunks_exact(4).map(|pixel| pixel[0]).collect::<Vec<_>>()
+        };
+        let drawn = shades(1);
+        assert_eq!(drawn, [13, 38, 63, 88, 113, 138, 163, 188]);
+        assert!(shades(2).windows(2).take(15).all(|pair| pair[0] <= pair[1] && pair[1] - pair[0] <= 13));
+        let missing = Backdrop { width: 5, ..backdrop };
+        assert!(!missing.blit(&mut [0; 32], 8, 1, 0.0, area, 1), "too few pixels");
+    }
 
     fn layers() -> Vec<glide_theme::elevation::ShadowLayer> {
         glide_theme::elevation::layers(glide_theme::elevation::Level::El3, glide_theme::Appearance::Dark)

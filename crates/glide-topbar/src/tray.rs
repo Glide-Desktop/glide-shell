@@ -284,11 +284,13 @@ impl TrayStrip {
             return false;
         }
         let duration = motion::t2();
-        let pending = self.hover_since.is_some_and(|since| since.elapsed() < glide_theme::component::TOOLTIP_DELAY);
         self.moving
-            || pending
             || self.tooltip_reveal.is_animating(motion::t1())
             || self.entries.iter().any(|entry| entry.presence.is_animating(duration))
+    }
+
+    pub(super) fn next_wake(&self) -> Option<Instant> {
+        self.hover_since.filter(|_| self.enabled).map(|since| since + glide_theme::component::TOOLTIP_DELAY)
     }
 
     fn layout(&mut self, right: i32, limit: i32, y: i32) -> &[(u16, Rectangle<i32, Logical>)] {

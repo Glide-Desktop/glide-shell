@@ -17,6 +17,7 @@ use crate::GlideState;
 pub struct WlrGammaControlState {
     global: GlobalId,
     controls: Vec<(ZwlrGammaControlV1, Output)>,
+    ramps: Vec<(Output, Vec<u16>)>,
 }
 
 impl std::fmt::Debug for WlrGammaControlState {
@@ -24,6 +25,7 @@ impl std::fmt::Debug for WlrGammaControlState {
         f.debug_struct("WlrGammaControlState")
             .field("global", &self.global)
             .field("controls", &self.controls.len())
+            .field("ramps", &self.ramps.len())
             .finish()
     }
 }
@@ -35,7 +37,7 @@ impl WlrGammaControlState {
         D: GlobalDispatch<ZwlrGammaControlManagerV1, GlobalData> + 'static,
     {
         let global = display.create_global::<D, ZwlrGammaControlManagerV1, _>(1, GlobalData);
-        Self { global, controls: Vec::new() }
+        Self { global, controls: Vec::new(), ramps: Vec::new() }
     }
 
     fn output_of(&self, resource: &ZwlrGammaControlV1) -> Option<Output> {
@@ -101,7 +103,11 @@ impl Dispatch<ZwlrGammaControlV1, GlobalData> for GlideState {
         };
         match read_ramp(fd, size as usize) {
             Some(ramp) => {
-                if !state.apply_gamma(&output, &ramp) {
+                if state.apply_gamma(&output, &ramp) {
+                    let ramps = &mut state.protocols.wlr_gamma_control_state.ramps;
+                    ramps.retain(|(held, _)| held != &output);
+                    ramps.push((output, ramp));
+                } else {
                     resource.failed();
                 }
             }
@@ -114,8 +120,18 @@ impl Dispatch<ZwlrGammaControlV1, GlobalData> for GlideState {
         let output = gamma.output_of(resource);
         gamma.controls.retain(|(control, _)| control != resource);
         if let Some(output) = output {
+            gamma.ramps.retain(|(held, _)| held != &output);
             state.reset_gamma(&output);
             state.paint_night_light();
+        }
+    }
+}
+
+impl GlideState {
+    pub(crate) fn restore_gamma(&mut self) {
+        self.paint_night_light();
+        for (output, ramp) in self.protocols.wlr_gamma_control_state.ramps.clone() {
+            self.apply_gamma(&output, &ramp);
         }
     }
 }

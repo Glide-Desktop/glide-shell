@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use smithay::{
     desktop::Space,
@@ -15,8 +16,11 @@ use smithay::{
         },
     },
     reexports::{wayland_protocols::xdg::shell::server::xdg_toplevel, wayland_server::protocol::wl_surface::WlSurface},
-    utils::{Logical, Point, Rectangle, Size},
-    wayland::{compositor, shell::xdg::SurfaceCachedState},
+    utils::{Logical, Point, Rectangle, Serial, Size},
+    wayland::{
+        compositor,
+        shell::xdg::{SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData},
+    },
 };
 
 use crate::{GlideState, focus::PointerFocusTarget, state::window_surface, window::GlideWindow};
@@ -90,12 +94,26 @@ pub fn keep_aspect(
     Size::from((width.round() as i32, height.round() as i32))
 }
 
+const CONFIGURE_WAIT: Duration = Duration::from_millis(100);
+
+fn committed_serial(xdg: &ToplevelSurface) -> Option<Serial> {
+    xdg.with_cached_state(|state| state.last_acked.as_ref().map(|configure| configure.serial))
+}
+
+fn last_sent_serial(xdg: &ToplevelSurface) -> Option<Serial> {
+    compositor::with_states(xdg.wl_surface(), |states| {
+        let role = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
+        role.pending_configures().last().or(role.last_acked.as_ref()).map(|configure| configure.serial)
+    })
+}
+
 struct ResizeCore {
     start: Point<f64, Logical>,
     window: GlideWindow,
     edges: ResizeEdge,
     initial_rect: Rectangle<i32, Logical>,
     last_window_size: Size<i32, Logical>,
+    sent_at: Option<Instant>,
     finished: bool,
 }
 
@@ -106,7 +124,7 @@ impl ResizeCore {
         ResizeSurfaceState::with(window_surface(&window), |state| {
             *state = ResizeSurfaceState::Resizing { edges, initial_rect };
         });
-        Self { start, window, edges, initial_rect, last_window_size: initial_rect.size, finished: false }
+        Self { start, window, edges, initial_rect, last_window_size: initial_rect.size, sent_at: None, finished: false }
     }
 
     fn motion(&mut self, location: Point<f64, Logical>) {
@@ -163,7 +181,10 @@ impl ResizeCore {
             state.size = Some(self.last_window_size);
         });
 
-        xdg.send_pending_configure();
+        let waiting = self.sent_at.is_some_and(|at| at.elapsed() < CONFIGURE_WAIT);
+        if (!waiting || committed_serial(xdg) == last_sent_serial(xdg)) && xdg.send_pending_configure().is_some() {
+            self.sent_at = Some(Instant::now());
+        }
     }
 
     fn finish(&mut self) {
@@ -183,9 +204,11 @@ impl ResizeCore {
         });
 
         xdg.send_pending_configure();
+        let serial = last_sent_serial(xdg);
 
         ResizeSurfaceState::with(xdg.wl_surface(), |state| {
-            *state = ResizeSurfaceState::WaitingForLastCommit { edges: self.edges, initial_rect: self.initial_rect };
+            *state =
+                ResizeSurfaceState::WaitingForLastCommit { edges: self.edges, initial_rect: self.initial_rect, serial };
         });
     }
 }
@@ -280,6 +303,7 @@ enum ResizeSurfaceState {
     WaitingForLastCommit {
         edges: ResizeEdge,
         initial_rect: Rectangle<i32, Logical>,
+        serial: Option<Serial>,
     },
 }
 
@@ -296,11 +320,13 @@ impl ResizeSurfaceState {
         })
     }
 
-    fn commit(&mut self) -> Option<(ResizeEdge, Rectangle<i32, Logical>)> {
+    fn commit(&mut self, committed: Option<Serial>) -> Option<(ResizeEdge, Rectangle<i32, Logical>)> {
         match *self {
             Self::Resizing { edges, initial_rect } => Some((edges, initial_rect)),
-            Self::WaitingForLastCommit { edges, initial_rect } => {
-                *self = Self::Idle;
+            Self::WaitingForLastCommit { edges, initial_rect, serial } => {
+                if serial.is_none_or(|serial| committed.is_some_and(|committed| committed >= serial)) {
+                    *self = Self::Idle;
+                }
 
                 Some((edges, initial_rect))
             }
@@ -310,13 +336,22 @@ impl ResizeSurfaceState {
 }
 
 pub fn handle_commit(space: &mut Space<GlideWindow>, surface: &WlSurface) -> Option<()> {
-    let (edges, initial_rect) = ResizeSurfaceState::with(surface, ResizeSurfaceState::commit)?;
+    if ResizeSurfaceState::with(surface, |state| *state == ResizeSurfaceState::Idle) {
+        return None;
+    }
+    let window = space.elements().find(|w| window_surface(w) == surface).cloned()?;
+    let xdg = window.toplevel()?;
+    let committed = committed_serial(xdg);
+    let resizing = ResizeSurfaceState::with(surface, |state| matches!(state, ResizeSurfaceState::Resizing { .. }));
+    if resizing && committed == last_sent_serial(xdg) {
+        xdg.send_pending_configure();
+    }
+
+    let (edges, initial_rect) = ResizeSurfaceState::with(surface, |state| state.commit(committed))?;
 
     if !edges.intersects(ResizeEdge::TOP_LEFT) {
         return Some(());
     }
-
-    let window = space.elements().find(|w| window_surface(w) == surface).cloned()?;
 
     let mut window_loc = space.element_location(&window)?;
     let geometry = window.geometry();
@@ -350,6 +385,21 @@ mod tests {
     }
 
     const WIDE: f64 = 16.0 / 9.0;
+
+    #[test]
+    fn the_window_follows_the_edge_until_the_last_size_is_committed() {
+        let (edges, initial_rect) = (ResizeEdge::LEFT, Rectangle::from_size(size(800, 600)));
+        let last = Serial::from(7);
+        let mut state = ResizeSurfaceState::WaitingForLastCommit { edges, initial_rect, serial: Some(last) };
+        assert_eq!(state.commit(Some(Serial::from(6))), Some((edges, initial_rect)), "an older size");
+        assert_ne!(state, ResizeSurfaceState::Idle);
+        assert_eq!(state.commit(Some(last)), Some((edges, initial_rect)));
+        assert_eq!(state, ResizeSurfaceState::Idle);
+        assert_eq!(state.commit(Some(last)), None);
+        let mut unsent = ResizeSurfaceState::WaitingForLastCommit { edges, initial_rect, serial: None };
+        assert!(unsent.commit(None).is_some());
+        assert_eq!(unsent, ResizeSurfaceState::Idle, "nothing was sent, so nothing is waited for");
+    }
 
     #[test]
     fn a_side_edge_drives_the_other_dimension() {

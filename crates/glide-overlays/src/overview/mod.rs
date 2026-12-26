@@ -1311,7 +1311,8 @@ impl OverviewUi {
         &mut self, renderer: &mut R, index: usize, rect: Rectangle<i32, Logical>, alpha: f32, scale: Scale<f64>,
         output_scale: i32,
     ) -> Option<OverviewElement<R>> {
-        let (w, h) = (rect.size.w.max(1), rect.size.h.max(1));
+        let settled = self.previews[index].target.size;
+        let (w, h) = (settled.w.max(1), settled.h.max(1));
         let key = RasterKey::new(&self.theme, output_scale);
         let (radius, border, colour) = (self.theme.corner_radius, self.theme.border, self.theme.highlight);
         let preview = &mut self.previews[index];
@@ -1518,8 +1519,14 @@ impl OverviewUi {
         }
 
         let card_alpha = glide_theme::motion::assist(t) as f32 * exit_alpha;
-        if card_alpha > 0.0 {
-            let card = self.page_card();
+        let card = self.page_card();
+        let active = self.active_page();
+        let pages: Vec<Rectangle<f64, Logical>> = (0..self.workspaces.len())
+            .filter(|page| *page != active)
+            .map(|page| moved_by(card, self.page_dx(page)))
+            .filter(|rect| rect.overlaps(output_f))
+            .collect();
+        if card_alpha > 0.0 && !pages.is_empty() {
             let size = (card.size.w.round() as i32, card.size.h.round() as i32);
             let key = RasterKey::new(&theme, output_scale);
             let outdated =
@@ -1528,13 +1535,9 @@ impl OverviewUi {
                 self.page_cards.insert(output_scale, (key, size, memory));
             }
             if let Some((_, size, memory)) = self.page_cards.get(&output_scale) {
-                let active = self.active_page();
-                for page in (0..self.workspaces.len()).filter(|page| *page != active) {
-                    let rect = moved_by(card, self.page_dx(page));
-                    if rect.overlaps(output_f) {
-                        let element = place_in(renderer, rect, *size, memory, card_alpha, scale);
-                        layers.extend(element.map(|element| Layer::chrome(OverviewElement::Buffer(element))));
-                    }
+                for rect in pages {
+                    let element = place_in(renderer, rect, *size, memory, card_alpha, scale);
+                    layers.extend(element.map(|element| Layer::chrome(OverviewElement::Buffer(element))));
                 }
             }
         }

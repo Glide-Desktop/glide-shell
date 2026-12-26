@@ -7,7 +7,7 @@ use smithay::{
     backend::renderer::{
         Bind, ExportMem, Offscreen,
         damage::OutputDamageTracker,
-        gles::{GlesRenderer, GlesTexture},
+        gles::{GlesRenderer, GlesTarget, GlesTexture},
     },
     utils::{Buffer, Rectangle, Transform},
 };
@@ -41,6 +41,102 @@ pub fn save_rgba(rgba: &[u8], width: u32, height: u32, write: bool) -> anyhow::R
     Ok(Saved { path: Some(path), png, preview, image: None })
 }
 
+struct Kept {
+    tracker: OutputDamageTracker,
+    texture: GlesTexture,
+    size: (i32, i32),
+    scale: f64,
+}
+
+#[derive(Default)]
+pub struct Capture {
+    kept: Option<Kept>,
+}
+
+impl Capture {
+    pub(super) fn changed_pixels<E>(
+        &mut self, renderer: &mut GlesRenderer, elements: &[E], size: (i32, i32), scale: f64, clear: [f32; 4],
+        format: Fourcc,
+    ) -> anyhow::Result<Option<Vec<u8>>>
+    where
+        E: smithay::backend::renderer::element::RenderElement<GlesRenderer>,
+    {
+        let kept = self.kept.take().filter(|kept| (kept.size, kept.scale) == (size, scale));
+        let age = usize::from(kept.is_some());
+        let mut kept = match kept {
+            Some(kept) => kept,
+            None => Kept {
+                tracker: OutputDamageTracker::new(size, scale, Transform::Normal),
+                texture: offscreen(renderer, size)?,
+                size,
+                scale,
+            },
+        };
+        let mut target = renderer.bind(&mut kept.texture).context("failed to bind the offscreen capture buffer")?;
+        let changed = kept
+            .tracker
+            .render_output(renderer, &mut target, age, elements, clear)
+            .map_err(|err| anyhow!("failed to render the frame: {err:?}"))?
+            .damage
+            .is_some();
+        let pixels = if changed { Some(read_back(renderer, &target, size, format)?) } else { None };
+        drop(target);
+        self.kept = Some(kept);
+        Ok(pixels)
+    }
+
+    pub(super) fn changed_image<E>(
+        &mut self, renderer: &mut GlesRenderer, elements: &[E], size: (i32, i32), scale: f64, clear: [f32; 4],
+    ) -> Option<glide_shell::image::Image>
+    where
+        E: smithay::backend::renderer::element::RenderElement<GlesRenderer>,
+    {
+        match self.changed_pixels(renderer, elements, size, scale, clear, Fourcc::Abgr8888) {
+            Ok(data) => Some(glide_shell::image::Image {
+                width: u32::try_from(size.0).ok()?,
+                height: u32::try_from(size.1).ok()?,
+                data: data?,
+            }),
+            Err(err) => {
+                tracing::error!(?err, "failed to capture a shared or recorded frame");
+                None
+            }
+        }
+    }
+}
+
+fn offscreen(renderer: &mut GlesRenderer, (width, height): (i32, i32)) -> anyhow::Result<GlesTexture> {
+    if width <= 0 || height <= 0 {
+        return Err(anyhow!("output has no usable size ({width}x{height}), nothing to capture"));
+    }
+    renderer
+        .create_buffer(Fourcc::Abgr8888, (width, height).into())
+        .context("failed to allocate an offscreen capture buffer")
+}
+
+fn read_back(
+    renderer: &mut GlesRenderer, target: &GlesTarget<'_>, size: (i32, i32), format: Fourcc,
+) -> anyhow::Result<Vec<u8>> {
+    let other = if format == Fourcc::Argb8888 { Fourcc::Abgr8888 } else { Fourcc::Argb8888 };
+    let region = Rectangle::<i32, Buffer>::from_size(size.into());
+    let (mapping, swizzle) = match renderer.copy_framebuffer(target, region, format) {
+        Ok(mapping) => (mapping, false),
+        Err(err) => {
+            tracing::debug!(?err, ?format, ?other, "the driver refused a readback format, reading the other one");
+            let mapping = renderer
+                .copy_framebuffer(target, region, other)
+                .context("failed to read back the offscreen capture buffer")?;
+            (mapping, true)
+        }
+    };
+    let data = renderer.map_texture(&mapping).context("failed to map the offscreen capture buffer")?;
+    let mut pixels = data.to_vec();
+    if swizzle {
+        bgra_to_rgba_in_place(&mut pixels);
+    }
+    Ok(pixels)
+}
+
 pub(super) fn capture_frame(
     renderer: &mut GlesRenderer, elements: &[GlideRenderElements], size: (i32, i32), scale: f64, transform: Transform,
 ) -> anyhow::Result<Vec<u8>> {
@@ -53,38 +149,15 @@ pub(super) fn capture_elements<E>(
 where
     E: smithay::backend::renderer::element::RenderElement<GlesRenderer>,
 {
-    let (width, height) = size;
-    if width <= 0 || height <= 0 {
-        return Err(anyhow!("output has no usable size ({width}x{height}), nothing to capture"));
-    }
-
-    let mut texture: GlesTexture = renderer
-        .create_buffer(Fourcc::Abgr8888, (width, height).into())
-        .context("failed to allocate an offscreen capture buffer")?;
+    let mut texture = offscreen(renderer, size)?;
     let mut target = renderer.bind(&mut texture).context("failed to bind the offscreen capture buffer")?;
 
-    let mut tracker = OutputDamageTracker::new((width, height), scale, transform);
+    let mut tracker = OutputDamageTracker::new(size, scale, transform);
     tracker
         .render_output(renderer, &mut target, 0, elements, clear)
         .map_err(|err| anyhow!("failed to render the frame: {err:?}"))?;
 
-    let region = Rectangle::<i32, Buffer>::from_size((width, height).into());
-    let (mapping, swizzle) = match renderer.copy_framebuffer(&target, region, Fourcc::Argb8888) {
-        Ok(mapping) => (mapping, false),
-        Err(err) => {
-            tracing::debug!(?err, "the driver refused a BGRA readback, reading RGBA instead");
-            let mapping = renderer
-                .copy_framebuffer(&target, region, Fourcc::Abgr8888)
-                .context("failed to read back the offscreen capture buffer")?;
-            (mapping, true)
-        }
-    };
-    let data = renderer.map_texture(&mapping).context("failed to map the offscreen capture buffer")?;
-    let mut pixels = data.to_vec();
-    if swizzle {
-        bgra_to_rgba_in_place(&mut pixels);
-    }
-    Ok(pixels)
+    read_back(renderer, &target, size, Fourcc::Argb8888)
 }
 
 #[must_use]

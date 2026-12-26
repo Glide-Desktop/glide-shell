@@ -18,7 +18,8 @@ use smithay::{
         },
         touch::{DownEvent, MotionEvent as TouchMotionEvent, UpEvent},
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
+    output::Output,
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size},
     wayland::{
         pointer_constraints::{PointerConstraint, with_pointer_constraint},
         seat::WaylandFocus,
@@ -773,6 +774,7 @@ pub fn touch_output_index(names: &[String]) -> Option<usize> {
     Some(internal.unwrap_or(0))
 }
 
+const CURSOR_REACH: i32 = 256;
 const SCROLL_AXES: [Axis; 2] = [Axis::Horizontal, Axis::Vertical];
 
 #[derive(Debug, Clone, Copy)]
@@ -845,6 +847,27 @@ where
     config.delta(dx, dy)
 }
 
+fn slider_rests_at(
+    status: &crate::system_info::SystemStatus, slot: crate::topbar::Slot, pct: u8, max_volume: u8,
+) -> bool {
+    match slot {
+        crate::topbar::Slot::QsVolumeTrack => {
+            !status.volume_muted && status.volume_pct == pct.min(max_volume.max(status.volume_pct))
+        }
+        crate::topbar::Slot::QsMicTrack => status.mic_pct == pct && status.mic_muted == (pct == 0),
+        crate::topbar::Slot::QsBrightnessTrack => status.brightness_pct == pct,
+        _ => false,
+    }
+}
+
+fn cursor_touches(area: Rectangle<i32, Logical>, places: [Point<f64, Logical>; 2]) -> bool {
+    let reach = Rectangle::new(
+        area.loc - Point::from((CURSOR_REACH, CURSOR_REACH)),
+        area.size + Size::from((CURSOR_REACH * 2, CURSOR_REACH * 2)),
+    );
+    places.iter().any(|place| reach.to_f64().contains(*place))
+}
+
 fn clamp_to_outputs(pos: Point<f64, Logical>, outputs: &[Rectangle<i32, Logical>]) -> Point<f64, Logical> {
     if outputs.is_empty() {
         return pos;
@@ -882,6 +905,9 @@ impl GlideState {
         use crate::idle::Contact;
         if let InputEvent::SwitchToggle { event } = &event {
             self.handle_switch::<I>(event);
+            return;
+        }
+        if matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }) {
             return;
         }
         self.protocols.idle_notifier_state.notify_activity(&self.seat);
@@ -1690,7 +1716,9 @@ impl GlideState {
         if self.move_edge_swipe(event.slot(), event.time().micros(), position) {
             return;
         }
-        self.queue_redraw();
+        if self.drag.touch_at.is_some() || self.drag.icon.is_some() || touch.is_grabbed() {
+            self.queue_redraw();
+        }
         if self.drag.touch_at.is_some() {
             self.drag.touch_at = Some(position);
         }
@@ -2366,6 +2394,9 @@ impl GlideState {
         {
             let ratio = ((pos.x - f64::from(rect.loc.x)) / f64::from(rect.size.w)).clamp(0.0, 1.0);
             let pct = (ratio * 100.0).round() as u8;
+            if slider_rests_at(self.topbar.system_status(), drag_slot, pct, self.max_volume_pct) {
+                return true;
+            }
             match drag_slot {
                 crate::topbar::Slot::QsVolumeTrack => {
                     self.handle_qs_action(crate::topbar::TopbarAction::QsVolumeAdjust(pct));
@@ -2584,13 +2615,36 @@ impl GlideState {
         self.queue_redraw();
     }
 
+    fn redraw_pointer(&mut self, from: Point<f64, Logical>, to: Point<f64, Logical>) {
+        let everywhere = self.drag.active
+            || self.drag.icon.is_some()
+            || self.shot_active()
+            || self.picker_active()
+            || self.share_picker_active()
+            || !self.session.mirrors.is_empty()
+            || self.session.find_cursor.is_magnified(std::time::Instant::now())
+            || self.seat.get_pointer().is_some_and(|pointer| pointer.is_grabbed());
+        if everywhere {
+            self.queue_redraw();
+            return;
+        }
+        let outputs: Vec<Output> = self
+            .space
+            .outputs()
+            .filter(|output| self.space.output_geometry(output).is_some_and(|area| cursor_touches(area, [from, to])))
+            .cloned()
+            .collect();
+        for output in outputs {
+            self.queue_redraw_output(&output);
+        }
+    }
+
     fn handle_pointer_motion<I: InputBackend>(&mut self, event: &I::PointerMotionEvent) {
-        self.queue_redraw();
         let pointer = self.seat.get_pointer().expect("a pointer was added in GlideState::new");
         let mut pointer_location = pointer.current_location();
         let serial = SERIAL_COUNTER.next_serial();
 
-        let under = self.overview_motion(pointer_location);
+        let under = if self.pointer_constrained() { self.overview_motion(pointer_location) } else { None };
 
         let mut pointer_locked = false;
         let mut pointer_confined = false;
@@ -2641,9 +2695,11 @@ impl GlideState {
             }
         }
 
+        let from = pointer_location;
         pointer_location += delta;
 
         let new_under = self.overview_motion(pointer_location);
+        self.redraw_pointer(from, pointer_location);
 
         if pointer_confined
             && let Some((surface, _)) = &under
@@ -2699,7 +2755,6 @@ impl GlideState {
     }
 
     fn handle_pointer_motion_absolute<I: InputBackend>(&mut self, event: &I::PointerMotionAbsoluteEvent) {
-        self.queue_redraw();
         let Some(output) = self.space.outputs().next() else {
             return;
         };
@@ -2711,9 +2766,11 @@ impl GlideState {
         let serial = SERIAL_COUNTER.next_serial();
 
         let pointer = self.seat.get_pointer().expect("a pointer was added in GlideState::new");
-        self.find_cursor_motion(pos - pointer.current_location());
+        let from = pointer.current_location();
+        self.find_cursor_motion(pos - from);
 
         let under = self.overview_motion(pos);
+        self.redraw_pointer(from, pos);
 
         self.flush_smooth_wheel_before(under.as_ref().and_then(|(target, _)| target.wl_surface()).as_deref());
         pointer.motion(self, under, &MotionEvent { location: pos, serial, time: event.time() });
@@ -2731,6 +2788,8 @@ impl GlideState {
         let button = event.button_code();
 
         let button_state = event.state();
+        let swallowed = self.session.swallowed_buttons.contains(&button);
+        self.session.swallowed_buttons.retain(|held| *held != button);
 
         if button_state == ButtonState::Released {
             let shot_released = self.shot_release(pointer.current_location(), button);
@@ -2740,6 +2799,10 @@ impl GlideState {
                 return;
             }
             self.shell_release(pointer.current_location(), button);
+            if swallowed {
+                pointer.frame(self);
+                return;
+            }
         }
 
         if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
@@ -2747,12 +2810,14 @@ impl GlideState {
 
             self.session.super_tap.interrupt();
             if self.session_lock.is_none() && self.dismiss_window_menus(pointer.current_focus().as_ref()) {
+                self.session.swallowed_buttons.push(button);
                 pointer.frame(self);
                 return;
             }
             if self.session_lock.is_some() {
                 self.focus_lock_surface();
             } else if self.shell_button(pos, button) {
+                self.session.swallowed_buttons.push(button);
                 pointer.frame(self);
                 return;
             } else {
@@ -2866,7 +2931,11 @@ impl GlideState {
         if !over && !preview.model.hovered {
             return false;
         }
+        let hovered = preview.model.hover_control;
         let outcome = preview.model.motion(local_pos, output_area);
+        if preview.model.hover_control != hovered {
+            preview.cache.hover_since = preview.model.hover_control.map(|_| glide_ui::clock::now());
+        }
         let output = (outcome == glide_shot::preview::PreviewOutcome::Redraw).then(|| preview.output.clone());
         if let Some(output) = output {
             self.queue_redraw_output(&output);
@@ -3372,7 +3441,7 @@ impl GlideState {
                 Some(crate::topbar::TopbarAction::QsMicAdjust(u8::try_from(pct).unwrap_or(0)))
             }
             crate::topbar::Slot::QsBrightnessTrack => {
-                let pct = (i16::from(status.brightness_pct) + step).clamp(1, 100);
+                let pct = (i16::from(status.brightness_pct) + status.brightness_delta(step)).clamp(1, 100);
                 Some(crate::topbar::TopbarAction::QsBrightnessAdjust(u8::try_from(pct).unwrap_or(1)))
             }
             _ => None,
@@ -3460,9 +3529,10 @@ impl GlideState {
         let pointer = self.seat.get_pointer().map(|pointer| pointer.current_location());
         let over_overview = pointer.is_some_and(|at| self.overview.as_ref().is_some_and(|ui| ui.contains(at)));
         if over_overview {
-            let notch = scroll.v120[1].or(scroll.v120[0]);
-            if let Some(notch) = notch.filter(|notch| notch.abs() >= 1.0) {
-                self.overview_page(if notch > 0.0 { 1 } else { -1 });
+            let turn = scroll.v120[1].or(scroll.v120[0]).unwrap_or(0.0);
+            let steps = self.session.overview_scroll.feed(crate::system_info::ScrollDelta::Wheel(turn));
+            for _ in 0..steps.abs() {
+                self.overview_page(if steps > 0 { 1 } else { -1 });
             }
             return false;
         }
@@ -3527,6 +3597,31 @@ mod tests {
         assert_eq!(scrolled_volume(130, 5, 100), 130, "above the cap it stays where the key put it");
         assert_eq!(scrolled_volume(130, -5, 100), 125, "and scrolling down lowers it step by step");
         assert_eq!(scrolled_volume(3, -5, 100), 0);
+    }
+
+    #[test]
+    fn a_slider_held_still_asks_for_nothing_but_still_unmutes() {
+        use crate::topbar::Slot;
+        let mut status = crate::system_info::SystemStatus::default();
+        (status.volume_pct, status.volume_muted) = (50, false);
+        (status.mic_pct, status.mic_muted, status.brightness_pct) = (0, true, 70);
+        assert!(slider_rests_at(&status, Slot::QsVolumeTrack, 50, 100));
+        assert!(!slider_rests_at(&status, Slot::QsVolumeTrack, 51, 100));
+        assert!(slider_rests_at(&status, Slot::QsVolumeTrack, 80, 50), "already at the configured ceiling");
+        status.volume_muted = true;
+        assert!(!slider_rests_at(&status, Slot::QsVolumeTrack, 50, 100), "dragging unmutes");
+        assert!(slider_rests_at(&status, Slot::QsMicTrack, 0, 100));
+        assert!(!slider_rests_at(&status, Slot::QsBrightnessTrack, 71, 100));
+    }
+
+    #[test]
+    fn the_pointer_redraws_only_the_displays_its_image_can_reach() {
+        let left = rect(0, 0, 1920, 1080);
+        let right = rect(1920, 0, 1920, 1080);
+        let (here, edge) = (Point::from((600.0, 500.0)), Point::from((1900.0, 500.0)));
+        assert!(cursor_touches(left, [here, here]) && !cursor_touches(right, [here, here]));
+        assert!(cursor_touches(right, [edge, edge]), "the image may hang over the border");
+        assert!(cursor_touches(right, [here, edge]) && cursor_touches(right, [edge, here]), "the old place counts");
     }
 
     #[test]

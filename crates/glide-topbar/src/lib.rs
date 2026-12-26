@@ -153,6 +153,8 @@ const QS_METER_INSET: i32 = 50;
 const QS_METER_GAP: i32 = 4;
 const QS_METER_H: i32 = 3;
 const QS_METER_PERIOD_MS: u128 = 1400;
+const METER_STEP_MS: u128 = 16;
+const SEEK_GLIDE: f64 = 4.0;
 const QS_METER_LEVELS: [(f64, f64); 5] = [(0.0, 0.12), (0.3, 0.46), (0.55, 0.22), (0.8, 0.64), (1.0, 0.30)];
 
 const POPUP_GAP: i32 = glide_theme::spacing::SP2;
@@ -837,34 +839,36 @@ struct Badge {
 }
 
 #[derive(Debug)]
-struct Cache<K> {
-    key: Option<K>,
-    buffers: ScaledBuffers,
+struct Cache<K, const KEYS: usize = 1> {
+    recent: Vec<(K, ScaledBuffers)>,
 }
 
-impl<K> Default for Cache<K> {
+impl<K, const KEYS: usize> Default for Cache<K, KEYS> {
     fn default() -> Self {
-        Self { key: None, buffers: ScaledBuffers::new() }
+        Self { recent: Vec::new() }
     }
 }
 
-impl<K: PartialEq> Cache<K> {
+impl<K: PartialEq, const KEYS: usize> Cache<K, KEYS> {
     fn clear(&mut self) {
-        self.key = None;
-        self.buffers.clear();
+        self.recent.clear();
     }
 
     fn resolve(
         &mut self, key: K, scale: i32, draw: impl FnOnce() -> Option<MemoryRenderBuffer>,
     ) -> Option<&MemoryRenderBuffer> {
-        if self.key.as_ref() != Some(&key) {
-            self.key = Some(key);
-            self.buffers.clear();
-        }
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.buffers.entry(scale) {
+        let entry = if let Some(at) = self.recent.iter().position(|(cached, _)| *cached == key) {
+            self.recent.remove(at)
+        } else {
+            self.recent.truncate(KEYS - 1);
+            (key, ScaledBuffers::new())
+        };
+        self.recent.insert(0, entry);
+        let (_, buffers) = self.recent.first_mut()?;
+        if let std::collections::hash_map::Entry::Vacant(entry) = buffers.entry(scale) {
             entry.insert(draw()?);
         }
-        self.buffers.get(&scale)
+        buffers.get(&scale)
     }
 }
 
@@ -936,8 +940,8 @@ pub struct Topbar {
     layers: HashMap<LayerKey, MemoryRenderBuffer>,
     separator_cache: Cache<()>,
     app_cache: Cache<(String, String)>,
-    layout_cache: Cache<(u64, usize, Option<Slot>, bool, u8)>,
-    coffee_cache: Cache<(bool, bool, (u8, u8))>,
+    layout_cache: Cache<(u64, usize, Option<Slot>, bool, u8), 2>,
+    coffee_cache: Cache<(bool, bool, (u8, u8)), 2>,
     qs_cache: Cache<QsCacheKey>,
     qs_spin_cache: Cache<(u8, i32, i32)>,
     qs_height: Anim,
@@ -1283,25 +1287,27 @@ impl Topbar {
         self.focused.is_some()
     }
 
-    #[must_use]
-    pub fn next_wake(&self) -> Option<std::time::Instant> {
+    pub fn wakes(&self) -> impl Iterator<Item = std::time::Instant> {
         let copied = self.clipboard.copied.filter(|_| self.clipboard.just_copied());
-        let mut wake = [self.indicators.next_wake(), self.qs_tip.next_wake(), self.island.next_bars(), copied]
-            .into_iter()
-            .flatten()
-            .min();
-        if let Some(started) = self.recording_started
-            && !self.is_animating()
-        {
-            let now = glide_ui::clock::now();
-            let elapsed_secs = now.saturating_duration_since(started).as_secs();
-            let next_tick = started + Duration::from_secs(elapsed_secs + 1);
-            wake = match wake {
-                Some(earliest) => Some(earliest.min(next_tick)),
-                None => Some(next_tick),
-            };
-        }
-        wake
+        let recorded = self.recording_started.filter(|_| !self.is_animating()).map(|started| {
+            let elapsed_secs = glide_ui::clock::now().saturating_duration_since(started).as_secs();
+            started + Duration::from_secs(elapsed_secs + 1)
+        });
+        let qs_shown = self.shown_popup() == Some(OpenPopup::QuickSettings);
+        let spinner = (qs_shown && self.qs_panel.spinning()).then(|| panels::next_change(panels::spin_step));
+        let meter =
+            self.qs_live_meter().map(|meter| panels::next_change(|ms| mic_meter_width(meter, ms - ms % METER_STEP_MS)));
+        let tips = [self.qs_tip.next_wake(), self.tray.next_wake()];
+        [self.indicators.next_wake(), copied, recorded, spinner, meter].into_iter().chain(tips).flatten()
+    }
+
+    pub fn next_bars(&self) -> impl Iterator<Item = std::time::Instant> {
+        self.island.next_bars()
+    }
+
+    #[must_use]
+    pub fn bars_on(&self, output: Rectangle<i32, Logical>) -> bool {
+        self.island.bars_on(output)
     }
 
     #[must_use]
@@ -1329,8 +1335,7 @@ impl Topbar {
             || self.tile_anims.values().any(Anim::is_animating)
             || self.menu_births.values().any(Anim::is_animating);
         let qs_shown = self.shown_popup() == Some(OpenPopup::QuickSettings);
-        let detail =
-            (qs_shown && self.qs_panel.is_animating()) || self.qs_meter_running() || self.qs_tip.is_animating();
+        let detail = (qs_shown && self.qs_panel.is_animating()) || self.qs_tip.is_animating();
         let extras = self.calendar.is_animating() || self.indicators.is_animating() || self.island.is_animating();
         let tray = self.tray_is_animating() || self.face_tip.is_animating();
         let sliding = self.slides.values().any(|slide| slide.is_animating(motion::t3()));
@@ -1488,10 +1493,10 @@ impl Topbar {
         }
     }
 
-    fn qs_meter_running(&self) -> bool {
-        let shape = self.qs_shape(None);
+    fn qs_live_meter(&self) -> Option<LocalRect> {
         let page = matches!(self.qs_panel.view, None | Some(Detail::Sound));
-        self.open_popup == Some(OpenPopup::QuickSettings) && page && shape.mic && shape.mic_live
+        let shown = self.shown_popup() == Some(OpenPopup::QuickSettings) && page;
+        shown.then(|| qs_geometry(&self.qs_shape(None)).meter).flatten()
     }
 
     fn tile_pending(&self, tile: QsTile) -> bool {
@@ -1539,6 +1544,11 @@ impl Topbar {
             self.closing_popup = None;
             self.forget_power();
             self.qs_height = Anim::at(0.0);
+            self.shadows.clear();
+            self.clipboard_cache.clear();
+            self.clipboard_card_cache.clear();
+            self.qs_cache.clear();
+            self.island.release();
             self.touch();
         }
         let reserved = self.unread > 0 || self.badge_anim.value() > 0.0;
@@ -1594,10 +1604,14 @@ impl Topbar {
 
     pub fn focus_adjust(&mut self, delta: i8) -> Option<TopbarAction> {
         let slot = self.focused?;
+        let mut delta = i16::from(delta);
         let current = match slot {
             Slot::QsVolumeTrack => self.system_status.volume_pct,
             Slot::QsMicTrack => self.system_status.mic_pct,
-            Slot::QsBrightnessTrack => self.system_status.brightness_pct,
+            Slot::QsBrightnessTrack => {
+                delta = self.system_status.brightness_delta(delta);
+                self.system_status.brightness_pct
+            }
             _ => return None,
         };
         let ceiling = if slot == Slot::QsVolumeTrack { self.volume_ceiling() } else { 100 };
@@ -2208,13 +2222,15 @@ impl Topbar {
         }
         media.progress = progress;
         let target = progress_permille(progress).map_or(0.0, f64::from);
-        if self.slider_dragging {
+        let shown = self.shown_popup() == Some(OpenPopup::MediaPlayer);
+        let playing_on = (target - self.seek_anim.value()).abs() <= SEEK_GLIDE;
+        if !shown || playing_on || self.slider_dragging {
             self.seek_anim.jump(target);
         } else {
             self.seek_anim.retarget(target, motion::t2(), E_OUT);
         }
         self.media_rev = self.media_rev.wrapping_add(1);
-        true
+        shown
     }
 
     #[must_use]
@@ -4292,13 +4308,17 @@ fn mic_meter_level(ms: u128) -> f64 {
     })
 }
 
+fn mic_meter_width(meter: LocalRect, ms: u128) -> i32 {
+    (f64::from(meter.size.w) * mic_meter_level(ms)).round() as i32
+}
+
 fn push_mic_meter<R: ShellRenderer>(
     topbar: &mut Topbar, renderer: &mut R,
     (rect, meter, shift, reveal): (Rectangle<i32, Logical>, LocalRect, i32, f64),
     (scale, output_scale): (Scale<f64>, i32), elements: &mut Vec<MemoryRenderBufferRenderElement<R>>,
 ) {
     let colour = topbar.theme.ok;
-    let width = (f64::from(meter.size.w) * mic_meter_level(panels::now_ms())).round() as i32;
+    let width = mic_meter_width(meter, panels::now_ms());
     if width <= 0 {
         return;
     }
@@ -4329,7 +4349,7 @@ fn push_qs_main<R: ShellRenderer>(
     let (renderer, painter, icons, scale, output_scale, elements) = frame.parts();
     let (revs, flags, live, hovered, shape) = topbar.qs_main_key(painter);
     let motion = QsMotion { volume: volume_icon_step(live.volume), mic: 0, brightness: 0, ..live };
-    let key = (revs, flags, motion, hovered, shape);
+    let key = (revs, QsFlags { dragging: None, ..flags }, motion, None, shape);
     let (shift, alpha) = qs_main_motion(slide);
     let left = rect.loc.x - shift;
     let geometry = qs_geometry(&shape);
@@ -5658,8 +5678,14 @@ mod tests {
         assert!(!bar.set_media_progress(Some(0.5)), "nothing is playing");
         assert!(bar.set_media(Some(playing())));
         assert!(!bar.set_media(Some(playing())));
-        assert!(bar.set_media_progress(Some(0.5)));
+        assert!(!bar.set_media_progress(Some(0.5)), "nobody sees the seek bar of a closed player");
+        assert!(!bar.seek_anim.is_animating() && bar.seek_permille() == Some(500), "it opens at the right place");
+        assert!(bar.toggle_popup(OpenPopup::MediaPlayer));
         assert!(!bar.set_media_progress(Some(0.5)));
+        assert!(bar.set_media_progress(Some(0.504)));
+        assert!(!bar.seek_anim.is_animating(), "plain playback moves the seek bar in one redraw");
+        assert!(bar.set_media_progress(Some(0.8)));
+        assert!(motion::t2().is_zero() || bar.seek_anim.is_animating(), "a seek glides");
         assert!(bar.set_media_progress(None));
         let paused = MediaWidget { playing: false, ..playing() };
         assert!(bar.set_media(Some(paused)));
@@ -6542,7 +6568,7 @@ mod tests {
 
     #[test]
     fn cache_key_resolution_properly_invalidates_stale_entries() {
-        let mut cache = Cache::default();
+        let mut cache = <Cache<_>>::default();
         let draws = std::cell::Cell::new(0usize);
         let draw = || {
             draws.set(draws.get() + 1);
@@ -6561,7 +6587,7 @@ mod tests {
             assert_eq!(draws.get(), total, "{key:?}");
         }
 
-        let mut by_scale = Cache::default();
+        let mut by_scale = <Cache<_>>::default();
         draws.set(0);
         for (key, scale, total) in [(10u64, 1, 1), (10, 2, 2), (10, 1, 2), (10, 2, 2), (11, 1, 3)] {
             let _ = by_scale.resolve(key, scale, draw);
@@ -6713,7 +6739,7 @@ mod tests {
         assert_ne!(quantize(0.0, BADGE_QUANTUM), quantize(1.0, BADGE_QUANTUM));
         assert_eq!(quantize(9.0, BADGE_QUANTUM), quantize(2.0, BADGE_QUANTUM));
 
-        let mut cache = Cache::default();
+        let mut cache = <Cache<_>>::default();
         let draws = std::cell::Cell::new(0usize);
         let draw = || {
             draws.set(draws.get() + 1);
@@ -6726,6 +6752,23 @@ mod tests {
         assert_eq!(draws.get(), 1);
         let _ = cache.resolve(quantize(0.75, BADGE_QUANTUM), 1, draw);
         assert_eq!(draws.get(), 2);
+    }
+
+    #[test]
+    fn two_outputs_with_different_keys_share_one_cache() {
+        let mut cache = Cache::<u8, 2>::default();
+        let draws = std::cell::Cell::new(0usize);
+        let draw = || {
+            draws.set(draws.get() + 1);
+            let buf = canvas(4, 4, 1)?;
+            Some(buffer_from(&buf, 4, 4, 1))
+        };
+        for hovered in [1, 1, 1, 2, 2] {
+            for key in [0, hovered] {
+                assert!(cache.resolve(key, 1, draw).is_some());
+            }
+        }
+        assert_eq!(draws.get(), 3, "the passive output keeps its picture while the hover moves on the other one");
     }
 
     #[test]
@@ -7288,6 +7331,22 @@ mod tests {
     }
 
     #[test]
+    fn a_live_microphone_moves_its_meter_on_the_main_and_the_sound_page() {
+        let mut bar = with_devices();
+        assert!(bar.qs_live_meter().is_none());
+        bar.set_system_status(crate::system_info::SystemStatus {
+            mic_available: true,
+            privacy: crate::system_info::Privacy { microphone: vec!["Firefox".into()], ..Default::default() },
+            ..Default::default()
+        });
+        assert!(bar.qs_live_meter().is_some());
+        assert!(bar.open_detail(Detail::Sound));
+        assert!(bar.qs_live_meter().is_some());
+        assert!(bar.open_detail(Detail::Battery));
+        assert!(bar.qs_live_meter().is_none());
+    }
+
+    #[test]
     fn picking_a_device_keeps_the_focus_on_its_row() {
         let mut bar = with_devices();
         assert!(bar.open_detail(Detail::Sound));
@@ -7453,14 +7512,14 @@ mod tests {
         bar.settle_motion();
         assert!(!bar.is_animating());
 
-        let wake = bar.next_wake().expect("wake time scheduled");
+        let wake = bar.wakes().min().expect("wake time scheduled");
         let expected_next_second = base_instant + Duration::from_secs(1);
         assert_eq!(wake, expected_next_second);
 
         drop(pass2);
         let later = base_instant + Duration::from_millis(3200);
         let pass3 = glide_ui::clock::FramePass::enter(later);
-        let wake_later = bar.next_wake().expect("wake time scheduled");
+        let wake_later = bar.wakes().min().expect("wake time scheduled");
         let expected_later = base_instant + Duration::from_secs(4);
         assert_eq!(wake_later, expected_later);
         drop(pass3);

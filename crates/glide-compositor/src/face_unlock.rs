@@ -12,6 +12,7 @@ const LOCK_GRACE: Duration = Duration::from_secs(6);
 const AWAY_RETRY: Duration = Duration::from_secs(2);
 const MISS_RETRY: Duration = Duration::from_secs(4);
 const BUSY_RETRY: Duration = Duration::from_secs(10);
+const AWAY_LOOKS: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
@@ -59,6 +60,7 @@ pub struct Message {
 pub enum Outcome {
     Nothing,
     Show(Option<FaceState>),
+    Rest,
     Unlock,
 }
 
@@ -124,6 +126,7 @@ pub struct FaceUnlock {
     run: Option<Run>,
     locked_at: Option<Instant>,
     tried_since_wake: bool,
+    away_looks: u8,
     passed: bool,
     retry: Option<Duration>,
     auto_after: Option<Instant>,
@@ -134,6 +137,7 @@ impl FaceUnlock {
         self.stop();
         self.locked_at = Some(now);
         self.tried_since_wake = false;
+        self.away_looks = 0;
         self.auto_after = Some(now + LOCK_GRACE);
     }
 
@@ -146,6 +150,7 @@ impl FaceUnlock {
     pub fn screen_off(&mut self) {
         self.stop();
         self.tried_since_wake = false;
+        self.away_looks = 0;
         self.auto_after = None;
     }
 
@@ -214,8 +219,15 @@ impl FaceUnlock {
                 if passed {
                     return Outcome::Unlock;
                 }
-                self.auto_after =
-                    self.retry.take().filter(|_| self.locked_at.is_some()).map(|gap| Instant::now() + gap);
+                let gap = self.retry.take().filter(|_| self.locked_at.is_some());
+                if gap == Some(AWAY_RETRY) {
+                    self.away_looks = self.away_looks.saturating_add(1);
+                    if self.away_looks >= AWAY_LOOKS {
+                        self.tried_since_wake = false;
+                        return Outcome::Rest;
+                    }
+                }
+                self.auto_after = gap.map(|gap| Instant::now() + gap);
                 Outcome::Nothing
             }
         }
@@ -388,8 +400,15 @@ exit 1"#,
         );
     }
 
+    fn look(unlock: &mut FaceUnlock, reason: Reason) -> Outcome {
+        let generation = running(unlock);
+        assert_eq!(unlock.due(), None, "no second look while one runs");
+        unlock.receive(&event(generation, Event::Finished { success: false, reason }));
+        unlock.receive(&Message { generation, note: Note::Ended { exited_cleanly: false } })
+    }
+
     #[test]
-    fn the_lock_screen_keeps_looking_on_its_own_until_the_screen_goes_dark() {
+    fn the_lock_screen_looks_twice_on_its_own_and_then_waits_for_a_press() {
         let mut unlock = FaceUnlock::default();
         let locked = Instant::now();
         unlock.begin_lock(locked);
@@ -397,13 +416,27 @@ exit 1"#,
         assert!(!unlock.wants_start(locked, Trigger::Auto));
         assert!(unlock.wants_start(locked + LOCK_GRACE, Trigger::Auto), "then it looks without a key press");
 
-        let generation = running(&mut unlock);
-        assert_eq!(unlock.due(), None, "no second look while one runs");
-        unlock.receive(&event(generation, Event::Finished { success: false, reason: Reason::NoFace }));
-        let ended = Message { generation, note: Note::Ended { exited_cleanly: false } };
-        assert_eq!(unlock.receive(&ended), Outcome::Nothing);
+        assert_eq!(look(&mut unlock, Reason::NoFace), Outcome::Nothing);
         let next = unlock.due().expect("nobody was there, so it looks again soon");
         assert!(next <= Instant::now() + AWAY_RETRY);
+        assert!(!unlock.wants_start(locked + GRACE, Trigger::Press), "the next look starts on its own");
+
+        assert_eq!(look(&mut unlock, Reason::Timeout), Outcome::Rest, "still nobody: the camera rests");
+        assert_eq!(unlock.due(), None);
+        for _ in 0..2 {
+            assert!(unlock.wants_start(locked + GRACE, Trigger::Press), "a press looks once more");
+            assert_eq!(look(&mut unlock, Reason::NoFace), Outcome::Rest);
+            assert_eq!(unlock.due(), None, "one fresh look for each press, not a new series");
+        }
+        unlock.screen_off();
+        assert_eq!(look(&mut unlock, Reason::NoFace), Outcome::Nothing, "waking the screen starts afresh");
+        assert!(unlock.due().is_some());
+
+        unlock.begin_lock(locked);
+        for _ in 0..3 {
+            assert_eq!(look(&mut unlock, Reason::Mismatch), Outcome::Nothing);
+            assert!(unlock.due().is_some(), "somebody is there, so it goes on");
+        }
 
         let generation = running(&mut unlock);
         unlock.receive(&event(generation, Event::Finished { success: false, reason: Reason::NotEnrolled }));

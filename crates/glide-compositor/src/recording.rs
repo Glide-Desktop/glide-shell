@@ -111,6 +111,7 @@ pub struct Session {
     pub last_capture: Option<Instant>,
     pub missed: bool,
     pub skipped: u32,
+    pub capture: crate::backend::screenshot::Capture,
     pub sink: Option<Box<dyn RecorderSink>>,
 }
 
@@ -125,6 +126,7 @@ impl Session {
             last_capture: None,
             missed: false,
             skipped: 0,
+            capture: crate::backend::screenshot::Capture::default(),
             sink: None,
         }
     }

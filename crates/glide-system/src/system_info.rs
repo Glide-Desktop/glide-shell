@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 pub use crate::status::{Privacy, SystemStatus};
 pub use glide_shell::battery::{
@@ -23,6 +26,7 @@ bitflags::bitflags! {
         const PRIVACY = 1 << 7;
         const CAMERA = 1 << 8;
         const MOTION = 1 << 9;
+        const WIFI_LEVEL = 1 << 10;
     }
 }
 
@@ -48,6 +52,7 @@ fn refresh(status: &mut SystemStatus, topics: Topics, privacy: &mut PrivacySourc
     if topics.contains(Topics::BACKLIGHT) {
         let backlight = read_backlight();
         status.brightness_available = backlight.is_some();
+        status.brightness_step = backlight.as_ref().map_or(1, |backlight| brightness_step(backlight.max));
         status.brightness_pct = backlight.map_or(status.brightness_pct, |backlight| backlight.percent());
         status.keyboard_brightness = read_keyboard_backlight(Path::new("/sys/class/leds"));
     }
@@ -73,9 +78,15 @@ fn refresh(status: &mut SystemStatus, topics: Topics, privacy: &mut PrivacySourc
         status.ethernet_available = devices.ethernet;
         status.ethernet_connected = devices.ethernet_connected;
         if topics.contains(Topics::NETWORK) {
-            (status.wifi_enabled, status.wifi_level, status.wifi_ssid) = read_wifi(&devices.wireless);
-            status.vpn_active = read_vpn_active();
+            let manager = read_network_manager();
+            (status.wifi_enabled, status.wifi_level, status.wifi_ssid) = read_wifi(manager.as_ref(), &devices.wireless);
+            status.vpn_active = manager.map_or_else(read_vpn_active, |manager| manager.vpn);
         }
+    } else if topics.contains(Topics::WIFI_LEVEL)
+        && status.wifi_level > 0
+        && let Some((_, strength)) = access_point().as_ref()
+    {
+        status.wifi_level = strength_level(*strength);
     }
     if topics.intersects(Topics::BLUETOOTH | Topics::RADIOS) {
         status.bluetooth_available = bluetooth_available(Path::new("/sys/class/bluetooth"), &radios);
@@ -252,6 +263,87 @@ fn read_bluez() -> Option<Bluez> {
         .inspect_err(forget_system_bus)
         .ok()?;
     Some(bluez_from(&objects))
+}
+
+const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
+const CONNECTION_ACTIVATED: u32 = 2;
+
+type Properties = std::collections::HashMap<String, OwnedVariant>;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NetworkManager {
+    wifi: bool,
+    ssid: Option<String>,
+    strength: u8,
+    vpn: bool,
+}
+
+static ACCESS_POINT: Mutex<Option<(String, u8)>> = Mutex::new(None);
+
+fn access_point() -> MutexGuard<'static, Option<(String, u8)>> {
+    ACCESS_POINT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn note_strength(path: &str, strength: u8) {
+    let moved = match access_point().as_mut() {
+        Some((active, known)) if active == path => {
+            strength_level(std::mem::replace(known, strength)) != strength_level(strength)
+        }
+        _ => false,
+    };
+    if moved {
+        poke(Topics::WIFI_LEVEL);
+    }
+}
+
+fn property<T: TryFrom<OwnedVariant>>(properties: &Properties, key: &str) -> Option<T> {
+    T::try_from(properties.get(key)?.try_clone().ok()?).ok()
+}
+
+fn network_properties(bus: &glide_bus::Connection, path: &str, interface: &str) -> Option<Properties> {
+    let interface = zbus::names::InterfaceName::try_from(interface).ok()?;
+    properties(bus, NETWORK_MANAGER, path)
+        .and_then(|proxy| proxy.get_all(interface).map_err(zbus::Error::from))
+        .inspect_err(forget_system_bus)
+        .ok()
+}
+
+fn read_network_manager() -> Option<NetworkManager> {
+    let bus = system_bus()?;
+    network_manager_from(&mut access_point(), |path, interface| network_properties(&bus, path, interface))
+}
+
+fn network_manager_from(
+    access_point: &mut Option<(String, u8)>, read: impl Fn(&str, &str) -> Option<Properties>,
+) -> Option<NetworkManager> {
+    *access_point = None;
+    let manager = read("/org/freedesktop/NetworkManager", NETWORK_MANAGER)?;
+    let mut state = NetworkManager { wifi: property(&manager, "WirelessEnabled")?, ..NetworkManager::default() };
+    let mut point = None;
+    for path in property::<Vec<OwnedObjectPath>>(&manager, "ActiveConnections")? {
+        let Some(active) = read(path.as_str(), "org.freedesktop.NetworkManager.Connection.Active") else {
+            continue;
+        };
+        match property::<String>(&active, "Type")?.as_str() {
+            "vpn" | "wireguard" => state.vpn |= property(&active, "State") == Some(CONNECTION_ACTIVATED),
+            "802-11-wireless" if point.is_none() => {
+                point = property::<Vec<OwnedObjectPath>>(&active, "Devices")?.iter().find_map(|device| {
+                    let wireless = read(device.as_str(), "org.freedesktop.NetworkManager.Device.Wireless")?;
+                    property::<OwnedObjectPath>(&wireless, "ActiveAccessPoint").filter(|point| point.as_str() != "/")
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(point) = point
+        && let Some(details) = read(point.as_str(), "org.freedesktop.NetworkManager.AccessPoint")
+    {
+        state.strength = property(&details, "Strength")?;
+        *access_point = Some((point.to_string(), state.strength));
+        let ssid = String::from_utf8(property(&details, "Ssid")?).ok()?;
+        state.ssid = Some(ssid).filter(|ssid| !ssid.is_empty());
+    }
+    Some(state)
 }
 
 #[must_use]
@@ -579,19 +671,41 @@ fn iw_ssid(wireless: &[String]) -> Option<String> {
     wireless.iter().find_map(|interface| parse_iw_ssid(&poll_stdout("iw", &["dev", interface, "link"])?))
 }
 
-fn read_wifi(wireless: &[String]) -> (bool, u8, String) {
-    let radio = read_wifi_radio();
-    let ssid = match radio {
-        Some(false) => None,
-        Some(true) => fetch_active_ssid(),
-        None => iw_ssid(wireless),
+fn read_wifi(manager: Option<&NetworkManager>, wireless: &[String]) -> (bool, u8, String) {
+    let (radio, level, ssid) = if let Some(manager) = manager {
+        (Some(manager.wifi), strength_level(manager.strength), manager.ssid.clone())
+    } else {
+        let radio = read_wifi_radio();
+        let ssid = match radio {
+            Some(false) => None,
+            Some(true) => fetch_active_ssid(),
+            None => iw_ssid(wireless),
+        };
+        (radio, read_wifi_level(), ssid)
     };
-    let (enabled, level, line) = wifi_summary(radio, read_wifi_level(), ssid);
+    let (enabled, level, line) = wifi_summary(radio, level, ssid);
     let text = match line {
         WifiLine::Network(ssid) => ssid,
         WifiLine::Label(key) => crate::i18n::t(key).to_string(),
     };
     (enabled, level, text)
+}
+
+fn quality_level(quality: f32) -> u8 {
+    let ratio = (quality / 70.0).clamp(0.0, 1.0);
+    if ratio < 0.1 {
+        1
+    } else if ratio < 0.4 {
+        2
+    } else if ratio < 0.7 {
+        3
+    } else {
+        4
+    }
+}
+
+fn strength_level(strength: u8) -> u8 {
+    quality_level(f32::from(strength) - 10.0)
 }
 
 fn read_wifi_level() -> u8 {
@@ -602,16 +716,7 @@ fn read_wifi_level() -> u8 {
             if parts.len() >= 3 {
                 let link_str = parts[2].trim_end_matches('.');
                 if let Ok(quality) = link_str.parse::<f32>() {
-                    let ratio = (quality / 70.0).clamp(0.0, 1.0);
-                    level = if ratio < 0.1 {
-                        1
-                    } else if ratio < 0.4 {
-                        2
-                    } else if ratio < 0.7 {
-                        3
-                    } else {
-                        4
-                    };
+                    level = quality_level(quality);
                     break;
                 }
             }
@@ -645,8 +750,33 @@ fn fetch_active_ssid() -> Option<String> {
     parse_active_ssid(&poll_stdout("nmcli", &["-t", "-f", "active,ssid", "dev", "wifi", "list", "--rescan", "no"])?)
 }
 
+#[derive(Debug)]
+struct Mute {
+    known: Option<bool>,
+    changes: u32,
+}
+
+impl Mute {
+    const UNKNOWN: Self = Self { known: None, changes: 0 };
+
+    const fn changed(&mut self, known: Option<bool>) {
+        self.known = known;
+        self.changes = self.changes.wrapping_add(1);
+    }
+
+    fn read(&mut self, before: u32, muted: bool) {
+        if self.changes == before {
+            self.known = Some(muted);
+        }
+    }
+}
+
+static SINK_MUTE: Mutex<Mute> = Mutex::new(Mute::UNKNOWN);
+static SOURCE_MUTE: Mutex<Mute> = Mutex::new(Mute::UNKNOWN);
+
 #[derive(Debug, Clone, Copy)]
 struct AudioEndpoint {
+    mute: &'static Mutex<Mute>,
     wpctl: &'static str,
     pactl_volume: &'static str,
     pactl_mute: &'static str,
@@ -655,7 +785,14 @@ struct AudioEndpoint {
     pactl_target: &'static str,
 }
 
-const SINK: AudioEndpoint = AudioEndpoint {
+impl AudioEndpoint {
+    fn mute(&self) -> MutexGuard<'static, Mute> {
+        self.mute.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+static SINK: AudioEndpoint = AudioEndpoint {
+    mute: &SINK_MUTE,
     wpctl: "@DEFAULT_AUDIO_SINK@",
     pactl_volume: "get-sink-volume",
     pactl_mute: "get-sink-mute",
@@ -664,7 +801,8 @@ const SINK: AudioEndpoint = AudioEndpoint {
     pactl_target: "@DEFAULT_SINK@",
 };
 
-const SOURCE: AudioEndpoint = AudioEndpoint {
+static SOURCE: AudioEndpoint = AudioEndpoint {
+    mute: &SOURCE_MUTE,
     wpctl: "@DEFAULT_AUDIO_SOURCE@",
     pactl_volume: "get-source-volume",
     pactl_mute: "get-source-mute",
@@ -707,12 +845,21 @@ fn read_level(endpoint: AudioEndpoint) -> Option<(u8, bool)> {
     None
 }
 
+fn read_known_level(endpoint: AudioEndpoint) -> Option<(u8, bool)> {
+    let before = endpoint.mute().changes;
+    let level = read_level(endpoint);
+    if let Some((_, muted)) = level {
+        endpoint.mute().read(before, muted);
+    }
+    level
+}
+
 fn read_volume() -> Option<(u8, bool)> {
-    read_level(SINK)
+    read_known_level(SINK)
 }
 
 fn read_mic() -> Option<(u8, bool)> {
-    read_level(SOURCE)
+    read_known_level(SOURCE)
 }
 
 #[must_use]
@@ -867,7 +1014,7 @@ const fn slot(topic: Topics) -> usize {
 
 impl Schedule {
     fn interval(topic: Topics, hooked: Topics) -> Option<Duration> {
-        if hooked.contains(topic) {
+        if hooked.contains(topic) || topic == Topics::WIFI_LEVEL {
             match topic {
                 Topics::BATTERY => Some(BATTERY_DRIFT),
                 Topics::BACKLIGHT => Some(BACKLIGHT_DRIFT),
@@ -940,7 +1087,12 @@ fn edit_hub(edit: impl FnOnce(&mut Hub)) {
     HUB.1.notify_one();
 }
 
+pub static NETWORK_CHANGED: AtomicBool = AtomicBool::new(false);
+
 pub fn poke(topics: Topics) {
+    if topics.contains(Topics::NETWORK) {
+        NETWORK_CHANGED.store(true, Ordering::Release);
+    }
     edit_hub(|hub| hub.dirty |= topics);
 }
 
@@ -1216,10 +1368,8 @@ fn run_blocking(program: &str, args: &[&str]) -> bool {
     crate::spawn::run_with_timeout(program, args, CONTROL_TIMEOUT).is_some_and(|output| output.status.success())
 }
 
-fn run_blocking_or(primary: (&str, &[&str]), fallback: (&str, &[&str])) {
-    if !run_blocking(primary.0, primary.1) {
-        run_blocking(fallback.0, fallback.1);
-    }
+fn run_blocking_or(primary: (&str, &[&str]), fallback: (&str, &[&str])) -> bool {
+    run_blocking(primary.0, primary.1) || run_blocking(fallback.0, fallback.1)
 }
 
 pub fn set_volume_pct(pct: u8) {
@@ -1238,11 +1388,16 @@ fn apply_level(endpoint: AudioEndpoint, pct: u8) {
         ("wpctl", &["set-volume", endpoint.wpctl, &frac]),
         ("pactl", &[endpoint.pactl_set_volume, endpoint.pactl_target, &percent]),
     );
-    let mute = if pct > 0 { "0" } else { "1" };
-    run_blocking_or(
+    let muted = pct == 0;
+    if endpoint.mute().known == Some(muted) {
+        return;
+    }
+    let mute = if muted { "1" } else { "0" };
+    let applied = run_blocking_or(
         ("wpctl", &["set-mute", endpoint.wpctl, mute]),
         ("pactl", &[endpoint.pactl_set_mute, endpoint.pactl_target, mute]),
     );
+    endpoint.mute().changed(applied.then_some(muted));
 }
 
 pub fn toggle_volume_mute() {
@@ -1258,30 +1413,39 @@ fn apply_mute_toggle(endpoint: AudioEndpoint) {
         ("wpctl", &["set-mute", endpoint.wpctl, "toggle"]),
         ("pactl", &[endpoint.pactl_set_mute, endpoint.pactl_target, "toggle"]),
     );
+    endpoint.mute().changed(None);
 }
 
 pub fn set_brightness_pct(pct: u8) {
     request_control(Control::Brightness, pct);
 }
 
+fn raw_brightness(pct: u8, max: u64) -> u64 {
+    ((u64::from(pct) * max + 50) / 100).max(1)
+}
+
+fn brightness_step(max: u64) -> u8 {
+    u8::try_from(100u64.div_ceil(max)).unwrap_or(100)
+}
+
+fn bus_set_brightness(name: &str, level: u32) -> bool {
+    system_bus().is_some_and(|bus| {
+        bus.call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1/session/auto",
+            Some("org.freedesktop.login1.Session"),
+            "SetBrightness",
+            &("backlight", name, level),
+        )
+        .inspect_err(forget_system_bus)
+        .is_ok()
+    })
+}
+
 fn apply_brightness_pct(pct: u8) {
     if let Some(backlight) = read_backlight() {
-        let val = ((u64::from(pct) * backlight.max) / 100).max(1).to_string();
-        let applied = run_blocking(
-            "busctl",
-            &[
-                "call",
-                "org.freedesktop.login1",
-                "/org/freedesktop/login1/session/auto",
-                "org.freedesktop.login1.Session",
-                "SetBrightness",
-                "ssu",
-                "backlight",
-                &backlight.name,
-                &val,
-            ],
-        );
-        if applied {
+        let level = raw_brightness(pct, backlight.max);
+        if u32::try_from(level).is_ok_and(|level| bus_set_brightness(&backlight.name, level)) {
             return;
         }
         let percent = format!("{pct}%");
@@ -1763,7 +1927,11 @@ mod tests {
         assert_eq!(schedule.due(Topics::empty(), start), Topics::all(), "the first sample reads everything");
         schedule.done(Topics::all(), start);
         assert_eq!(schedule.due(Topics::empty(), start + FAST_INTERVAL), Topics::FAST);
-        assert_eq!(schedule.due(Topics::empty(), start + SLOW_INTERVAL), Topics::all());
+        assert_eq!(
+            schedule.due(Topics::empty(), start + SLOW_INTERVAL),
+            Topics::all() - Topics::WIFI_LEVEL,
+            "a polled network brings its level along"
+        );
         assert_eq!(schedule.next(Topics::empty(), Topics::empty()), Some(start + FAST_INTERVAL));
 
         let hooked = Topics::all();
@@ -1777,6 +1945,80 @@ mod tests {
         assert_eq!(schedule.next(hooked, Topics::empty()), Some(start + BATTERY_DRIFT));
         let some = Topics::AUDIO | Topics::PRIVACY;
         assert_eq!(schedule.due(some, start + FAST_INTERVAL), Topics::FAST - Topics::AUDIO);
+    }
+
+    fn dbus(entries: &[(&str, zbus::Variant<'_>)]) -> Properties {
+        entries.iter().map(|(key, value)| (key.to_string(), value.try_to_owned().expect("owned"))).collect()
+    }
+
+    #[test]
+    fn network_manager_names_the_network_its_strength_and_a_running_vpn() {
+        let path = |path: &'static str| zbus::ObjectPath::from_static_str(path).expect("path");
+        let read = |object: &str, _: &str| {
+            Some(match object {
+                "/org/freedesktop/NetworkManager" => dbus(&[
+                    ("WirelessEnabled", true.into()),
+                    ("ActiveConnections", vec![path("/gone"), path("/bridge"), path("/wifi"), path("/vpn")].into()),
+                ]),
+                "/bridge" => dbus(&[("Type", "bridge".into()), ("State", 2u32.into())]),
+                "/wifi" => dbus(&[("Type", "802-11-wireless".into()), ("Devices", vec![path("/wlan0")].into())]),
+                "/vpn" => dbus(&[("Type", "wireguard".into()), ("State", 2u32.into())]),
+                "/wlan0" => dbus(&[("ActiveAccessPoint", path("/ap").into())]),
+                "/ap" => dbus(&[("Ssid", b"Caf\xc3\xa9".to_vec().into()), ("Strength", 69u8.into())]),
+                _ => return None,
+            })
+        };
+        let mut access_point = None;
+        let state = network_manager_from(&mut access_point, read);
+        let expected = NetworkManager { wifi: true, ssid: Some("Café".into()), strength: 69, vpn: true };
+        assert_eq!(state, Some(expected));
+        assert_eq!(access_point, Some(("/ap".to_string(), 69)));
+
+        assert_eq!(network_manager_from(&mut access_point, |_, _| None), None, "nmcli is asked without it");
+        assert_eq!(access_point, None);
+    }
+
+    #[test]
+    fn a_strength_shows_as_many_bars_as_the_kernel_quality_did() {
+        for (dbm, bars) in [(-90i16, 2), (-82, 3), (-61, 4), (-50, 4)] {
+            assert_eq!(quality_level(f32::from(dbm + 110)), bars, "{dbm} dBm");
+            assert_eq!(strength_level(u8::try_from(dbm + 120).unwrap()), bars, "{dbm} dBm");
+        }
+        assert_eq!(strength_level(0), 1);
+    }
+
+    #[test]
+    fn a_level_read_before_a_mute_change_does_not_undo_what_is_known() {
+        let mut mute = Mute::UNKNOWN;
+        let before = mute.changes;
+        mute.changed(Some(true));
+        mute.read(before, false);
+        assert_eq!(mute.known, Some(true));
+        mute.read(mute.changes, false);
+        assert_eq!(mute.known, Some(false), "muted or unmuted elsewhere");
+        mute.changed(None);
+        assert_eq!(mute.known, None, "a toggle is read back before it is trusted");
+    }
+
+    #[test]
+    fn a_brightness_step_always_reaches_the_next_level_of_a_coarse_panel() {
+        assert_eq!(brightness_step(65535), 1);
+        for max in 1..=100 {
+            for current in 1..=max {
+                let status = SystemStatus {
+                    brightness_pct: Backlight { name: String::new(), current, max }.percent(),
+                    brightness_step: brightness_step(max),
+                    ..SystemStatus::default()
+                };
+                assert_eq!(raw_brightness(status.brightness_pct, max), current, "{current} of {max}");
+                let step = |delta: i16| {
+                    let pct = i16::from(status.brightness_pct) + status.brightness_delta(delta);
+                    raw_brightness(u8::try_from(pct.clamp(1, 100)).unwrap(), max)
+                };
+                assert!(step(5) > current || current == max, "up from {current} of {max}");
+                assert!(step(-5) < current || current == 1, "down from {current} of {max}");
+            }
+        }
     }
 
     #[test]

@@ -126,6 +126,25 @@ impl AppMenus {
         }
     }
 
+    pub fn on_x11_change(&mut self, changed: impl Fn() + Send + Sync + 'static) {
+        self.x11.on_change(changed);
+    }
+
+    fn unregister(&mut self, window_id: u32) {
+        let Some((gone, Some(pid))) = self.registrations.remove(&window_id) else {
+            return;
+        };
+        if self.by_pid.get(&pid) != Some(&gone) {
+            return;
+        }
+        let sibling = self.registrations.values().find(|(_, owner)| *owner == Some(pid));
+        if let Some((source, _)) = sibling {
+            self.by_pid.insert(pid, source.clone());
+        } else {
+            self.by_pid.remove(&pid);
+        }
+    }
+
     fn source_for(&mut self, identity: &Identity<'_>) -> Option<Source> {
         let known = identity
             .surface
@@ -256,9 +275,7 @@ impl GlideState {
                 self.app_menus.registrations.insert(window_id, (source, pid));
             }
             AppMenuEvent::Unregistered { window_id } => {
-                if let Some((_, Some(pid))) = self.app_menus.registrations.remove(&window_id) {
-                    self.app_menus.by_pid.remove(&pid);
-                }
+                self.app_menus.unregister(window_id);
             }
         }
         self.sync_tray_menu();
@@ -449,6 +466,22 @@ mod tests {
         assert_eq!(menus.capabilities(), 2);
         let off = AppMenus { enabled: false, ..AppMenus::default() };
         assert_eq!(off.capabilities(), 0, "a disabled menu bar must not hide in-app menus");
+    }
+
+    #[test]
+    fn closing_one_window_leaves_the_menu_of_its_siblings() {
+        let source = |path: &str| Source::DbusMenu { bus: ":1.4".into(), path: path.into() };
+        let mut menus = AppMenus::default();
+        for id in [1, 2, 3] {
+            menus.registrations.insert(id, (source(&id.to_string()), Some(7)));
+        }
+        menus.by_pid.insert(7, source("3"));
+        menus.unregister(1);
+        assert_eq!(menus.by_pid.get(&7), Some(&source("3")), "the last registered window keeps its place");
+        menus.unregister(3);
+        assert_eq!(menus.by_pid.get(&7), Some(&source("2")));
+        menus.unregister(2);
+        assert!(menus.by_pid.is_empty());
     }
 
     #[test]

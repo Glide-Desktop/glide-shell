@@ -12,6 +12,7 @@ pub struct SystemStatus {
     pub volume_pct: u8,
     pub volume_muted: bool,
     pub brightness_pct: u8,
+    pub brightness_step: u8,
     pub volume_available: bool,
     pub brightness_available: bool,
     pub mic_pct: u8,
@@ -45,6 +46,7 @@ impl Default for SystemStatus {
             volume_pct: 50,
             volume_muted: false,
             brightness_pct: 80,
+            brightness_step: 1,
             volume_available: true,
             brightness_available: true,
             mic_pct: 50,
@@ -69,6 +71,11 @@ impl Default for SystemStatus {
 }
 
 impl SystemStatus {
+    #[must_use]
+    pub fn brightness_delta(&self, delta: i16) -> i16 {
+        delta.signum() * delta.abs().max(i16::from(self.brightness_step))
+    }
+
     #[must_use]
     pub fn looks_like(&self, other: &Self) -> bool {
         let detail_only = Self {

@@ -500,15 +500,28 @@ impl PortalSession {
             None
         };
         if let Some(stream_id) = stream_id {
-            let _ = blocking("glide-portal-session-close", move || {
-                glide_ipc::client::exchange(
-                    &glide_ipc::Request::ScreenShareStop { stream_id: Some(stream_id) },
-                    Duration::from_secs(1),
-                )
-            })
-            .await;
+            stop_share(stream_id).await;
         }
     }
+}
+
+async fn stop_share(stream_id: u64) {
+    let _ = blocking("glide-portal-session-close", move || {
+        glide_ipc::client::exchange(
+            &glide_ipc::Request::ScreenShareStop { stream_id: Some(stream_id) },
+            Duration::from_secs(1),
+        )
+    })
+    .await;
+}
+
+fn adopt_stream(sessions: &Mutex<HashMap<String, ScreenCastSession>>, session: &str, stream_id: u64) -> bool {
+    let mut sessions = sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(session) = sessions.get_mut(session) else {
+        return false;
+    };
+    session.stream_id = Some(stream_id);
+    true
 }
 
 fn parse_select_sources_options(options: &HashMap<String, OwnedVariant>) -> (u32, bool, u32) {
@@ -663,13 +676,17 @@ impl ScreenCast {
         };
 
         let cancelled = Arc::new(AtomicBool::new(false));
-        let c = cancelled.clone();
+        let answered = Arc::new(AtomicBool::new(false));
+        let (c, done) = (cancelled.clone(), answered.clone());
         let portal_request = PortalRequest {
             process: None,
             pid: 0,
             reaped: Arc::default(),
             cancel: Some(Arc::new(move || {
                 c.store(true, Ordering::SeqCst);
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
                 let _ = glide_ipc::client::exchange(
                     &glide_ipc::Request::ScreenShareStop { stream_id: None },
                     Duration::from_millis(500),
@@ -684,25 +701,24 @@ impl ScreenCast {
             cursor: Some(cursor_mode != 1),
             restore,
         };
-        let response =
-            blocking("glide-portal-screen-share", move || glide_ipc::client::exchange(&req, PICK_TIMEOUT)).await;
+        let response = blocking("glide-portal-screen-share", move || {
+            let response = glide_ipc::client::exchange(&req, PICK_TIMEOUT);
+            answered.store(true, Ordering::SeqCst);
+            response
+        })
+        .await;
 
         if registered {
             let _ = server.remove::<PortalRequest, _>(&handle).await;
-        }
-
-        if cancelled.load(Ordering::SeqCst) {
-            return (CANCELLED, HashMap::new());
         }
 
         let Some(Ok(glide_ipc::Response::ScreenShareStarted(info))) = response else {
             return (CANCELLED, HashMap::new());
         };
 
-        if let Ok(mut sessions) = self.sessions.lock()
-            && let Some(session) = sessions.get_mut(&session_key)
-        {
-            session.stream_id = Some(info.stream_id);
+        if cancelled.load(Ordering::SeqCst) || !adopt_stream(&self.sessions, &session_key, info.stream_id) {
+            stop_share(info.stream_id).await;
+            return (CANCELLED, HashMap::new());
         }
 
         let mut results = restore_results(persist_mode, info.stream_id);
@@ -1077,6 +1093,14 @@ mod tests {
         let multi_streams = format_screencast_streams(&multi_info);
         let multi_source_type: u32 = multi_streams[0].1["source_type"].try_clone().unwrap().try_into().unwrap();
         assert_eq!(multi_source_type, 4);
+    }
+
+    #[test]
+    fn a_share_that_starts_after_its_session_closed_has_no_owner() {
+        let sessions = Mutex::new(HashMap::from([("open".to_string(), ScreenCastSession::default())]));
+        assert!(adopt_stream(&sessions, "open", 42));
+        assert_eq!(sessions.lock().unwrap()["open"].stream_id, Some(42));
+        assert!(!adopt_stream(&sessions, "closed", 43), "the caller stops this stream");
     }
 
     #[test]

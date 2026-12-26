@@ -141,12 +141,15 @@ fn store(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&partial, target)
 }
 
-fn spawn_fetcher(dir: &Path) -> Option<mpsc::SyncSender<String>> {
+type Done = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+fn spawn_fetcher(dir: &Path, done: &Done) -> Option<mpsc::SyncSender<String>> {
     let dir = dir.to_path_buf();
+    let done = done.clone();
     let (sender, inbox) = mpsc::sync_channel::<String>(1);
     std::thread::Builder::new()
         .name("glide-art".to_string())
-        .spawn(move || run_fetcher(&dir, &inbox))
+        .spawn(move || run_fetcher(&dir, &inbox, &*done))
         .map_err(|err| tracing::warn!(?err, "could not start the cover-art fetcher"))
         .ok()
         .map(|_| sender)
@@ -157,26 +160,32 @@ pub(crate) struct ArtFetcher {
     requests: Option<mpsc::SyncSender<String>>,
     attempted: HashMap<String, Instant>,
     spawned: Instant,
+    done: Done,
 }
 
 impl ArtFetcher {
     #[must_use]
-    pub fn start() -> Self {
+    pub fn start(done: impl Fn() + Send + Sync + 'static) -> Self {
+        let done: Done = std::sync::Arc::new(done);
         let dir = art_cache_dir();
-        let requests = dir.as_deref().and_then(spawn_fetcher);
-        Self { dir, requests, attempted: HashMap::new(), spawned: Instant::now() }
+        let requests = dir.as_deref().and_then(|dir| spawn_fetcher(dir, &done));
+        Self { dir, requests, attempted: HashMap::new(), spawned: Instant::now(), done }
     }
 
     #[cfg(test)]
     fn detached(dir: PathBuf) -> (Self, mpsc::Receiver<String>) {
         let (sender, inbox) = mpsc::sync_channel(1);
-        (Self { dir: Some(dir), requests: Some(sender), attempted: HashMap::new(), spawned: Instant::now() }, inbox)
+        let done: Done = std::sync::Arc::new(|| {});
+        (
+            Self { dir: Some(dir), requests: Some(sender), attempted: HashMap::new(), spawned: Instant::now(), done },
+            inbox,
+        )
     }
 
     fn sender(&mut self) -> Option<&mpsc::SyncSender<String>> {
         if self.requests.is_none() && self.spawned.elapsed() >= RESTART_AFTER {
             self.spawned = Instant::now();
-            self.requests = self.dir.as_deref().and_then(spawn_fetcher);
+            self.requests = self.dir.as_deref().and_then(|dir| spawn_fetcher(dir, &self.done));
         }
         self.requests.as_ref()
     }
@@ -246,7 +255,7 @@ impl ArtFetcher {
     }
 }
 
-fn run_fetcher(dir: &Path, inbox: &mpsc::Receiver<String>) {
+fn run_fetcher(dir: &Path, inbox: &mpsc::Receiver<String>, done: &dyn Fn()) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(FETCH_TIMEOUT))
         .max_redirects(0)
@@ -255,16 +264,16 @@ fn run_fetcher(dir: &Path, inbox: &mpsc::Receiver<String>) {
         .into();
     while let Ok(url) = inbox.recv() {
         let target = cached_art_path(dir, &url);
-        if target.is_file() {
-            continue;
-        }
-        match download(&agent, &url, dir, &target) {
-            Ok(()) => {
-                tracing::debug!(%url, "cached remote cover art");
-                prune(dir, CACHE_LIMIT);
+        if !target.is_file() {
+            match download(&agent, &url, dir, &target) {
+                Ok(()) => {
+                    tracing::debug!(%url, "cached remote cover art");
+                    prune(dir, CACHE_LIMIT);
+                }
+                Err(err) => tracing::debug!(%url, %err, "failed to fetch remote cover art"),
             }
-            Err(err) => tracing::debug!(%url, %err, "failed to fetch remote cover art"),
         }
+        done();
     }
 }
 
@@ -421,6 +430,21 @@ mod tests {
         fetcher.localise(&mut local);
         assert_eq!(local, "file:///tmp/x.png");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_worker_is_told_when_the_fetcher_is_done_with_a_cover() {
+        let dir = scratch("done");
+        let url = "http://127.0.0.1/refused.jpg";
+        std::fs::write(cached_art_path(&dir, "https://example.com/a.jpg"), b"jpeg").expect("write");
+        let (sender, inbox) = mpsc::sync_channel(2);
+        sender.send("https://example.com/a.jpg".to_string()).unwrap();
+        sender.send(url.to_string()).unwrap();
+        drop(sender);
+        let told = std::cell::Cell::new(0);
+        run_fetcher(&dir, &inbox, &|| told.set(told.get() + 1));
+        assert_eq!(told.get(), 2, "a cached and a failed cover both make room for the next one");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

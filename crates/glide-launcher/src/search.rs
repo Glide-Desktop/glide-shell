@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{
     i18n::{Key, t},
     icon::DesktopApp,
@@ -48,7 +50,10 @@ pub fn match_rank(haystack: &str, needle: &str) -> Option<MatchRank> {
     if needle.is_empty() {
         return None;
     }
-    let haystack = haystack.to_lowercase();
+    lower_rank(&haystack.to_lowercase(), needle)
+}
+
+fn lower_rank(haystack: &str, needle: &str) -> Option<MatchRank> {
     if haystack.starts_with(needle) {
         return Some(MatchRank::Prefix);
     }
@@ -521,9 +526,15 @@ pub fn window_matches(apps: &[DesktopApp], windows: &[OpenWindow], needle: &str)
 }
 
 pub(crate) fn phrase_score(title: &str, keywords: &[&str], needle: &str) -> Option<u32> {
-    let title_rank = match_rank(title, needle).map(name_score);
-    let keyword_rank = keywords.iter().filter_map(|keyword| match_rank(keyword, needle)).min().map(keyword_score);
-    title_rank.max(keyword_rank)
+    best_score(match_rank(title, needle), keywords.iter().filter_map(|keyword| match_rank(keyword, needle)))
+}
+
+pub(crate) fn lower_phrase_score(title: &str, keywords: &[Cow<'_, str>], needle: &str) -> Option<u32> {
+    best_score(lower_rank(title, needle), keywords.iter().filter_map(|keyword| lower_rank(keyword, needle)))
+}
+
+fn best_score(title: Option<MatchRank>, keywords: impl Iterator<Item = MatchRank>) -> Option<u32> {
+    title.map(name_score).max(keywords.min().map(keyword_score))
 }
 
 pub(crate) fn ranked<T: Copy>(

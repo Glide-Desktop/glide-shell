@@ -295,6 +295,17 @@ fn may_capture_silently(stream: &UnixStream, state: &GlideState) -> bool {
     state.session.gate.decide_and_ask(glide_config::permissions::Access::Screen, attested.as_ref())
 }
 
+fn captures_silently(request: &Request) -> bool {
+    use crate::input::KeyAction;
+    match request {
+        Request::Screenshot | Request::ScanQr => true,
+        Request::Action { name } => {
+            matches!(crate::config::named_action(name), Some(KeyAction::ScreenshotScreen | KeyAction::ScreenshotWindow))
+        }
+        _ => false,
+    }
+}
+
 fn respond(stream: &UnixStream, state: &mut GlideState, line: &[u8]) {
     let request = match std::str::from_utf8(line) {
         Ok(text) => {
@@ -303,16 +314,13 @@ fn respond(stream: &UnixStream, state: &mut GlideState, line: &[u8]) {
         Err(err) => Err(format!("IPC request was not valid UTF-8: {err}")),
     };
 
+    if request.as_ref().is_ok_and(captures_silently) && !may_capture_silently(stream, state) {
+        reply(stream, &Response::Error { message: "this program may not take screenshots; Glide asked you".into() });
+        return;
+    }
     if let Ok(request @ (Request::Screenshot | Request::ScreenshotArea | Request::PickColor | Request::ScanQr)) =
         &request
     {
-        if matches!(request, Request::Screenshot | Request::ScanQr) && !may_capture_silently(stream, state) {
-            reply(
-                stream,
-                &Response::Error { message: "this program may not take screenshots; Glide asked you".into() },
-            );
-            return;
-        }
         match stream.try_clone() {
             Ok(waiter) => match request {
                 Request::ScreenshotArea => state.open_shot_waiter(Some(waiter)),
@@ -641,6 +649,15 @@ mod tests {
     #[test]
     fn socket_file_name_is_derived_from_the_wayland_socket() {
         assert_eq!(socket_file_name(std::ffi::OsStr::new("wayland-1")), "glide-wayland-1.sock");
+    }
+
+    #[test]
+    fn an_action_that_captures_at_once_needs_the_same_permission_as_a_screenshot() {
+        let action = |name: &str| Request::Action { name: name.into() };
+        assert!(captures_silently(&Request::Screenshot) && captures_silently(&Request::ScanQr));
+        assert!(captures_silently(&action("screenshot-screen")) && captures_silently(&action("Screenshot-Window")));
+        assert!(!captures_silently(&action("screenshot")), "the user picks the area");
+        assert!(!captures_silently(&action("maximize")) && !captures_silently(&Request::ScreenshotArea));
     }
 
     #[test]

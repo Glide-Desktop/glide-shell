@@ -40,6 +40,15 @@ fn decode(values: HashMap<String, String>) -> fdo::Result<Values> {
 }
 
 #[must_use]
+pub fn installed_path(exe: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let path = exe.as_os_str().as_bytes();
+    path.strip_suffix(b" (deleted)")
+        .map(|path| PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
+        .unwrap_or(exe)
+}
+
+#[must_use]
 pub fn trusted_next_to(exe: Option<&std::path::Path>) -> Vec<PathBuf> {
     let Some(dir) = exe.and_then(std::path::Path::parent) else {
         return Vec::new();
@@ -60,7 +69,7 @@ impl Config {
     async fn writer(&self, namespace: &str, header: &Header<'_>, connection: &zbus::Connection) -> fdo::Result<String> {
         let sender = header.sender().ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?.to_owned();
         let pid = fdo::DBusProxy::new(connection).await?.get_connection_unix_process_id(sender.into()).await?;
-        let program = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+        let program = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(installed_path);
         if GUARDED.contains(&namespace) && !program.as_ref().is_some_and(|program| self.trusted.contains(program)) {
             return Err(fdo::Error::AccessDenied(format!("only Glide itself may change {namespace}")));
         }

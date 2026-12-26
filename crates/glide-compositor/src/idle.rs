@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+const LOCKED_BLANK: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Blank,
@@ -26,7 +28,17 @@ impl Default for Policy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Holds {
+    pub inhibited: bool,
+    pub casting: bool,
+}
+
 impl Policy {
+    fn blank_after(&self, locked: bool) -> Option<Duration> {
+        self.blank.map(|after| if locked { after.min(LOCKED_BLANK) } else { after })
+    }
+
     const fn suspend_after(&self, on_battery: bool) -> Option<Duration> {
         if on_battery { self.suspend_on_battery } else { self.suspend }
     }
@@ -36,6 +48,8 @@ impl Policy {
 pub struct Idle {
     pub policy: Policy,
     since: Instant,
+    lit_since: Instant,
+    under_lock: bool,
     blanked_at: Option<Instant>,
     locked: bool,
     suspended: bool,
@@ -44,11 +58,19 @@ pub struct Idle {
 impl Idle {
     #[must_use]
     pub fn new(now: Instant) -> Self {
-        Self { policy: Policy::default(), since: now, blanked_at: None, locked: false, suspended: false }
+        Self {
+            policy: Policy::default(),
+            since: now,
+            lit_since: now,
+            under_lock: false,
+            blanked_at: None,
+            locked: false,
+            suspended: false,
+        }
     }
 
     pub fn activity(&mut self, now: Instant) {
-        *self = Self { policy: self.policy, ..Self::new(now) };
+        *self = Self { policy: self.policy, under_lock: self.under_lock, ..Self::new(now) };
     }
 
     #[must_use]
@@ -56,14 +78,21 @@ impl Idle {
         self.blanked_at.is_some()
     }
 
-    pub fn poll(&mut self, now: Instant, inhibited: bool, on_battery: bool) -> [Option<Step>; 3] {
-        if inhibited && self.blanked_at.is_none() {
+    pub fn poll(&mut self, now: Instant, holds: Holds, under_lock: bool, on_battery: bool) -> [Option<Step>; 3] {
+        let awake = holds.inhibited || holds.casting;
+        let lit = if under_lock { holds.casting } else { awake };
+        if awake && (self.blanked_at.is_none() || under_lock) {
             self.since = now;
         }
-        let idle = now.saturating_duration_since(self.since);
-        let passed = |after: Option<Duration>| !inhibited && after.is_some_and(|after| idle >= after);
+        if lit || under_lock != self.under_lock {
+            self.lit_since = now;
+        }
+        self.under_lock = under_lock;
+        let passed = |since: Instant, after: Option<Duration>| {
+            after.is_some_and(|after| now.saturating_duration_since(since) >= after)
+        };
 
-        let blank = self.blanked_at.is_none() && passed(self.policy.blank);
+        let blank = self.blanked_at.is_none() && !lit && passed(self.lit_since, self.policy.blank_after(under_lock));
         if blank {
             self.blanked_at = Some(now);
         }
@@ -73,7 +102,7 @@ impl Idle {
                 .zip(self.policy.lock)
                 .is_some_and(|(at, delay)| now.saturating_duration_since(at) >= delay);
         self.locked |= lock;
-        let suspend = !self.suspended && passed(self.policy.suspend_after(on_battery));
+        let suspend = !self.suspended && !awake && passed(self.since, self.policy.suspend_after(on_battery));
         self.suspended |= suspend;
 
         [blank.then_some(Step::Blank), lock.then_some(Step::Lock), suspend.then_some(Step::Suspend)]
@@ -153,7 +182,11 @@ mod tests {
     }
 
     fn steps(idle: &mut Idle, now: Instant, inhibited: bool, on_battery: bool) -> Vec<Step> {
-        idle.poll(now, inhibited, on_battery).into_iter().flatten().collect()
+        idle.poll(now, Holds { inhibited, casting: false }, false, on_battery).into_iter().flatten().collect()
+    }
+
+    fn locked_steps(idle: &mut Idle, now: Instant, holds: Holds) -> Vec<Step> {
+        idle.poll(now, holds, true, true).into_iter().flatten().collect()
     }
 
     fn idle_with(policy: Policy) -> (Idle, Instant) {
@@ -230,6 +263,44 @@ mod tests {
         assert_eq!(steps(&mut idle, start + 10 * MINUTE, false, false), [Step::Blank, Step::Lock]);
         assert!(steps(&mut idle, start + 30 * MINUTE, true, false).is_empty(), "an inhibitor holds suspend back");
         assert_eq!(steps(&mut idle, start + 31 * MINUTE, false, false), [Step::Suspend]);
+    }
+
+    #[test]
+    fn a_locked_screen_goes_dark_half_a_minute_after_the_lock_or_the_last_input() {
+        let (mut idle, start) = idle_with(Policy { lock: None, ..Policy::default() });
+        let second = Duration::from_secs(1);
+        let locked = start + 5 * MINUTE;
+        assert!(locked_steps(&mut idle, locked, Holds::default()).is_empty(), "the time counts from the lock");
+        assert!(locked_steps(&mut idle, locked + 29 * second, Holds::default()).is_empty());
+        idle.activity(locked + 29 * second);
+        assert!(locked_steps(&mut idle, locked + 58 * second, Holds::default()).is_empty(), "a key starts it again");
+        assert_eq!(locked_steps(&mut idle, locked + 59 * second, Holds::default()), [Step::Blank]);
+
+        let short = Policy { blank: Some(10 * second), lock: None, ..Policy::default() };
+        let (mut idle, start) = idle_with(short);
+        locked_steps(&mut idle, start, Holds::default());
+        assert_eq!(locked_steps(&mut idle, start + 10 * second, Holds::default()), [Step::Blank], "never later");
+
+        let (mut idle, start) = idle_with(Policy { blank: None, ..Policy::default() });
+        locked_steps(&mut idle, start, Holds::default());
+        assert!(locked_steps(&mut idle, start + 60 * MINUTE, Holds::default()).is_empty(), "blanking is off");
+    }
+
+    #[test]
+    fn an_app_cannot_keep_a_locked_screen_lit_but_still_holds_back_the_suspend() {
+        let policy = Policy { suspend_on_battery: Some(5 * MINUTE), ..Policy::default() };
+        let playing = Holds { inhibited: true, casting: false };
+        let (mut idle, start) = idle_with(policy);
+        locked_steps(&mut idle, start, playing);
+        assert_eq!(locked_steps(&mut idle, start + MINUTE, playing), [Step::Blank, Step::Lock]);
+        assert!(locked_steps(&mut idle, start + 60 * MINUTE, playing).is_empty());
+        assert!(locked_steps(&mut idle, start + 61 * MINUTE, Holds::default()).is_empty(), "a pause between tracks");
+        assert_eq!(locked_steps(&mut idle, start + 65 * MINUTE, Holds::default()), [Step::Suspend]);
+
+        let casting = Holds { inhibited: false, casting: true };
+        let (mut idle, start) = idle_with(policy);
+        locked_steps(&mut idle, start, casting);
+        assert!(locked_steps(&mut idle, start + 60 * MINUTE, casting).is_empty(), "mirroring to a TV goes on");
     }
 
     #[test]

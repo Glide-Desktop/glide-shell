@@ -10,6 +10,7 @@ use std::{
 use glide_ipc::{Event, Request, Response, WindowSelector, WorkspaceTarget};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const PICK_TIMEOUT: Duration = Duration::from_mins(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CliArgs {
@@ -147,6 +148,10 @@ fn connect(socket_path: &PathBuf) -> anyhow::Result<UnixStream> {
     Ok(stream)
 }
 
+const fn answer_timeout(request: &Request) -> Duration {
+    if matches!(request, Request::ScreenShareStart { .. }) { PICK_TIMEOUT } else { IO_TIMEOUT }
+}
+
 fn exchange(socket_path: &PathBuf, request: &Request) -> anyhow::Result<(BufReader<UnixStream>, Response)> {
     let mut json = serde_json::to_string(request)?;
     json.push('\n');
@@ -154,6 +159,7 @@ fn exchange(socket_path: &PathBuf, request: &Request) -> anyhow::Result<(BufRead
     let mut reader = BufReader::new(connect(socket_path)?);
     reader.get_mut().write_all(json.as_bytes())?;
     reader.get_mut().flush()?;
+    reader.get_ref().set_read_timeout(Some(answer_timeout(request)))?;
 
     let mut line = String::new();
     glide_ipc::client::read_line(&mut reader, &mut line)?;
@@ -705,6 +711,8 @@ mod tests {
         let start = Request::ScreenShareStart { app_id: None, multiple: true, cursor: None, restore: None };
         assert_eq!(parse(&["share"]), start);
         assert_eq!(parse(&["share", "start"]), start);
+        assert_eq!(answer_timeout(&parse(&["share", "start"])), PICK_TIMEOUT, "someone picks what to share");
+        assert_eq!(answer_timeout(&parse(&["share", "stop"])), IO_TIMEOUT);
         assert_eq!(parse(&["share", "stop"]), Request::ScreenShareStop { stream_id: None });
         assert_eq!(parse(&["share", "stop", "42"]), Request::ScreenShareStop { stream_id: Some(42) });
         assert_eq!(parse(&["share", "status"]), Request::ScreenShareStatus);
