@@ -103,6 +103,20 @@ pub enum FieldKey {
     Cancel,
 }
 
+impl FieldKey {
+    pub fn edit(self, field: &mut TextField) {
+        match self {
+            Self::Type(ch) => field.insert(ch),
+            Self::Backspace => field.backspace(),
+            Self::DeleteWord => field.delete_word_back(),
+            Self::Delete => field.delete(),
+            Self::Caret(movement) => field.move_caret(movement),
+            Self::SelectAll => field.select_all(),
+            Self::Submit | Self::Cancel => false,
+        };
+    }
+}
+
 impl std::fmt::Debug for FieldKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

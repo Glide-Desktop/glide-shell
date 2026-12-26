@@ -78,6 +78,7 @@ impl SelectionHandler for GlideState {
         let app = self.layout.focused_window().and_then(|id| self.dock_key(id));
         let mimes = source.as_ref().map_or(0, |source| source.mime_types().len());
         tracing::info!(app = app.as_deref().unwrap_or("-"), mimes, "clipboard taken by a client");
+        self.clipboard_taken(source.as_ref());
     }
 
     fn send_selection(

@@ -62,6 +62,10 @@ mod polkit_view;
 
 pub mod passwords_view;
 
+pub mod clipboard;
+mod clipboard_view;
+pub use clipboard_view::COPIED_FOR;
+
 mod keychain_view;
 
 pub use tray::{ICON as TRAY_ICON, IconArt, MAX_SCALE as TRAY_MAX_SCALE, TrayButton, TrayClick, TrayIcon};
@@ -264,6 +268,7 @@ pub enum OpenPopup {
     Headset,
     Phone,
     Passwords,
+    Clipboard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -344,6 +349,7 @@ pub enum TopbarAction {
     PasswordsUnlock,
     PasswordsCreate,
     PasswordsConnect,
+    Clipboard(clipboard::Control),
     CalendarShift(i8),
     CalendarToday,
     Tray(TrayClick),
@@ -468,6 +474,7 @@ pub enum Slot {
     PwUnlock,
     PwCreate,
     PwConnect,
+    Clipboard(clipboard::Control),
     CalMonth,
     CalPrev,
     CalNext,
@@ -506,6 +513,7 @@ impl Slot {
                 | Self::Headset
                 | Self::Phone
                 | Self::Passwords
+                | Self::Clipboard(clipboard::Control::Toggle)
                 | Self::StopRecording
                 | Self::StopSharing
         )
@@ -539,6 +547,10 @@ impl Slot {
                 | Self::PwCreate
                 | Self::PwConnect
         )
+    }
+
+    const fn in_clipboard_popup(self) -> bool {
+        matches!(self, Self::Clipboard(_)) && !self.in_status_cluster()
     }
 
     const fn in_strip(self) -> bool {
@@ -610,6 +622,7 @@ impl Slot {
             && !self.in_headset_popup()
             && !self.in_phone_popup()
             && !self.in_passwords_popup()
+            && !self.in_clipboard_popup()
     }
 
     const fn split_half(self) -> Option<corners::Split> {
@@ -652,6 +665,7 @@ impl Slot {
             Self::PopMediaPlay | Self::NcItemDismiss(_) => Some(glide_theme::shape::R_ROUND),
             Self::Polkit(control) => polkit_view::layer_radius(control),
             Self::Keychain(control) => keychain_view::layer_radius(control),
+            Self::Clipboard(control) => clipboard_view::layer_radius(control),
             _ => Some(glide_theme::shape::R2),
         }
     }
@@ -747,6 +761,7 @@ impl Slot {
             Self::PwUnlock => TopbarAction::PasswordsUnlock,
             Self::PwCreate => TopbarAction::PasswordsCreate,
             Self::PwConnect => TopbarAction::PasswordsConnect,
+            Self::Clipboard(control) => TopbarAction::Clipboard(control),
             Self::CalMonth => TopbarAction::CalendarToday,
             Self::CalPrev => TopbarAction::CalendarShift(-1),
             Self::CalNext => TopbarAction::CalendarShift(1),
@@ -940,6 +955,11 @@ pub struct Topbar {
     passwords_rect: Option<Rectangle<i32, Logical>>,
     passwords_cache: Cache<passwords_view::PasswordsKey>,
     passwords_menu_cache: Cache<passwords_view::PasswordsKey>,
+    clipboard: clipboard::History,
+    clipboard_rect: Option<Rectangle<i32, Logical>>,
+    clipboard_card_rect: Option<Rectangle<i32, Logical>>,
+    clipboard_cache: Cache<clipboard_view::PanelKey>,
+    clipboard_card_cache: Cache<clipboard_view::PanelKey>,
     lang_menu_cache: Cache<(u64, usize, Option<Slot>)>,
     raster_rev: u64,
 
@@ -1045,6 +1065,8 @@ impl Topbar {
         self.phone_cache.clear();
         self.passwords_cache.clear();
         self.passwords_menu_cache.clear();
+        self.clipboard_cache.clear();
+        self.clipboard_card_cache.clear();
         self.lang_menu_cache.clear();
         self.menu_titles.clear();
         self.menu_rasters.clear();
@@ -1263,8 +1285,11 @@ impl Topbar {
 
     #[must_use]
     pub fn next_wake(&self) -> Option<std::time::Instant> {
-        let mut wake =
-            [self.indicators.next_wake(), self.qs_tip.next_wake(), self.island.next_bars()].into_iter().flatten().min();
+        let copied = self.clipboard.copied.filter(|_| self.clipboard.just_copied());
+        let mut wake = [self.indicators.next_wake(), self.qs_tip.next_wake(), self.island.next_bars(), copied]
+            .into_iter()
+            .flatten()
+            .min();
         if let Some(started) = self.recording_started
             && !self.is_animating()
         {
@@ -2269,6 +2294,12 @@ impl Topbar {
         {
             return true;
         }
+        if self.popup_reveal.is_open()
+            && self.open_popup == Some(OpenPopup::Clipboard)
+            && self.clipboard_card_rect.is_some_and(|card| card.to_f64().contains(pos))
+        {
+            return true;
+        }
         self.popup_reveal.is_open()
             && self.open_popup == Some(OpenPopup::AppMenu)
             && self.menu_panels.iter().any(|panel| panel.rect.to_f64().contains(pos))
@@ -2321,6 +2352,7 @@ impl Topbar {
             self.hover_layers.entry(slot).or_default().retarget(1.0, motion::t1(), E_IO);
         }
         self.hovered = hovered;
+        self.hover_clipboard(hovered);
         self.qs_tip.hover(hovered.filter(|_| self.open_popup == Some(OpenPopup::QuickSettings)));
         self.tray_hover(hovered);
         self.follow_menu_hover(hovered);
@@ -2440,6 +2472,9 @@ impl Topbar {
         } else {
             self.passwords_menu_rect = None;
         }
+        if popup_rect.is_none() {
+            popup_rect = self.layout_clipboard_popup(painter, &slots, output, strip.loc.y, &mut popup_slots);
+        }
         if self.popup_reveal.is_open() {
             slots.extend(popup_slots.iter().copied());
         }
@@ -2475,7 +2510,14 @@ impl Topbar {
                 },
                 popup_slots,
             )),
-            Some(OpenPopup::Privacy | OpenPopup::Headset | OpenPopup::Phone | OpenPopup::Passwords) | None => None,
+            Some(
+                OpenPopup::Privacy
+                | OpenPopup::Headset
+                | OpenPopup::Phone
+                | OpenPopup::Passwords
+                | OpenPopup::Clipboard,
+            )
+            | None => None,
         }
     }
 
@@ -2862,6 +2904,7 @@ fn popup_slots(popup: OpenPopup) -> fn(Slot) -> bool {
         OpenPopup::Headset => Slot::in_headset_popup,
         OpenPopup::Phone => Slot::in_phone_popup,
         OpenPopup::Passwords => Slot::in_passwords_popup,
+        OpenPopup::Clipboard => Slot::in_clipboard_popup,
     }
 }
 
@@ -4144,6 +4187,7 @@ fn push_status<R: ShellRenderer>(topbar: &mut Topbar, frame: &mut Frame<'_, R>) 
     headset_view::push_popup(topbar, renderer, painter, icons, scale, output_scale, elements);
     phone_view::push_popup(topbar, renderer, painter, icons, scale, output_scale, elements);
     passwords_view::push_popup(topbar, renderer, painter, icons, scale, output_scale, elements);
+    clipboard_view::push_popup(topbar, renderer, painter, icons, scale, output_scale, elements);
     status::push_cluster(topbar, renderer, painter, icons, scale, output_scale, elements);
 }
 

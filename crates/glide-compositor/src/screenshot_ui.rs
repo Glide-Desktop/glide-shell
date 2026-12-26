@@ -184,7 +184,7 @@ impl GlideState {
             return;
         };
         if in_folder {
-            self.show_screenshot_in_folder(&path);
+            self.show_file_in_folder(&path);
             return;
         }
         let mut command = std::process::Command::new("xdg-open");
@@ -194,7 +194,7 @@ impl GlideState {
         }
     }
 
-    pub fn show_screenshot_in_folder(&mut self, path: &std::path::Path) {
+    pub fn show_file_in_folder(&mut self, path: &std::path::Path) {
         let token = self.mint_granted_token(None);
         let path = path.to_path_buf();
         let spawned = std::thread::Builder::new().name("glide-show-screenshot".into()).spawn(move || {
@@ -239,12 +239,8 @@ impl GlideState {
         let (summary, body, preview) = match result {
             Ok(Saved { path, png, preview, image }) => {
                 let png: Arc<[u8]> = Arc::from(png);
-                smithay::wayland::selection::data_device::set_data_device_selection(
-                    &self.display_handle,
-                    &self.seat,
-                    vec![crate::clipboard::PNG_MIME.to_string()],
-                    crate::clipboard::Owned::Png(Arc::clone(&png)),
-                );
+                self.set_clipboard(crate::clipboard::Owned::Png(Arc::clone(&png)));
+                self.remember_screenshot(Arc::clone(&png));
                 self.session.last_shot_png = Some(png);
                 if let Some(path) = path {
                     tracing::info!(path = %path.display(), "screenshot saved");

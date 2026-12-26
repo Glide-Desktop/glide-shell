@@ -16,6 +16,7 @@ mod background_effect;
 mod cast;
 mod clip;
 mod clipboard;
+mod clipboard_history;
 mod config;
 mod content_blur;
 mod cursor;
@@ -506,6 +507,7 @@ fn init_session_services(
     init_headset(event_loop);
     init_phone(event_loop);
     init_keychain(event_loop, state);
+    init_clipboard_history(event_loop, state);
     init_cast(event_loop, state);
     init_screen_share(event_loop, state);
     if !greeter::pam::available() {
@@ -639,6 +641,13 @@ fn init_keychain(event_loop: &mut EventLoop<'static, GlideState>, state: &mut Gl
             state.sync_passwords_applet();
         }
         Err(err) => tracing::warn!(%err, "the keychain link is unavailable; saved passwords cannot be filled"),
+    }
+}
+
+fn init_clipboard_history(event_loop: &mut EventLoop<'static, GlideState>, state: &mut GlideState) {
+    let (send, receiver) = sink::<clipboard_history::Event>("a clipboard record");
+    if watch(event_loop, receiver, "the clipboard history channel", GlideState::handle_clipboard_history) {
+        clipboard_history::start(state, send);
     }
 }
 

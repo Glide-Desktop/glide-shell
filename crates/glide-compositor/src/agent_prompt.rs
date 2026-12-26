@@ -218,7 +218,7 @@ impl crate::GlideState {
                 if let Some(path) = self.session.last_recording.clone() {
                     let path_str = path.display().to_string();
                     if key == crate::screenshot_ui::SHOW {
-                        self.show_screenshot_in_folder(&path);
+                        self.show_file_in_folder(&path);
                     } else {
                         let _ = crate::spawn::spawn_detached("glide-clips", [&path_str]);
                     }

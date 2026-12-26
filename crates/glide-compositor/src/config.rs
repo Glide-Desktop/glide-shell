@@ -1263,7 +1263,7 @@ impl Config {
         state.set_night_light_config(self.night_light.clone());
         self.apply_window_policy(state);
         let mut bound = self.clone();
-        add_emoji_shortcut(&mut bound.keybinds);
+        add_default_shortcuts(&mut bound.keybinds);
         state.keybinds = bound.resolve_keybinds();
         let palette = glide_theme::Tokens::new(self.topbar.appearance, self.topbar.accent);
         state.decoration_theme = self.decorations.clone();
@@ -1357,15 +1357,19 @@ fn parse_keysym(s: &str) -> Option<Keysym> {
     }
 }
 
-fn add_emoji_shortcut(keybinds: &mut Vec<KeybindConfig>) {
-    let action = KeyActionConfig::Simple("emoji-picker".to_string());
-    let shortcut = KeybindConfig { mods: vec![ModifierConfig::Super], key: "period".to_string(), action };
-    let taken = |bind: &KeybindConfig| {
-        bind.action == shortcut.action
-            || (bind.mods == shortcut.mods && (bind.key.eq_ignore_ascii_case("period") || bind.key == "."))
-    };
-    if !keybinds.iter().any(taken) {
-        keybinds.push(shortcut);
+fn add_default_shortcuts(keybinds: &mut Vec<KeybindConfig>) {
+    use ModifierConfig::{Shift, Super};
+    for (mods, keys, action) in
+        [(vec![Super], ["period", "."], "emoji-picker"), (vec![Super, Shift], ["v", "V"], "toggle-clipboard")]
+    {
+        let action = KeyActionConfig::Simple(action.to_string());
+        let taken = |bind: &KeybindConfig| {
+            let same_mods = bind.mods.len() == mods.len() && mods.iter().all(|held| bind.mods.contains(held));
+            bind.action == action || (same_mods && keys.iter().any(|key| bind.key.eq_ignore_ascii_case(key)))
+        };
+        if !keybinds.iter().any(taken) {
+            keybinds.push(KeybindConfig { mods, key: keys[0].to_string(), action });
+        }
     }
 }
 
@@ -1418,6 +1422,9 @@ fn parse_action(cfg: &KeyActionConfig) -> Option<crate::input::KeyAction> {
             "move-window-to-next-workspace" => KeyAction::MoveWindowToNeighbour(true),
             "move-window-to-prev-workspace" => KeyAction::MoveWindowToNeighbour(false),
             "toggle-notification-center" => KeyAction::Shell(crate::topbar::TopbarAction::ToggleNotificationCenter),
+            "toggle-clipboard" => {
+                KeyAction::Shell(crate::topbar::TopbarAction::Clipboard(crate::topbar::clipboard::Control::Toggle))
+            }
             "toggle-quick-settings" => KeyAction::Shell(crate::topbar::TopbarAction::ToggleQuickSettings),
             "toggle-do-not-disturb" => KeyAction::Shell(crate::topbar::TopbarAction::ToggleDoNotDisturb),
             "toggle-caffeine" => KeyAction::Shell(crate::topbar::TopbarAction::ToggleCaffeine),
@@ -1940,19 +1947,27 @@ position = [2560, 0]
     }
 
     #[test]
-    fn the_emoji_shortcut_yields_to_the_users_own() {
+    fn the_added_shortcuts_yield_to_the_users_own() {
         let bind = |key: &str, action: &str| KeybindConfig {
             mods: vec![ModifierConfig::Super],
             key: key.to_string(),
             action: KeyActionConfig::Simple(action.to_string()),
         };
         let mut plain = vec![bind("q", "close-app")];
-        add_emoji_shortcut(&mut plain);
-        assert_eq!(plain, [bind("q", "close-app"), bind("period", "emoji-picker")]);
+        add_default_shortcuts(&mut plain);
+        let mut history = bind("v", "toggle-clipboard");
+        history.mods = vec![ModifierConfig::Super, ModifierConfig::Shift];
+        assert_eq!(plain, [bind("q", "close-app"), bind("period", "emoji-picker"), history.clone()]);
         for own in [bind("period", "terminal"), bind("e", "emoji-picker")] {
-            let mut binds = vec![own.clone()];
-            add_emoji_shortcut(&mut binds);
-            assert_eq!(binds, [own]);
+            let mut binds = vec![own.clone(), history.clone()];
+            add_default_shortcuts(&mut binds);
+            assert_eq!(binds, [own, history.clone()]);
+        }
+        let taken = KeybindConfig { mods: vec![ModifierConfig::Shift, ModifierConfig::Super], ..bind("V", "terminal") };
+        for own in [taken, bind("c", "toggle-clipboard")] {
+            let mut binds = vec![bind("period", "emoji-picker"), own.clone()];
+            add_default_shortcuts(&mut binds);
+            assert_eq!(binds, [bind("period", "emoji-picker"), own]);
         }
     }
 

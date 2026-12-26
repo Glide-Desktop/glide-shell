@@ -73,7 +73,8 @@ pub enum Indicator {
     Battery,
 }
 
-type ClusterKey = (u64, u64, Option<OpenPopup>, Option<Slot>, [u8; 3], i32, (bool, bool), (Option<u64>, u8, u8));
+type ClusterKey =
+    (u64, u64, Option<OpenPopup>, Option<Slot>, [u8; 3], i32, (bool, bool), (bool, bool), (Option<u64>, u8, u8));
 
 #[derive(Debug, Default)]
 pub(super) struct Indicators {
@@ -173,6 +174,8 @@ pub fn privacy_entries(status: &SystemStatus, screen_clients: &[String]) -> Vec<
     .collect()
 }
 
+const CLIPBOARD: Slot = Slot::Clipboard(super::clipboard::Control::Toggle);
+
 #[must_use]
 #[allow(clippy::fn_params_excessive_bools)] // one flag per optional indicator
 pub fn cluster_order(privacy_dots: bool, headset: bool, sharing: bool, recording: bool) -> Vec<Slot> {
@@ -182,6 +185,7 @@ pub fn cluster_order(privacy_dots: bool, headset: bool, sharing: bool, recording
     }
     order.push(Slot::Search);
     order.push(Slot::Passwords);
+    order.push(CLIPBOARD);
     if privacy_dots {
         order.push(Slot::Privacy);
     }
@@ -364,6 +368,7 @@ impl Topbar {
             }
             Slot::Phone => self.phone().map_or(CONTROL_W, |phone| super::phone_view::applet_width(painter, phone)),
             Slot::Passwords => super::passwords_view::APPLET_W,
+            CLIPBOARD => super::clipboard_view::APPLET_W,
             _ => CONTROL_W,
         }
     }
@@ -419,6 +424,7 @@ struct ClusterPaint<'a> {
     headset: Option<&'a crate::headset::Headset>,
     phone: Option<&'a crate::phone::PhoneState>,
     passwords: &'a super::passwords_view::Applet,
+    clipboard: (bool, bool),
     recording_progress: f64,
     recording_elapsed: Option<Duration>,
     sharing_progress: f64,
@@ -448,6 +454,7 @@ pub(super) fn push_cluster<R>(
     let open = topbar.open_popup;
     let hovered = topbar.hovered.filter(|slot| slot.in_status_cluster());
     let levels = topbar.indicators.levels();
+    let clipboard = (topbar.clipboard.just_copied(), topbar.clipboard.paused);
     let key: ClusterKey = (
         topbar.status_rev,
         topbar.indicators.rev,
@@ -456,6 +463,7 @@ pub(super) fn push_cluster<R>(
         levels.map(|level| quantize(level, MOTION_QUANTUM)),
         width,
         (topbar.passwords.locked, topbar.passwords.offer),
+        clipboard,
         (
             topbar.recording_last_sec,
             quantize(topbar.recording_anim.value(), MOTION_QUANTUM),
@@ -475,6 +483,7 @@ pub(super) fn push_cluster<R>(
         headset: topbar.headsets.last(),
         phone: topbar.phone.as_ref(),
         passwords: &topbar.passwords,
+        clipboard,
         recording_progress: topbar.recording_anim.value().clamp(0.0, 1.0),
         recording_elapsed: topbar
             .recording_started
@@ -566,6 +575,7 @@ const fn opens(slot: Slot) -> Option<OpenPopup> {
         Slot::Headset => Some(OpenPopup::Headset),
         Slot::Phone => Some(OpenPopup::Phone),
         Slot::Passwords => Some(OpenPopup::Passwords),
+        CLIPBOARD => Some(OpenPopup::Clipboard),
         _ => None,
     }
 }
@@ -625,6 +635,7 @@ fn draw_cluster(
                 }
             }
             Slot::Passwords => super::passwords_view::draw_applet(&mut c, ctx.theme, ctx.passwords, x, fg),
+            CLIPBOARD => super::clipboard_view::draw_applet(&mut c, ctx.theme, ctx.clipboard, x, fg),
             Slot::StopRecording => {
                 let elapsed = ctx.recording_elapsed.map_or_else(|| "00:00".to_string(), format_recording_elapsed);
                 let colours = (ctx.theme.danger_soft, ctx.theme.danger);
@@ -874,28 +885,31 @@ mod tests {
     }
 
     #[test]
-    fn the_cluster_is_the_status_block_then_search_then_passwords_then_privacy() {
+    fn the_cluster_is_the_status_block_then_search_then_passwords_then_the_clipboard_then_privacy() {
         assert_eq!(
             cluster_order(true, false, false, false),
-            vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::Privacy]
+            vec![Slot::Status, Slot::Search, Slot::Passwords, CLIPBOARD, Slot::Privacy]
         );
-        assert_eq!(cluster_order(false, false, false, false), vec![Slot::Status, Slot::Search, Slot::Passwords]);
+        assert_eq!(
+            cluster_order(false, false, false, false),
+            vec![Slot::Status, Slot::Search, Slot::Passwords, CLIPBOARD]
+        );
         assert_eq!(
             cluster_order(false, true, false, false),
-            vec![Slot::Status, Slot::Headset, Slot::Search, Slot::Passwords],
+            vec![Slot::Status, Slot::Headset, Slot::Search, Slot::Passwords, CLIPBOARD],
             "a connected headset sits beside the status block"
         );
         assert_eq!(
             cluster_order(false, false, false, true),
-            vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::StopRecording]
+            vec![Slot::Status, Slot::Search, Slot::Passwords, CLIPBOARD, Slot::StopRecording]
         );
         assert_eq!(
             cluster_order(true, false, true, false),
-            vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::Privacy, Slot::StopSharing]
+            vec![Slot::Status, Slot::Search, Slot::Passwords, CLIPBOARD, Slot::Privacy, Slot::StopSharing]
         );
         assert_eq!(
             cluster_order(true, false, false, true),
-            vec![Slot::Status, Slot::Search, Slot::Passwords, Slot::Privacy, Slot::StopRecording]
+            vec![Slot::Status, Slot::Search, Slot::Passwords, CLIPBOARD, Slot::Privacy, Slot::StopRecording]
         );
     }
 
@@ -1003,6 +1017,7 @@ mod tests {
                     headset: None,
                     phone: None,
                     passwords: &passwords,
+                    clipboard: (false, false),
                     sharing_progress: 0.0,
                     recording_progress: 0.0,
                     recording_elapsed: None,

@@ -7,10 +7,10 @@ use smithay::{
     },
 };
 
+use crate::clipboard::{Owned, TEXT_MIMES};
 use crate::launcher::search::{Entry, SystemCommand};
 use crate::{power::PowerAction, state::GlideState};
 
-const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
 const PASTE_LIMIT: u64 = 64 * 1024;
 
 impl GlideState {
@@ -244,26 +244,17 @@ impl GlideState {
     }
 
     pub fn copy_to_clipboard(&mut self, text: &str) {
-        set_data_device_selection(
-            &self.display_handle,
-            &self.seat,
-            TEXT_MIMES.iter().map(ToString::to_string).collect(),
-            crate::clipboard::Owned::Text(Arc::<str>::from(text)),
-        );
+        self.set_clipboard(Owned::Text(Arc::<str>::from(text)));
+        self.remember_text(text);
     }
 
     pub fn copy_secret_to_clipboard(&mut self, secret: &str, private: bool) {
-        if !private {
-            self.copy_to_clipboard(secret);
-            return;
-        }
-        let mimes = TEXT_MIMES.iter().chain([&crate::clipboard::PASSWORD_HINT]).map(ToString::to_string).collect();
-        set_data_device_selection(
-            &self.display_handle,
-            &self.seat,
-            mimes,
-            crate::clipboard::Owned::Secret(Arc::<str>::from(secret)),
-        );
+        let secret = Arc::<str>::from(secret);
+        self.set_clipboard(if private { Owned::Secret(secret) } else { Owned::Text(secret) });
+    }
+
+    pub fn set_clipboard(&mut self, owned: Owned) {
+        set_data_device_selection(&self.display_handle, &self.seat, owned.mimes(), owned);
     }
 
     pub fn paste_into_launcher(&mut self) {

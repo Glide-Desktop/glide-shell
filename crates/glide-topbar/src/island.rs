@@ -983,6 +983,7 @@ impl Topbar {
             masks.extend(popover);
         }
         masks.extend(self.passwords_mask());
+        masks.extend(self.clipboard_mask());
         masks
     }
 

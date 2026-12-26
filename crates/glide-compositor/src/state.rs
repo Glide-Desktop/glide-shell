@@ -471,6 +471,7 @@ pub struct SessionServices {
     pub keychain: crate::keychain::Keychain,
     pub autofill: Option<crate::autofill::Offer>,
     pub passwords: crate::passwords_applet::Session,
+    pub clipboard: crate::clipboard_history::Session,
     pub asks: crate::agent_prompt::Asks,
     pub polkit: crate::polkit::Polkit,
     pub cast: crate::cast::Cast,
@@ -2253,6 +2254,7 @@ impl GlideState {
         match action {
             TopbarAction::Polkit(control) => self.polkit_control(control),
             TopbarAction::Keychain(control) => self.keychain_control(control),
+            TopbarAction::Clipboard(control) => self.run_clipboard_control(control),
             TopbarAction::MediaPlayPause => self.run_media_command(glide_media::Command::PlayPause),
             TopbarAction::MediaNext => self.run_media_command(glide_media::Command::Next),
             TopbarAction::MediaPrevious => self.run_media_command(glide_media::Command::Previous),

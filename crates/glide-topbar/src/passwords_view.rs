@@ -58,7 +58,7 @@ fn svg(body: &str) -> String {
     )
 }
 
-fn icon(c: &mut Canvas<'_>, body: &str, side: i32, rect: LocalRect, colour: Color) {
+pub(super) fn icon(c: &mut Canvas<'_>, body: &str, side: i32, rect: LocalRect, colour: Color) {
     svg_glyph(c, &svg(body), side, rect, colour);
 }
 
@@ -294,7 +294,9 @@ fn menu_geometry(applet: &Applet, index: usize) -> (i32, Vec<LocalRect>) {
     (y, rows)
 }
 
-fn place(anchor: Rectangle<i32, Logical>, output: Rectangle<i32, Logical>, strip_y: i32) -> Point<i32, Logical> {
+pub(super) fn place(
+    anchor: Rectangle<i32, Logical>, output: Rectangle<i32, Logical>, strip_y: i32,
+) -> Point<i32, Logical> {
     let right_aligned = anchor.loc.x + anchor.size.w - WIDTH + 44;
     let min_x = output.loc.x + PAD_X;
     let max_x = (output.loc.x + output.size.w - PAD_X - WIDTH).max(min_x);
@@ -447,12 +449,22 @@ pub(super) fn push_popup<R>(
     push_popup_shadow(topbar, renderer, rect, reveal, scale, output_scale, elements);
 }
 
-fn keycap(c: &mut Canvas<'_>, painter: &Painter, theme: &TopbarTheme, label: &str, x: i32, centre_y: i32) -> i32 {
-    let width = (text_w(painter, label, &KEYCAP) + 10).max(20);
+fn keycap_style(label: &str) -> TextStyle {
+    if label.is_ascii() { KEYCAP } else { TextStyle { size_px: 13.0, tabular: false, ..KEYCAP } }
+}
+
+pub(super) fn keycap_width(painter: &Painter, label: &str) -> i32 {
+    (text_w(painter, label, &keycap_style(label)) + 10).max(20)
+}
+
+pub(super) fn keycap(
+    c: &mut Canvas<'_>, painter: &Painter, theme: &TopbarTheme, label: &str, x: i32, centre_y: i32,
+) -> i32 {
+    let width = keycap_width(painter, label);
     let rect = local_rect(x, centre_y - 10, width, 20);
     c.fill(rect, theme.fill_2, R1);
     c.stroke(rect, 1.0, R1, theme.line);
-    c.text(painter, (x, x + width, rect.loc.y, rect.loc.y + 20), TextAlign::Center, label, theme.muted, &KEYCAP);
+    c.text_in(painter, rect, TextAlign::Center, label, theme.muted, &keycap_style(label));
     width
 }
 
@@ -460,16 +472,39 @@ fn letter(name: &str) -> String {
     name.chars().find(|ch| ch.is_alphanumeric()).map_or_else(|| "?".to_string(), |ch| ch.to_uppercase().collect())
 }
 
-fn draw_field(c: &mut Canvas<'_>, painter: &Painter, theme: &TopbarTheme, applet: &Applet, rect: LocalRect) {
+pub(super) fn draw_search(
+    c: &mut Canvas<'_>, painter: &Painter, theme: &TopbarTheme, field: &TextField, placeholder: &str, rect: LocalRect,
+    right: i32,
+) {
     let halo = local_rect(rect.loc.x - 3, rect.loc.y - 3, rect.size.w + 6, rect.size.h + 6);
     c.fill(halo, theme.acc_ring, R2 + 3.0);
     c.fill(rect, theme.view_bg, R2);
     c.stroke(rect, 1.0, R2, theme.active_background);
     let lead = local_rect(rect.loc.x + 10, rect.loc.y, 16, rect.size.h);
     icon(c, SEARCH_SVG, 16, lead, theme.faint);
+    let left = lead.loc.x + 16 + SP2;
+    let band = (left, right, rect.loc.y, rect.loc.y + rect.size.h);
+    let style = TextStyle::CALL;
+    let text = field.text();
+    if text.is_empty() {
+        c.text(painter, band, TextAlign::Left, placeholder, theme.faint, &style);
+    } else {
+        if field.selection().is_some() {
+            let width = text_w(painter, text, &style).min(right - left);
+            c.fill(local_rect(left, rect.loc.y + 7, width, rect.size.h - 14), theme.active_soft, 0.0);
+        }
+        c.text(painter, band, TextAlign::Left, text, theme.label, &style);
+    }
+    let before = &text[..field.caret()];
+    let caret_x = (left + text_w(painter, before, &style)).min(right);
+    c.fill(local_rect(caret_x, rect.loc.y + 8, 1, rect.size.h - 16), theme.active_background, 0.0);
+}
+
+fn draw_field(c: &mut Canvas<'_>, painter: &Painter, theme: &TopbarTheme, applet: &Applet, rect: LocalRect) {
     let chip_label = t(Key::PwAllVaults);
     let chip_w = text_w(painter, chip_label, &SUB) + 12;
     let chip = local_rect(rect.loc.x + rect.size.w - 7 - chip_w, rect.loc.y + (rect.size.h - 20) / 2, chip_w, 20);
+    draw_search(c, painter, theme, &applet.field, t(Key::PwSearch), rect, chip.loc.x - SP2);
     c.fill(chip, theme.fill_2, R1);
     c.text(
         painter,
@@ -479,23 +514,6 @@ fn draw_field(c: &mut Canvas<'_>, painter: &Painter, theme: &TopbarTheme, applet
         theme.muted,
         &SUB,
     );
-    let left = lead.loc.x + 16 + SP2;
-    let right = chip.loc.x - SP2;
-    let band = (left, right, rect.loc.y, rect.loc.y + rect.size.h);
-    let style = TextStyle::CALL;
-    let text = applet.field.text();
-    if text.is_empty() {
-        c.text(painter, band, TextAlign::Left, t(Key::PwSearch), theme.faint, &style);
-    } else {
-        if applet.field.selection().is_some() {
-            let width = text_w(painter, text, &style).min(right - left);
-            c.fill(local_rect(left, rect.loc.y + 7, width, rect.size.h - 14), theme.active_soft, 0.0);
-        }
-        c.text(painter, band, TextAlign::Left, text, theme.label, &style);
-    }
-    let before = &text[..applet.field.caret()];
-    let caret_x = (left + text_w(painter, before, &style)).min(right);
-    c.fill(local_rect(caret_x, rect.loc.y + 8, 1, rect.size.h - 16), theme.active_background, 0.0);
 }
 
 #[allow(clippy::too_many_lines)] // The popover is drawn top to bottom, one block per part of the design
@@ -640,7 +658,7 @@ fn paint_popover<'a>(
     Some(c)
 }
 
-fn lowercase_first(text: &str) -> String {
+pub(super) fn lowercase_first(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| first.to_lowercase().chain(chars).collect())
 }

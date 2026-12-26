@@ -89,6 +89,7 @@ pub enum KeyAction {
     QsBack,
     QsField(crate::topbar::FieldKey),
     Passwords(crate::passwords_applet::PwKey),
+    Clipboard(crate::passwords_applet::PwKey),
     SwitchWindows(bool),
     SwitchAppWindows(bool),
     SwitcherStep(i32),
@@ -1731,7 +1732,7 @@ impl GlideState {
         let replying = self.notifications.reply_target().is_some();
         let topbar_popup = self.topbar.has_open_popup();
         let qs_mode = self.topbar.qs_key_mode();
-        let passwords_popup = self.topbar.open_popup() == Some(crate::topbar::OpenPopup::Passwords);
+        let popup = self.topbar.open_popup();
         let dock_menu = self.dock.menu_rect().is_some();
         let dock_keys = self.dock.keyboard_active();
         let power_open = self.power_dialog_open();
@@ -1850,10 +1851,16 @@ impl GlideState {
                     } else if overview_active {
                         Some(overview_active_shortcut(&keybinds, modifiers, syms, sym))
                     } else if topbar_popup && !exclusive {
-                        passwords_popup
-                            .then(|| crate::passwords_applet::shortcut(modifiers, syms, sym).map(KeyAction::Passwords))
-                            .flatten()
-                            .or_else(|| topbar_popup_shortcut(&keybinds, modifiers, syms, sym, qs_mode))
+                        let own = match popup {
+                            Some(crate::topbar::OpenPopup::Passwords) => {
+                                crate::passwords_applet::shortcut(modifiers, syms, sym).map(KeyAction::Passwords)
+                            }
+                            Some(crate::topbar::OpenPopup::Clipboard) => {
+                                crate::clipboard_history::shortcut(modifiers, syms, sym)
+                            }
+                            _ => None,
+                        };
+                        own.or_else(|| topbar_popup_shortcut(&keybinds, modifiers, syms, sym, qs_mode))
                     } else if dock_menu && !exclusive {
                         dock_menu_shortcut(&keybinds, modifiers, syms, sym, dock_keys)
                     } else if dock_keys && !exclusive {
@@ -2217,6 +2224,7 @@ impl GlideState {
             }
             KeyAction::QsField(key) => self.run_qs_field_key(key),
             KeyAction::Passwords(key) => self.run_passwords_key(key),
+            KeyAction::Clipboard(key) => self.run_clipboard_key(key),
             KeyAction::GreeterType(ch) => {
                 if self.greeter.as_mut().is_some_and(|g| g.type_char(ch)) {
                     self.queue_redraw();
@@ -2949,7 +2957,7 @@ impl GlideState {
                 }
             }
             PreviewOutcome::ShowInFolder(path) => {
-                self.show_screenshot_in_folder(&path);
+                self.show_file_in_folder(&path);
                 let output = self.session.shot_preview.as_mut().map(|p| {
                     p.dismiss(now);
                     p.output.clone()
@@ -3312,6 +3320,12 @@ impl GlideState {
         if let Some(crate::topbar::Slot::Tray(id)) = slot {
             self.scroll_tray(id, delta);
             return Some(false);
+        }
+        if let Some(moved) = self.topbar.scroll_clipboard(delta, pos) {
+            if moved {
+                self.queue_redraw();
+            }
+            return Some(true);
         }
         let inside_popup = self.topbar.popup_rect().is_some_and(|rect| {
             pos.x >= f64::from(rect.loc.x)

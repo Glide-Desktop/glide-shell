@@ -334,27 +334,7 @@ impl GlideState {
         }
         let applet = self.topbar.passwords_mut();
         let before = applet.field.text().to_string();
-        match key {
-            FieldKey::Type(ch) => {
-                applet.field.insert(ch);
-            }
-            FieldKey::Backspace => {
-                applet.field.backspace();
-            }
-            FieldKey::DeleteWord => {
-                applet.field.delete_word_back();
-            }
-            FieldKey::Delete => {
-                applet.field.delete();
-            }
-            FieldKey::Caret(movement) => {
-                applet.field.move_caret(movement);
-            }
-            FieldKey::SelectAll => {
-                applet.field.select_all();
-            }
-            FieldKey::Submit | FieldKey::Cancel => {}
-        }
+        key.edit(&mut applet.field);
         applet.touch();
         if applet.field.text() != before {
             applet.menu = None;

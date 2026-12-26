@@ -1,13 +1,17 @@
 use std::sync::Arc;
 
+use crate::topbar::clipboard::{Offers, PLAIN, offer};
+
 pub const PNG_MIME: &str = "image/png";
 pub const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+pub const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Owned {
     Text(Arc<str>),
     Secret(Arc<str>),
     Png(Arc<[u8]>),
+    Offers(Offers),
 }
 
 impl std::fmt::Debug for Owned {
@@ -16,6 +20,7 @@ impl std::fmt::Debug for Owned {
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
             Self::Secret(text) => write!(f, "Secret({} bytes)", text.len()),
             Self::Png(png) => write!(f, "Png({} bytes)", png.len()),
+            Self::Offers(offers) => write!(f, "Offers({})", offers.len()),
         }
     }
 }
@@ -26,6 +31,21 @@ impl Owned {
         match self {
             Self::Text(text) | Self::Secret(text) => Some(text),
             Self::Png(_) => None,
+            Self::Offers(offers) => offer(offers, PLAIN).and_then(|bytes| std::str::from_utf8(bytes).ok()),
+        }
+    }
+
+    #[must_use]
+    pub fn mimes(&self) -> Vec<String> {
+        let texts = || TEXT_MIMES.iter().map(ToString::to_string);
+        match self {
+            Self::Text(_) => texts().collect(),
+            Self::Secret(_) => texts().chain([PASSWORD_HINT.to_string()]).collect(),
+            Self::Png(_) => vec![PNG_MIME.to_string()],
+            Self::Offers(offers) => {
+                let rest = offers.iter().map(|(mime, _)| mime.clone()).filter(|mime| mime != PLAIN);
+                rest.chain(texts().filter(|_| offer(offers, PLAIN).is_some())).collect()
+            }
         }
     }
 
@@ -35,6 +55,7 @@ impl Owned {
             Self::Secret(_) if mime == PASSWORD_HINT => b"secret",
             Self::Text(text) | Self::Secret(text) => text.as_bytes(),
             Self::Png(png) => png,
+            Self::Offers(offers) => offer(offers, mime).or_else(|| offer(offers, PLAIN)).unwrap_or_default(),
         }
     }
 }
@@ -83,6 +104,19 @@ mod tests {
         let mut received = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut received).expect("read");
         assert_eq!(received.as_slice(), &*png);
+    }
+
+    #[test]
+    fn a_record_from_the_history_answers_in_each_of_its_forms() {
+        let form = |mime: &str, bytes: &[u8]| (mime.to_string(), bytes.to_vec());
+        let rich = Owned::Offers(Offers::from(vec![form(PLAIN, b"hi"), form("text/html", b"<b>hi</b>")]));
+        assert_eq!(rich.bytes("text/html"), b"<b>hi</b>");
+        assert_eq!(rich.bytes("UTF8_STRING"), b"hi");
+        assert_eq!(rich.text(), Some("hi"));
+        assert!(TEXT_MIMES.iter().all(|mime| rich.mimes().iter().filter(|offered| offered == mime).count() == 1));
+        let image = Owned::Offers(Offers::from(vec![form("image/jpeg", b"jpeg")]));
+        assert_eq!(image.mimes(), ["image/jpeg"]);
+        assert_eq!(image.text(), None);
     }
 
     #[test]
