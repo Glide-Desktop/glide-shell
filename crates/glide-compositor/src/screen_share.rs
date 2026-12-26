@@ -1,14 +1,34 @@
+use std::collections::HashSet;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use glide_layout::WindowId;
 use smithay::output::Output;
 
 use crate::window::GlideWindow;
 
 #[derive(Debug, Clone)]
+pub struct Hidden<W = GlideWindow> {
+    pub windows: Vec<W>,
+    pub apps: HashSet<String>,
+    pub pids: HashSet<i32>,
+    pub allowed: HashSet<WindowId>,
+}
+
+impl<W> Hidden<W> {
+    #[must_use]
+    pub fn takes(&self, id: WindowId, app: Option<&str>, pid: Option<i32>) -> bool {
+        let unknown = app.is_none_or(|app| app.starts_with(crate::dock::WINDOW_KEY_PREFIX));
+        let same_app = app.is_some_and(|app| self.apps.iter().any(|hidden| hidden.eq_ignore_ascii_case(app)));
+        let same_process = pid.is_some_and(|pid| self.pids.contains(&pid));
+        !self.allowed.contains(&id) && (unknown || same_app || same_process)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ShareTarget<W = GlideWindow> {
-    Screen { output: Output, hidden: Option<Vec<W>> },
+    Screen { output: Output, hidden: Option<Hidden<W>> },
     Window { window: W, output: Output },
     MultiWindow { windows: Vec<W>, output: Output },
 }
@@ -80,72 +100,7 @@ pub fn filter_desktop_windows<T: PartialEq + Clone>(space_windows: &[T], whiteli
     space_windows.iter().filter(|w| whitelist.contains(w)).cloned().collect()
 }
 
-const WINDOW_GAP: u32 = 16;
-
-fn window_grid(count: usize) -> (usize, usize) {
-    let cols = (1..=count).find(|cols| cols * cols >= count).unwrap_or(1);
-    (cols, count.div_ceil(cols))
-}
-
-#[must_use]
-pub fn multi_window_canvas(window_sizes: &[(u32, u32)], limit: (u32, u32)) -> (u32, u32) {
-    if let [only] = window_sizes {
-        return (only.0.min(limit.0), only.1.min(limit.1));
-    }
-    let (cols, rows) = window_grid(window_sizes.len());
-    let side = |count: usize, longest: Option<u32>, limit: u32| {
-        let count = u32::try_from(count).unwrap_or(u32::MAX);
-        count.saturating_mul(longest.unwrap_or(0) + WINDOW_GAP).saturating_add(WINDOW_GAP).min(limit)
-    };
-    (
-        side(cols, window_sizes.iter().map(|size| size.0).max(), limit.0),
-        side(rows, window_sizes.iter().map(|size| size.1).max(), limit.1),
-    )
-}
-
-#[must_use]
-pub fn multi_window_slots(canvas: (u32, u32), window_sizes: &[(u32, u32)]) -> Vec<crate::shot::model::Area> {
-    use smithay::utils::{Point, Rectangle, Size};
-
-    let n = window_sizes.len();
-    if n == 0 || canvas.0 == 0 || canvas.1 == 0 {
-        return Vec::new();
-    }
-    let (canvas_w, canvas_h) = (f64::from(canvas.0), f64::from(canvas.1));
-    if n == 1 {
-        let (win_w, win_h) = (f64::from(window_sizes[0].0.max(1)), f64::from(window_sizes[0].1.max(1)));
-        let scale = (canvas_w / win_w).min(canvas_h / win_h).min(1.0);
-        let slot_w = (win_w * scale).round();
-        let slot_h = (win_h * scale).round();
-        let slot_x = ((canvas_w - slot_w) / 2.0).round();
-        let slot_y = ((canvas_h - slot_h) / 2.0).round();
-        return vec![Rectangle::new(Point::from((slot_x, slot_y)), Size::from((slot_w, slot_h)))];
-    }
-
-    let (cols, rows) = window_grid(n);
-    let pad = f64::from(WINDOW_GAP);
-
-    let total_pad_w = pad * (cols as f64 + 1.0);
-    let total_pad_h = pad * (rows as f64 + 1.0);
-    let cell_w = ((canvas_w - total_pad_w) / cols as f64).max(1.0);
-    let cell_h = ((canvas_h - total_pad_h) / rows as f64).max(1.0);
-
-    let mut slots = Vec::with_capacity(n);
-    for (i, &(w, h)) in window_sizes.iter().enumerate() {
-        let c = i % cols;
-        let r = i / cols;
-        let cell_x = pad + c as f64 * (cell_w + pad);
-        let cell_y = pad + r as f64 * (cell_h + pad);
-        let (win_w, win_h) = (f64::from(w.max(1)), f64::from(h.max(1)));
-        let scale = (cell_w / win_w).min(cell_h / win_h).min(1.0);
-        let slot_w = (win_w * scale).round();
-        let slot_h = (win_h * scale).round();
-        let slot_x = cell_x + ((cell_w - slot_w) / 2.0).round();
-        let slot_y = cell_y + ((cell_h - slot_h) / 2.0).round();
-        slots.push(Rectangle::new(Point::from((slot_x, slot_y)), Size::from((slot_w, slot_h))));
-    }
-    slots
-}
+pub use glide_share::grid::{multi_window_canvas, multi_window_slots};
 
 #[derive(Debug, Default)]
 pub struct Waiters(pub Vec<UnixStream>);
@@ -169,6 +124,7 @@ pub struct Stream<W = GlideWindow> {
     pub sink: Option<Box<dyn ShareSink>>,
     pub waiters: Waiters,
     pub missed: bool,
+    pub dock: Option<crate::dock::Dock>,
 }
 
 impl<W> Stream<W> {
@@ -185,6 +141,7 @@ impl<W> Stream<W> {
             sink: None,
             waiters: Waiters::default(),
             missed: false,
+            dock: None,
         }
     }
 
@@ -296,7 +253,7 @@ impl<W> Stream<W> {
             }
             ShareTarget::Screen { hidden, .. } => {
                 if let Some(hidden) = hidden {
-                    hidden.retain(|w| w != window);
+                    hidden.windows.retain(|w| w != window);
                 }
                 true
             }
@@ -476,12 +433,24 @@ mod tests {
         assert!(!multi_stream.on_window_closed(&30));
         assert_eq!(multi_stream.window_count(), 0);
 
-        let hiding = ShareTarget::Screen { hidden: Some(vec![10]), output: output.clone() };
+        let id = WindowId::from_u64;
+        let hidden = Hidden {
+            windows: vec![10],
+            apps: HashSet::from(["org.telegram.desktop".into()]),
+            pids: HashSet::from([4242]),
+            allowed: HashSet::from([id(11)]),
+        };
+        let hiding = ShareTarget::Screen { hidden: Some(hidden), output: output.clone() };
         let mut hiding = Stream::new(3, 3, hiding, options.clone(), now);
         assert_eq!(hiding.source_kind(), glide_ipc::ShareSourceKind::FilteredDesktop);
         assert!(hiding.on_window_closed(&10));
-        let ShareTarget::Screen { hidden, .. } = &hiding.target else { panic!("still a screen") };
-        assert_eq!(hidden.as_deref(), Some(&[][..]), "the closing animation of a hidden window stays out");
+        let ShareTarget::Screen { hidden: Some(hidden), .. } = &hiding.target else { panic!("still hiding") };
+        assert!(hidden.windows.is_empty(), "the closing animation of a hidden window stays out");
+        assert!(hidden.takes(id(12), Some("Org.Telegram.Desktop"), None), "a window opened later stays out too");
+        assert!(hidden.takes(id(13), Some("another-id"), Some(4242)), "so does any window of the same process");
+        assert!(hidden.takes(id(14), Some("window-14"), None), "and one whose app is not known yet");
+        assert!(!hidden.takes(id(11), Some("org.telegram.desktop"), Some(4242)), "a window left visible stays visible");
+        assert!(!hidden.takes(id(15), Some("firefox"), Some(7)), "other apps are shown");
 
         let screen_target = ShareTarget::Screen { output, hidden: None };
         let mut screen_stream = Stream::new(4, 4, screen_target, options, now);

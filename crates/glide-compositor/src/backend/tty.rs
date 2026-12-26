@@ -103,6 +103,7 @@ render_elements! {
     RelocatedOverview=RelocateRenderElement<crate::overview::OverviewRenderElement<GlesRenderer>>,
     RelocatedLauncher=RelocateRenderElement<crate::launcher::LauncherRenderElement<GlesRenderer>>,
     RelocatedSwitcher=RelocateRenderElement<crate::switcher::SwitcherRenderElement<GlesRenderer>>,
+    Stage=super::stage::StageRenderElement,
 }
 
 fn prepend(elements: &mut Vec<GlideRenderElements>, front: impl IntoIterator<Item = GlideRenderElements>) {
@@ -697,6 +698,25 @@ fn report_frame_error(throttle: &mut crate::gpu_log::Throttle, output: &str, sta
         }
         crate::gpu_log::Report::Quiet => {}
     }
+}
+
+fn stage_walls<'a>(
+    surfaces: impl Iterator<Item = &'a SurfaceData>, space: &Space<GlideWindow>,
+) -> HashMap<String, super::stage::Wall> {
+    surfaces
+        .filter_map(|surface| {
+            let (width, height, _, generation, fractional) = surface.wallpaper_key?;
+            let wall = super::stage::Wall {
+                area: space.output_geometry(&surface.output)?,
+                picture: surface.wallpaper_buf.clone()?,
+                blurred: surface.wallpaper_blur_rgba.clone()?,
+                pixels: (width, height),
+                fractional: f64::from_bits(fractional),
+                generation,
+            };
+            Some((surface.output.name(), wall))
+        })
+        .collect()
 }
 
 fn scanout_flags(overlay_planes: bool) -> FrameFlags {
@@ -1757,12 +1777,14 @@ impl GlideState {
         let dock_suppressed = self.dock_suppressed();
         let overview_apps = self.overview_apps();
         let strangers = surface_output.as_ref().map(|output| self.sliding_strangers(output)).unwrap_or_default();
-        let shown_in_shares = surface_output.as_ref().map(|output| self.windows_shown_in_shares(output));
+        let shown_in_shares = surface_output.as_ref().map(|output| self.shown_in_shares(output));
+        let stage_cast = surface_output.as_ref().and_then(|output| self.stage_cast(output));
 
         let Some(device) = self.backend_data.device.as_mut() else {
             return;
         };
         let DeviceData { surfaces, gles_renderer, cursor, cursor_buffers, pointer_element, .. } = device;
+        let walls = if stage_cast.is_some() { stage_walls(surfaces.values(), &self.space) } else { HashMap::new() };
         let Some(surface) = surfaces.get_mut(&crtc) else {
             return;
         };
@@ -1936,7 +1958,8 @@ impl GlideState {
         let origin = output_geometry.loc.to_f64().to_physical(scale).to_i32_round::<i32>();
         let shell_offset = Point::<i32, smithay::utils::Physical>::from((-origin.x, -origin.y));
         let popup_here = topbar_popup_open && self.topbar.is_home(output_geometry);
-        let topbar_hidden = !popup_here && fullscreen_center.is_some_and(|c| output_geometry.contains(c));
+        let staged = stage_cast.is_some();
+        let topbar_hidden = !popup_here && !staged && fullscreen_center.is_some_and(|c| output_geometry.contains(c));
         let dock_hidden_here = !primary || dock_suppressed;
 
         let backdrop_t = self
@@ -2091,12 +2114,10 @@ impl GlideState {
                 dock_backdrop.as_ref(),
             )
         };
-        let before = elements.len();
         prepend(
             &mut elements,
             dock.into_iter().map(|element| GlideRenderElements::RelocatedMemory(relocate(element, shell_offset))),
         );
-        let mut public_shell = vec![(before, elements.len())];
         if !locked && !dock_hidden_here && dock_hidden <= 0.0 {
             let mut group = Vec::new();
             if let Some((preview, theme, layout, revision)) = self.dock.preview_parts(dock_area) {
@@ -2133,6 +2154,65 @@ impl GlideState {
         let topbar_home = self.topbar.is_home(output_geometry);
         let slid = self.topbar.slide_away(output_geometry, topbar_hidden);
         let sliding = slid > 0.0 && slid < 1.0;
+        let mut stage_title = None;
+        if let Some((left_out, apps, names_app)) = stage_cast.as_ref().filter(|_| !locked)
+            && let Some(open) = self.session.share_picker.as_mut()
+        {
+            profiling::scope!("share stage");
+            let tokens = glide_theme::Tokens::new(self.shell_palette.0, self.shell_palette.1);
+            let look = glide_share::render::Look {
+                painter: &painter,
+                tokens: &tokens,
+                icons: &mut self.launcher_icons,
+                theme: self.launcher_theme.revision(),
+                scale: integer_scale,
+            };
+            if let Some(scene) = glide_share::render::scene(&mut open.cache, &open.picker, look, output_rect.size) {
+                let dock = (!dock_suppressed).then(|| self.dock.for_viewers(open.dock.take(), apps));
+                open.dock = dock;
+                let layout = &self.layout;
+                let frame =
+                    |id| layout.window_state(id).map(|state| crate::state::logical_rect(state.frame_geometry()));
+                let mut stage = super::stage::Stage {
+                    renderer: gles_renderer,
+                    set: super::stage::Set {
+                        windows: &self.window_map,
+                        frame: &frame,
+                        left_out,
+                        hidden: open.picker.hidden(),
+                        screens: open.picker.screens(),
+                        walls: &walls,
+                    },
+                    shell: super::stage::Shell {
+                        topbar: &mut self.topbar,
+                        dock: open.dock.as_mut().map(|dock| (dock, dock_area)),
+                        icons: &mut self.dock.icons,
+                        painter: &painter,
+                        names_app: *names_app,
+                    },
+                    scale,
+                    output_scale: integer_scale,
+                };
+                let mut ordered: Vec<_> =
+                    stage.compose(scene.layers).into_iter().map(GlideRenderElements::Stage).collect();
+                stage_title = scene.title.map(|title| stage.compose(vec![title]));
+                let [r, g, b, a] = scene.glass.0;
+                open.glass.update(logical_size, [r * a, g * a, b * a, a]);
+                ordered.push(GlideRenderElements::LockBackdrop(SolidColorRenderElement::from_buffer(
+                    &open.glass,
+                    (0, 0),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                )));
+                if let Some(buffer) = surface.wallpaper_blur_buf.as_ref() {
+                    ordered.extend(backdrop_element(gles_renderer, buffer, scene.wall, output_mode, logical_size));
+                }
+                prepend(&mut elements, ordered);
+            }
+        }
+
+        let mut shared_bar = None;
         if !locked && (sliding || !topbar_hidden || (topbar_home && self.topbar.floats())) {
             profiling::scope!("topbar");
             let topbar = crate::topbar::render(
@@ -2145,6 +2225,12 @@ impl GlideState {
                 integer_scale,
                 (dock_backdrop.as_ref(), topbar_hidden && !sliding),
             );
+            let named = stage_title.is_none();
+            let (topbar, parts): (Vec<_>, Vec<_>) = topbar
+                .into_iter()
+                .zip(self.topbar.parts().to_vec())
+                .filter(|(_, part)| part.shown(named, true))
+                .unzip();
             let rise = if sliding { (f64::from(crate::topbar::HEIGHT) * slid * scale.y).round() as i32 } else { 0 };
             let offset = shell_offset + Point::<i32, smithay::utils::Physical>::from((0, -rise));
             let before = elements.len();
@@ -2152,8 +2238,9 @@ impl GlideState {
                 &mut elements,
                 topbar.into_iter().map(|element| GlideRenderElements::RelocatedMemory(relocate(element, offset))),
             );
-            public_shell.push((before, elements.len()));
+            shared_bar = Some((before, elements.len(), parts));
         }
+        prepend(&mut elements, stage_title.into_iter().flatten().map(GlideRenderElements::Stage));
 
         if let Some(switcher) = self.switcher.as_mut().filter(|_| !locked && primary) {
             profiling::scope!("switcher");
@@ -2223,23 +2310,6 @@ impl GlideState {
             }
         } else {
             surface.power_blur = None;
-        }
-
-        if let Some(open) = self.session.share_picker.as_mut().filter(|open| !locked && open.output == output) {
-            let tokens = glide_theme::Tokens::new(self.shell_palette.0, self.shell_palette.1);
-            let panel = glide_share::render::render(
-                &mut open.cache,
-                &open.picker,
-                gles_renderer,
-                &mut self.launcher_icons,
-                &painter,
-                &tokens,
-                self.launcher_theme.revision(),
-                output_rect,
-                scale,
-                integer_scale,
-            );
-            prepend(&mut elements, panel.into_iter().map(GlideRenderElements::Switcher));
         }
 
         if let Some(session) = self.session.shot.as_mut().filter(|session| session.shows_on(&output)) {
@@ -2714,21 +2784,42 @@ impl GlideState {
                 }
                 crate::screen_share::ShareTarget::Screen { hidden: Some(_), .. } if !locked => {
                     let stream_id = self.session.screen_shares[idx].id;
-                    let shown = shown_in_shares.as_ref().and_then(|all| all.get(&stream_id));
-                    let windows = window_elements_on(
-                        gles_renderer,
-                        &self.space,
-                        shown.map_or(&[][..], Vec::as_slice),
-                        output_geometry,
-                        scale,
-                    );
+                    let Some(shown) = shown_in_shares.as_ref().and_then(|all| all.get(&stream_id)) else {
+                        continue;
+                    };
+                    let windows =
+                        window_elements_on(gles_renderer, &self.space, &shown.windows, output_geometry, scale);
+                    let mut dock = Vec::new();
+                    if !dock_hidden_here {
+                        let stream = &mut self.session.screen_shares[idx];
+                        let copy = self.dock.for_viewers(stream.dock.take(), &shown.apps);
+                        let copy = stream.dock.insert(copy);
+                        let drawn = crate::dock::render(
+                            copy,
+                            gles_renderer,
+                            &painter,
+                            dock_area,
+                            scale,
+                            integer_scale,
+                            dock_hidden,
+                            dock_backdrop.as_ref(),
+                        );
+                        dock.extend(
+                            drawn
+                                .into_iter()
+                                .map(|part| GlideRenderElements::RelocatedMemory(relocate(part, shell_offset))),
+                        );
+                    }
                     let front = cursor_count + masks.len();
                     let above = above_backdrop + masks.len();
                     let mut frame: Vec<&GlideRenderElements> = Vec::new();
                     frame.extend(&elements[if cursor { 0 } else { cursor_count }..front]);
-                    for (from, to) in public_shell.iter().rev() {
-                        frame.extend(&elements[above - to..above - from]);
+                    if let Some((from, to, parts)) = &shared_bar {
+                        let bar = elements[above - to..above - from].iter().zip(parts);
+                        frame
+                            .extend(bar.filter(|(_, part)| part.shown(shown.names_app, false)).map(|(layer, _)| layer));
                     }
+                    frame.extend(&dock);
                     frame.extend(&windows);
                     frame.extend(&elements[wallpaper_at + masks.len()..]);
                     let clear = [0.0, 0.0, 0.0, 1.0];

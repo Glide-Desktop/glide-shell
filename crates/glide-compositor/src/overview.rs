@@ -30,7 +30,7 @@ impl<R: Renderer> std::fmt::Debug for OverviewRenderElement<R> {
     }
 }
 
-fn window_elements<R>(
+pub(crate) fn window_elements<R>(
     renderer: &mut R, window: &GlideWindow, draw: &WindowDraw, scale: Scale<f64>,
 ) -> impl Iterator<Item = OverviewRenderElement<R>>
 where

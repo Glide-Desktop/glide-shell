@@ -466,7 +466,7 @@ pub enum DockAction {
     OpenLauncher,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DockItem {
     pub name: String,
     pub command: String,
@@ -800,6 +800,30 @@ impl Dock {
             }
         }
         *self = fresh;
+    }
+
+    #[must_use]
+    pub fn for_viewers(&self, previous: Option<Self>, running: &[RunningApp]) -> Self {
+        let same = |copy: &Self| copy.pinned == self.pinned && copy.base_theme == self.base_theme;
+        if let Some(mut copy) = previous.filter(same) {
+            copy.set_running(running);
+            return copy;
+        }
+        let mut copy = Self::new(&DockConfig {
+            theme: self.base_theme.clone(),
+            autohide: self.autohide,
+            items: Vec::new(),
+            pins: Vec::new(),
+        });
+        copy.pinned.clone_from(&self.pinned);
+        copy.set_running(running);
+        for alpha in copy.run_alphas.values_mut() {
+            alpha.tween.jump(alpha.target());
+        }
+        for well in copy.focus_wells.values_mut() {
+            well.jump(well.target());
+        }
+        copy
     }
 
     pub fn begin_launch(&mut self, app_id: &str, name: &str, command: &str) -> bool {
@@ -2832,6 +2856,32 @@ mod tests {
 
     fn area() -> Rectangle<i32, Logical> {
         Rectangle::new(Point::from((0, 0)), Size::from((1920, 1080)))
+    }
+
+    #[test]
+    fn viewers_see_a_pinned_app_without_its_dot_and_no_trace_of_an_unpinned_one() {
+        let app = |id: &str| RunningApp { app_id: id.into(), name: id.into(), focused: id == "mail", windows: 2 };
+        let mut dock = Dock::new(&config(0));
+        dock.pin_app("vault", "Vault", "vault");
+        dock.pin_app("mail", "Mail", "mail");
+        let everything = [app("chat"), app("mail"), app("vault")];
+        dock.set_running(&everything);
+        dock.set_badge("vault", Badge { count: Some(3), ..Badge::default() });
+        dock.set_urgent("vault", true);
+
+        let ids = |dock: &Dock| dock.items().iter().map(|item| item.app_id.clone()).collect::<Vec<_>>();
+        let seen = dock.for_viewers(None, &[app("mail")]);
+        assert_eq!(ids(&seen)[..2], ["vault".to_string(), "mail".to_string()]);
+        assert!(!ids(&seen).iter().any(|id| id == "chat"), "an unpinned app is left out");
+        assert_eq!(seen.run[0], RunState::default(), "a pinned app looks closed");
+        assert!(seen.run_alpha("vault").abs() < f64::EPSILON && seen.badge_for("vault").is_empty());
+        assert!((seen.run_alpha("mail") - 1.0).abs() < f64::EPSILON, "a shown app keeps its dot from the first frame");
+
+        let kept = dock.for_viewers(Some(seen), &everything);
+        assert!(ids(&kept).iter().any(|id| id == "chat") && kept.run[0].running);
+        dock.unpin_app("vault");
+        assert!(!dock.for_viewers(Some(kept), &[]).is_app_pinned("vault"), "a changed set of pins is followed");
+        assert!(ids(&dock).iter().any(|id| id == "chat"), "the person's own dock is untouched");
     }
 
     mod keyboard {

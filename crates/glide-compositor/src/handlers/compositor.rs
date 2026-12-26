@@ -138,6 +138,7 @@ impl GlideState {
         let shown_elsewhere = self.overview.is_some()
             || self.session_lock.is_some()
             || self.dock.preview_index().is_some()
+            || self.session.share_picker.is_some()
             || !self.session.screen_shares.is_empty();
         let outputs =
             self.mapped_window(root).map(|window| self.space.outputs_for_element(&window)).unwrap_or_default();

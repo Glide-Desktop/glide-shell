@@ -165,7 +165,7 @@ impl GlideState {
         client.get_credentials(&self.display_handle).ok().map(|credentials| credentials.pid)
     }
 
-    fn cached_pid(&mut self, id: WindowId) -> Option<i32> {
+    pub(crate) fn cached_pid(&mut self, id: WindowId) -> Option<i32> {
         if let PidLookup::Known(pid) = self.dock_keys.pid(id) {
             return pid;
         }
@@ -222,8 +222,14 @@ impl GlideState {
         let window_map = &self.window_map;
         self.dock_keys.retain_windows(|id| window_map.contains_key(&id));
         self.resolve_anonymous_windows();
+        let apps = self.running_apps(&HashSet::new());
+        self.dock.set_running(&apps)
+    }
+
+    pub fn running_apps(&mut self, left_out: &HashSet<WindowId>) -> Vec<crate::dock::RunningApp> {
         let focused = self.layout.focused_window();
-        let mut ids: Vec<WindowId> = self.window_map.keys().copied().filter(|id| self.layout.is_mapped(*id)).collect();
+        let mapped = |id: &WindowId| self.layout.is_mapped(*id) && !left_out.contains(id);
+        let mut ids: Vec<WindowId> = self.window_map.keys().copied().filter(mapped).collect();
         ids.sort();
 
         let mut apps: Vec<crate::dock::RunningApp> = Vec::new();
@@ -244,7 +250,7 @@ impl GlideState {
         }
 
         apps.sort_by_key(|app| app.app_id.to_lowercase());
-        self.dock.set_running(&apps)
+        apps
     }
 
     #[must_use]

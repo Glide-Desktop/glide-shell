@@ -12,6 +12,7 @@ glide-shell = { path = "../glide-shell" }
 glide-theme.workspace = true
 glide-ui.workspace = true
 smithay = { workspace = true, features = ["wayland_frontend"] }
+tiny-skia = "0.12.0"
 
 [lints]
 workspace = true

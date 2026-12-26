@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 
 use glide_layout::WindowId;
-use glide_share::model::{Entry, Outcome, Picker, Request, Screen, Source};
+use glide_share::model::{App, Entry, Outcome, Picker, Request, Screen, Source};
 use glide_share::render::Cache;
 use smithay::input::keyboard::{Keysym, ModifiersState};
 use smithay::output::Output;
 use smithay::utils::{Logical, Point};
 
 use crate::raster::Rect;
-use crate::screen_share::{ShareTarget, ShareWaiter};
+use crate::screen_share::{Hidden, ShareTarget, ShareWaiter};
 use crate::shot::refuse;
 use crate::state::GlideState;
 use crate::window::GlideWindow;
@@ -18,7 +18,15 @@ pub struct SharePicker {
     pub output: Output,
     pub picker: Picker,
     pub cache: Cache,
+    pub dock: Option<crate::dock::Dock>,
+    pub glass: smithay::backend::renderer::element::solid::SolidColorBuffer,
     scroll: glide_shell::scroll::ScrollAccumulator,
+}
+
+pub struct Shown {
+    pub windows: Vec<GlideWindow>,
+    pub apps: Vec<crate::dock::RunningApp>,
+    pub names_app: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +59,15 @@ pub fn shortcut(modifiers: &ModifiersState, raw_syms: &[Keysym], modified_sym: K
     }
     let forward = matches(Keysym::Tab) || matches(Keysym::Down) || matches(Keysym::Right);
     forward.then_some(ShareKey::Step(1))
+}
+
+fn monitor_label(name: &str, model: &str) -> String {
+    let built_in = ["eDP", "LVDS", "DSI"].iter().any(|kind| name.starts_with(kind));
+    match model.trim() {
+        _ if built_in => crate::i18n::t(crate::i18n::Key::ShareBuiltIn).to_string(),
+        "" | "Unknown" => name.to_string(),
+        model => model.to_string(),
+    }
 }
 
 #[must_use]
@@ -91,21 +108,27 @@ impl GlideState {
             .outputs()
             .map(|output| {
                 let owner = self.output_ids.get(output).copied();
-                let desktops = self.layout.workspaces().filter(|desktop| desktop.output == owner);
-                let windows = desktops
-                    .enumerate()
-                    .flat_map(|(index, desktop)| {
-                        let label =
-                            crate::i18n::t(crate::i18n::Key::OverviewDesktop).replace("{}", &(index + 1).to_string());
-                        desktop.windows.iter().map(move |id| (*id, label.clone()))
+                let desktops: Vec<_> = self.layout.workspaces().filter(|desktop| desktop.output == owner).collect();
+                let area = self.space.output_geometry(output).unwrap_or_default();
+                let entry = |id: &WindowId| {
+                    let state = self.layout.window_state(*id).filter(|state| state.mapped)?;
+                    let frame = crate::state::logical_rect(state.frame_geometry());
+                    Some(Entry {
+                        id: id.as_u64(),
+                        title: self.window_map.get(id)?.display_name(),
+                        app: self.dock_key(*id),
+                        frame: Rect::new(frame.loc - area.loc, frame.size),
+                        minimized: state.minimized,
                     })
-                    .filter(|(id, _)| self.layout.is_mapped(*id))
-                    .filter_map(|(id, desktop)| {
-                        let title = self.window_map.get(&id)?.display_name();
-                        Some(Entry { id: id.as_u64(), title, app: self.dock_key(id), desktop })
-                    })
-                    .collect();
-                Screen { name: output.name(), windows }
+                };
+                Screen {
+                    name: output.name(),
+                    label: monitor_label(&output.name(), &output.physical_properties().model),
+                    size: area.size,
+                    scale: output.current_scale().fractional_scale(),
+                    active: desktops.iter().position(|desktop| self.layout.is_shown(desktop.id)).unwrap_or(0),
+                    desks: desktops.iter().map(|desktop| desktop.windows.iter().filter_map(entry).collect()).collect(),
+                }
             })
             .collect()
     }
@@ -135,12 +158,17 @@ impl GlideState {
         let screen = screens.iter().position(|screen| screen.name == output.name()).unwrap_or(0);
         let waiter = self.session.share_waiters.first();
         let app_id = waiter.and_then(|waiter| waiter.app_id.clone()).filter(|id| !id.is_empty());
-        let named = app_id.as_deref().and_then(|id| self.app_directory.index()?.get(id)).map(|app| app.name.clone());
+        let app = app_id.map(|id| {
+            let known = self.app_directory.index().and_then(|index| index.get(&id));
+            App { name: known.map_or_else(|| id.clone(), |app| app.name.clone()), id }
+        });
         let cursor = waiter.and_then(|waiter| waiter.cursor).unwrap_or(true);
         self.session.share_picker = Some(SharePicker {
             output,
-            picker: Picker::new(named.or(app_id), screens, screen, cursor),
+            picker: Picker::new(app, screens, screen, cursor),
             cache: Cache::default(),
+            dock: None,
+            glass: smithay::backend::renderer::element::solid::SolidColorBuffer::default(),
             scroll: glide_shell::scroll::ScrollAccumulator::default(),
         });
         self.queue_redraw();
@@ -277,40 +305,91 @@ impl GlideState {
         }
     }
 
-    fn share_target(&self, request: &Request) -> Option<ShareTarget> {
+    fn share_target(&mut self, request: &Request) -> Option<ShareTarget> {
         let output = self.space.outputs().find(|output| output.name() == request.screen)?.clone();
         let mut windows: Vec<GlideWindow> =
             request.windows.iter().filter_map(|id| self.window_map.get(&WindowId::from_u64(*id)).cloned()).collect();
         match request.source {
-            Source::Screen => Some(ShareTarget::Screen { output, hidden: (!windows.is_empty()).then_some(windows) }),
+            Source::Screen => {
+                let hidden = (!windows.is_empty()).then(|| self.hiding(windows, request));
+                Some(ShareTarget::Screen { output, hidden })
+            }
             Source::Window if windows.len() > 1 => Some(ShareTarget::MultiWindow { windows, output }),
             Source::Window => windows.pop().map(|window| ShareTarget::Window { window, output }),
         }
     }
 
+    fn hiding(&mut self, windows: Vec<GlideWindow>, request: &Request) -> Hidden {
+        let ids: Vec<WindowId> = windows.iter().filter_map(|window| self.window_to_id.get(window).copied()).collect();
+        let screens = self.session.share_picker.as_ref().map_or(&[][..], |open| open.picker.screens());
+        let seen = screens.iter().filter(|screen| screen.name == request.screen).flat_map(|screen| &screen.desks);
+        let allowed = seen
+            .flatten()
+            .filter(|entry| !request.windows.contains(&entry.id))
+            .map(|entry| WindowId::from_u64(entry.id))
+            .collect();
+        let apps = ids.iter().filter_map(|id| self.dock_key(*id)).collect();
+        let pids = ids.iter().filter_map(|id| self.cached_pid(*id));
+        let pids = pids.filter(|pid| !crate::force_quit::is_x11_bridge(*pid)).collect();
+        Hidden { windows, apps, pids, allowed }
+    }
+
+    fn left_out(&mut self, hidden: &Hidden) -> HashSet<WindowId> {
+        let chosen = hidden.windows.iter().filter_map(|window| self.window_to_id.get(window).copied());
+        let mut left_out: HashSet<WindowId> = chosen.collect();
+        let ids: Vec<WindowId> = self.window_map.keys().copied().collect();
+        for id in ids {
+            let pid = self.cached_pid(id);
+            if hidden.takes(id, self.dock_key(id).as_deref(), pid) {
+                left_out.insert(id);
+            }
+        }
+        self.with_their_dialogs(&left_out)
+    }
+
     #[must_use]
-    pub fn windows_shown_in_shares(&self, output: &Output) -> HashMap<u64, Vec<GlideWindow>> {
-        let hiding = self.session.screen_shares.iter().filter(|stream| stream.output() == output);
-        hiding
+    pub fn with_their_dialogs(&self, hidden: &HashSet<WindowId>) -> HashSet<WindowId> {
+        let parent = |id: &WindowId| self.layout.window_state(*id).and_then(|state| state.parent);
+        with_dialogs(hidden, &self.window_map.keys().map(|id| (*id, parent(id))).collect())
+    }
+
+    pub fn stage_cast(&mut self, output: &Output) -> Option<(HashSet<WindowId>, Vec<crate::dock::RunningApp>, bool)> {
+        let open = self.session.share_picker.as_ref().filter(|open| open.output == *output)?;
+        let hidden = open.picker.hidden().iter().map(|id| WindowId::from_u64(*id)).collect();
+        let start = open.picker.start();
+        let left_out = self.with_their_dialogs(&hidden);
+        let target = if let Outcome::Start(request) = start { self.share_target(&request) } else { None };
+        let unseen = match target {
+            Some(ShareTarget::Screen { hidden: Some(hidden), .. }) => self.left_out(&hidden),
+            _ => HashSet::new(),
+        };
+        let names_app = self.layout.focused_window().is_none_or(|id| !unseen.contains(&id));
+        let apps = self.running_apps(&unseen);
+        Some((left_out, apps, names_app))
+    }
+
+    pub fn shown_in_shares(&mut self, output: &Output) -> HashMap<u64, Shown> {
+        let hiding: Vec<(u64, Hidden)> = self
+            .session
+            .screen_shares
+            .iter()
+            .filter(|stream| stream.output() == output)
             .filter_map(|stream| {
                 let ShareTarget::Screen { hidden: Some(hidden), .. } = &stream.target else {
                     return None;
                 };
-                let hidden = hidden.iter().filter_map(|window| self.window_to_id.get(window).copied()).collect();
-                let parents = self
-                    .window_map
-                    .keys()
-                    .map(|id| (*id, self.layout.window_state(*id).and_then(|state| state.parent)))
-                    .collect();
-                let left_out = with_dialogs(&hidden, &parents);
-                let shown = self
-                    .space
-                    .elements()
-                    .rev()
-                    .filter(|window| self.window_to_id.get(*window).is_some_and(|id| !left_out.contains(id)));
-                Some((stream.id, shown.cloned().collect()))
+                Some((stream.id, hidden.clone()))
             })
-            .collect()
+            .collect();
+        let mut shown = HashMap::new();
+        for (stream, hidden) in hiding {
+            let left_out = self.left_out(&hidden);
+            let kept = |window: &&GlideWindow| self.window_to_id.get(*window).is_some_and(|id| !left_out.contains(id));
+            let windows = self.space.elements().rev().filter(kept).cloned().collect();
+            let names_app = self.layout.focused_window().is_none_or(|id| !left_out.contains(&id));
+            shown.insert(stream, Shown { windows, apps: self.running_apps(&left_out), names_app });
+        }
+        shown
     }
 }
 

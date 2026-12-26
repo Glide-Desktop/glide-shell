@@ -1259,6 +1259,7 @@ dependencies = [
  "glide-theme",
  "glide-ui",
  "smithay",
+ "tiny-skia",
 ]
 
 [[package]]

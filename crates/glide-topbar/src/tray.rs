@@ -642,6 +642,7 @@ pub(super) fn push_tray<R>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Part;
     use super::*;
 
     fn icon(key: &str, status: glide_tray::Status) -> TrayIcon {
@@ -762,6 +763,19 @@ mod tests {
         assert_eq!(one.len(), usize::try_from(ICON * ICON * 4).expect("positive"));
         assert_eq!(&one[..4], &[10, 20, 30, 255]);
         assert!(icon_pixels(&IconArt::default(), 1, Color([1.0; 4])).is_none());
+    }
+
+    #[test]
+    fn a_tray_icon_and_its_open_menu_belong_to_the_tray_and_not_to_the_app() {
+        let mut bar = Topbar::new(TopbarTheme::default());
+        bar.set_tray_enabled(true);
+        bar.upsert_tray_item(icon("a", glide_tray::Status::Active));
+        let id = bar.tray_id("a").expect("known");
+        let row = Slot::MenuRow(MenuPath::top(0));
+        assert_eq!((bar.part_of(Slot::Tray(id)), bar.part_of(row)), (Part::Tray, Part::App));
+        assert!(bar.open_tray_menu(id, vec![MenuItem::action("Quit", glide_appmenu::Activation::DbusMenu(4))]));
+        assert_eq!((bar.part_of(row), bar.part_of(Slot::MenuTitle(0))), (Part::Tray, Part::App));
+        assert!(!Part::Tray.shown(true, false) && Part::App.shown(true, false) && Part::Shell.shown(false, false));
     }
 
     #[test]

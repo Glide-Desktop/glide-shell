@@ -773,6 +773,24 @@ type QsCacheKey = ((u64, u64, String), QsFlags, QsMotion, Option<Slot>, QsShape)
 type LayerKey = (u8, i32, i32, u32, i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Shell,
+    App,
+    Tray,
+}
+
+impl Part {
+    #[must_use]
+    pub const fn shown(self, app: bool, tray: bool) -> bool {
+        match self {
+            Self::Shell => true,
+            Self::App => app,
+            Self::Tray => tray,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layer {
     Hover,
     Press,
@@ -926,6 +944,7 @@ pub struct Topbar {
     raster_rev: u64,
 
     menu_bar: Vec<glide_appmenu::MenuItem>,
+    parts: Vec<Part>,
     menu_open: MenuPath,
     menu_panels: Vec<crate::global_menu::Panel>,
     menu_titles: HashMap<(usize, bool, bool, bool, i32), MemoryRenderBuffer>,
@@ -2209,6 +2228,11 @@ impl Topbar {
         true
     }
 
+    #[must_use]
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
     pub fn set_app(&mut self, app_id: String, name: String) -> bool {
         if self.app_id == app_id && self.app_name == name {
             return false;
@@ -2872,6 +2896,7 @@ fn draw_layer(
 
 #[derive(Debug, Clone, Copy)]
 struct LayerJob {
+    part: Part,
     layer: Layer,
     rect: Rectangle<i32, Logical>,
     radius: f32,
@@ -2901,6 +2926,19 @@ impl Topbar {
         self.press_layers.get(&slot).map_or(0.0, |anim| anim.value().clamp(0.0, 1.0))
     }
 
+    fn menu_part(&self) -> Part {
+        if self.tray_menu_id().is_some() { Part::Tray } else { Part::App }
+    }
+
+    fn part_of(&self, slot: Slot) -> Part {
+        match slot {
+            Slot::Tray(_) => Part::Tray,
+            Slot::MenuRow(_) => self.menu_part(),
+            Slot::MenuTitle(_) => Part::App,
+            _ => Part::Shell,
+        }
+    }
+
     fn layer_jobs(&self) -> Vec<LayerJob> {
         let mut jobs = Vec::new();
         let pairs = [(Layer::Hover, &self.hover_layers), (Layer::Press, &self.press_layers)];
@@ -2918,7 +2956,8 @@ impl Topbar {
                     continue;
                 };
                 let split = slot.split_half();
-                jobs.push(LayerJob { layer, rect, radius, split, alpha, in_popup: !slot.in_strip() });
+                let part = self.part_of(*slot);
+                jobs.push(LayerJob { part, layer, rect, radius, split, alpha, in_popup: !slot.in_strip() });
             }
         }
         let focus = self.focus_anim.value().clamp(0.0, 1.0) as f32;
@@ -2926,6 +2965,7 @@ impl Topbar {
             && let Some(rect) = self.focus_ring_rect().or(self.focus_ring_last)
         {
             jobs.push(LayerJob {
+                part: self.focused.map_or(Part::Shell, |slot| self.part_of(slot)),
                 layer: Layer::Focus,
                 rect: focus_ring_bounds(rect),
                 radius: glide_theme::shape::R2 + FOCUS_RING_STROKE,
@@ -2952,10 +2992,12 @@ fn push_state_layers<R: ShellRenderer>(topbar: &mut Topbar, frame: &mut Frame<'_
             (true, None, _) => continue,
             (false, _, _) => Placed { popup: job.rect, element: job.rect, progress: 1.0, alpha: job.alpha },
         };
+        topbar.parts.resize(elements.len(), Part::Shell);
         let Some(buffer) = topbar.layer_buffer(job.layer, job.rect.size, (job.radius, job.split), output_scale) else {
             continue;
         };
         push_placed(renderer, buffer, placed, scale, elements);
+        topbar.parts.resize(elements.len(), job.part);
     }
 }
 
@@ -3529,6 +3571,7 @@ pub fn render<R>(
 where
     R: ShellRenderer,
 {
+    topbar.parts.clear();
     topbar.settle_motion();
     topbar.invalidate_stale_buffers();
     if !topbar.is_home(output) {
@@ -3537,6 +3580,7 @@ where
         }
         let mut frame = Frame { renderer, painter, icons, scale, output_scale, elements: Vec::new() };
         render_passive(topbar, &mut frame, output, backdrop);
+        topbar.parts.resize(frame.elements.len(), Part::Shell);
         return frame.elements;
     }
     topbar.layout_slots(painter, output);
@@ -3554,19 +3598,20 @@ where
             push_state_layers(topbar, &mut frame);
             island::push(topbar, &mut frame, output);
         }
+        topbar.parts.resize(frame.elements.len(), Part::Shell);
         return frame.elements;
     }
 
     push_state_layers(topbar, &mut frame);
     push_quick_settings(topbar, &mut frame);
     island::push(topbar, &mut frame, output);
-    push_global_menu(topbar, &mut frame);
-    push_app_chip(topbar, &mut frame, strip);
+    push_global_menu(topbar, &mut frame, strip);
     push_layout(topbar, &mut frame);
     push_caffeine(topbar, &mut frame);
     push_status(topbar, &mut frame);
     push_panel(topbar, &mut frame, strip, backdrop);
 
+    topbar.parts.resize(frame.elements.len(), Part::Shell);
     frame.elements
 }
 
@@ -3578,8 +3623,7 @@ fn render_passive<R: ShellRenderer>(
         topbar.layout_passive(frame.painter, output);
         let strip = topbar.rect(output);
         island::push_compact_only(topbar, frame, output);
-        push_global_menu(topbar, frame);
-        push_app_chip(topbar, frame, strip);
+        push_global_menu(topbar, frame, strip);
         push_layout(topbar, frame);
         push_caffeine(topbar, frame);
         push_status(topbar, frame);
@@ -3671,12 +3715,17 @@ fn draw_panel(
     Some(c.finish())
 }
 
-fn push_global_menu<R: ShellRenderer>(topbar: &mut Topbar, frame: &mut Frame<'_, R>) {
+fn push_global_menu<R: ShellRenderer>(topbar: &mut Topbar, frame: &mut Frame<'_, R>, strip: Rectangle<i32, Logical>) {
     push_lang_menu(topbar, frame);
+    topbar.parts.resize(frame.elements.len(), Part::Shell);
     push_app_menu(topbar, frame);
+    topbar.parts.resize(frame.elements.len(), topbar.menu_part());
     push_menu_titles(topbar, frame);
+    push_app_chip(topbar, frame, strip);
+    topbar.parts.resize(frame.elements.len(), Part::App);
     let (renderer, painter, _, scale, output_scale, elements) = frame.parts();
     tray::push_tray(topbar, renderer, painter, scale, output_scale, elements);
+    topbar.parts.resize(elements.len(), Part::Tray);
 }
 
 fn push_menu_titles<R: ShellRenderer>(topbar: &mut Topbar, frame: &mut Frame<'_, R>) {

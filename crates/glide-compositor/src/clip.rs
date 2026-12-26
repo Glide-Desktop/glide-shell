@@ -65,7 +65,7 @@ void main() {
     r = min(r, min(half_size.x, half_size.y));
 
     vec2 q = abs(d) - (half_size - vec2(r));
-    float dist = length(max(q, vec2(0.0))) - r;
+    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
 
     gl_FragColor = color * clamp(0.5 - dist, 0.0, 1.0);
 }
@@ -440,6 +440,18 @@ where
         cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), R::Error> {
         R::with_rounded_clip(frame, src, dst, &self.clip, |frame| self.inner.draw(frame, src, dst, damage, &[], cache))
+    }
+}
+
+impl RenderElement<GlesRenderer> for Clipped<crate::snapshot::SnapshotRenderElement> {
+    fn draw(
+        &self, frame: &mut GlesFrame<'_, '_>, src: Rectangle<f64, BufferCoord>, dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>], _opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
+    ) -> Result<(), GlesError> {
+        GlesRenderer::with_rounded_clip(frame, src, dst, &self.clip, |frame| {
+            RenderElement::<GlesRenderer>::draw(&self.inner, frame, src, dst, damage, &[], cache)
+        })
     }
 }
 
