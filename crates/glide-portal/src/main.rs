@@ -19,6 +19,10 @@ const PATH: &str = "/org/freedesktop/portal/desktop";
 const SUCCESS: u32 = 0;
 const CANCELLED: u32 = 1;
 const FAILED: u32 = 2;
+const PERSIST_NONE: u32 = 0;
+const PERSIST_WHILE_RUNNING: u32 = 1;
+const RESTORE_VENDOR: &str = "Glide";
+const RESTORE_VERSION: u32 = 1;
 const IDLE_EXIT: Duration = Duration::from_mins(5);
 const IDLE_CHECK: Duration = Duration::from_secs(20);
 const DRAIN: Duration = Duration::from_secs(1);
@@ -472,6 +476,8 @@ struct ScreenCastSession {
     pub types: u32,
     pub multiple: bool,
     pub cursor_mode: u32,
+    pub persist_mode: u32,
+    pub restore: Option<u64>,
     pub stream_id: Option<u64>,
 }
 
@@ -528,9 +534,31 @@ fn parse_select_sources_options(options: &HashMap<String, OwnedVariant>) -> (u32
     (types, multiple, cursor_mode)
 }
 
+fn parse_restore_options(options: &HashMap<String, OwnedVariant>) -> (u32, Option<u64>) {
+    let persist_mode = options.get("persist_mode").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+    let restore = options
+        .get("restore_data")
+        .and_then(|v| <(String, u32, OwnedVariant)>::try_from(v.try_clone().ok()?).ok())
+        .filter(|(vendor, version, _)| vendor == RESTORE_VENDOR && *version == RESTORE_VERSION)
+        .and_then(|(_, _, stream_id)| stream_id.downcast_ref::<u64>().ok());
+    (persist_mode, restore)
+}
+
+fn restore_results(persist_mode: u32, stream_id: u64) -> HashMap<String, OwnedVariant> {
+    let mut results = HashMap::new();
+    if persist_mode != PERSIST_NONE {
+        let data = (RESTORE_VENDOR, RESTORE_VERSION, zbus::Variant::from(stream_id));
+        if let Ok(data) = OwnedVariant::try_from(zbus::Variant::from(data)) {
+            results.insert("persist_mode".to_string(), OwnedVariant::from(PERSIST_WHILE_RUNNING));
+            results.insert("restore_data".to_string(), data);
+        }
+    }
+    results
+}
+
 type PortalStreams = Vec<(u32, HashMap<String, OwnedVariant>)>;
 
-fn format_screencast_streams(info: &glide_ipc::ShareStreamInfo) -> (PortalStreams, String) {
+fn format_screencast_streams(info: &glide_ipc::ShareStreamInfo) -> PortalStreams {
     let source_type_u32 = match info.source_kind {
         glide_ipc::ShareSourceKind::Screen | glide_ipc::ShareSourceKind::FilteredDesktop => 1u32,
         glide_ipc::ShareSourceKind::Window => 2u32,
@@ -545,8 +573,7 @@ fn format_screencast_streams(info: &glide_ipc::ShareStreamInfo) -> (PortalStream
     if let Ok(owned) = OwnedVariant::try_from(type_val) {
         props.insert("source_type".to_string(), owned);
     }
-    let restore_token = format!("glide-stream-{}", info.stream_id);
-    (vec![(info.node_id, props)], restore_token)
+    vec![(info.node_id, props)]
 }
 
 struct ScreenCast {
@@ -576,7 +603,7 @@ impl ScreenCast {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.insert(
                 session_key.clone(),
-                ScreenCastSession { app_id, types: 1 | 2 | 4, multiple: false, cursor_mode: 1, stream_id: None },
+                ScreenCastSession { app_id, types: 1 | 2 | 4, cursor_mode: 1, ..ScreenCastSession::default() },
             );
         }
         let session_obj = PortalSession { session_handle: session_key, sessions: self.sessions.clone() };
@@ -601,16 +628,17 @@ impl ScreenCast {
             return (FAILED, HashMap::new());
         }
         let (types, multiple, cursor_mode) = parse_select_sources_options(&options);
+        let (persist_mode, restore) = parse_restore_options(&options);
         let session_key = session_handle.as_str().to_string();
         if let Ok(mut sessions) = self.sessions.lock() {
-            if let Some(session) = sessions.get_mut(&session_key) {
-                session.types = types;
-                session.multiple = multiple;
-                session.cursor_mode = cursor_mode;
-            } else {
-                sessions
-                    .insert(session_key, ScreenCastSession { app_id, types, multiple, cursor_mode, stream_id: None });
-            }
+            let session = sessions
+                .entry(session_key)
+                .or_insert_with(|| ScreenCastSession { app_id, ..ScreenCastSession::default() });
+            session.types = types;
+            session.multiple = multiple;
+            session.cursor_mode = cursor_mode;
+            session.persist_mode = persist_mode;
+            session.restore = restore;
         }
         (SUCCESS, HashMap::new())
     }
@@ -626,10 +654,12 @@ impl ScreenCast {
             return (FAILED, HashMap::new());
         }
         let session_key = session_handle.as_str().to_string();
-        let (multiple, cursor_mode) = if let Ok(sessions) = self.sessions.lock() {
-            sessions.get(&session_key).map_or((false, 1), |s| (s.multiple, s.cursor_mode))
+        let (multiple, cursor_mode, persist_mode, restore) = if let Ok(sessions) = self.sessions.lock() {
+            sessions
+                .get(&session_key)
+                .map_or((false, 1, PERSIST_NONE, None), |s| (s.multiple, s.cursor_mode, s.persist_mode, s.restore))
         } else {
-            (false, 1)
+            (false, 1, PERSIST_NONE, None)
         };
 
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -648,8 +678,12 @@ impl ScreenCast {
         };
         let registered = matches!(server.at(handle.clone(), portal_request).await, Ok(None));
 
-        let req =
-            glide_ipc::Request::ScreenShareStart { app_id: Some(app_id), multiple, cursor: Some(cursor_mode != 1) };
+        let req = glide_ipc::Request::ScreenShareStart {
+            app_id: Some(app_id),
+            multiple,
+            cursor: Some(cursor_mode != 1),
+            restore,
+        };
         let response =
             blocking("glide-portal-screen-share", move || glide_ipc::client::exchange(&req, PICK_TIMEOUT)).await;
 
@@ -671,15 +705,10 @@ impl ScreenCast {
             session.stream_id = Some(info.stream_id);
         }
 
-        let (streams, restore_token) = format_screencast_streams(&info);
-        let mut results = HashMap::new();
-        let streams_val = zbus::Variant::from(streams);
+        let mut results = restore_results(persist_mode, info.stream_id);
+        let streams_val = zbus::Variant::from(format_screencast_streams(&info));
         if let Ok(owned) = OwnedVariant::try_from(streams_val) {
             results.insert("streams".to_string(), owned);
-        }
-        let restore_token_val = zbus::Variant::from(restore_token);
-        if let Ok(owned) = OwnedVariant::try_from(restore_token_val) {
-            results.insert("restore_token".to_string(), owned);
         }
 
         (SUCCESS, results)
@@ -695,7 +724,7 @@ impl ScreenCast {
         1 | 2
     }
 
-    #[zbus(property)]
+    #[zbus(property, name = "version")]
     fn version(&self) -> u32 {
         4
     }
@@ -982,6 +1011,26 @@ mod tests {
     }
 
     #[test]
+    fn a_share_is_restored_from_what_the_portal_handed_out_and_from_nothing_else() {
+        let options = |mut results: HashMap<String, OwnedVariant>| {
+            results.insert("persist_mode".into(), OwnedVariant::from(2u32));
+            results
+        };
+        let handed_out = restore_results(2, 42);
+        assert_eq!(handed_out["restore_data"].value_signature().to_string(), "(suv)");
+        assert_eq!(u32::try_from(&handed_out["persist_mode"]).unwrap(), PERSIST_WHILE_RUNNING);
+        assert_eq!(parse_restore_options(&options(handed_out)), (2, Some(42)));
+
+        assert!(restore_results(PERSIST_NONE, 42).is_empty());
+        assert_eq!(parse_restore_options(&HashMap::new()), (PERSIST_NONE, None));
+        for foreign in [("GNOME", RESTORE_VERSION), (RESTORE_VENDOR, RESTORE_VERSION + 1)] {
+            let data = zbus::Variant::from((foreign.0, foreign.1, zbus::Variant::from(42u64)));
+            let data = HashMap::from([("restore_data".to_string(), OwnedVariant::try_from(data).unwrap())]);
+            assert_eq!(parse_restore_options(&options(data)), (2, None));
+        }
+    }
+
+    #[test]
     fn screencast_response_construction() {
         let info = glide_ipc::ShareStreamInfo {
             stream_id: 123,
@@ -992,8 +1041,7 @@ mod tests {
             window_count: 1,
             app_id: Some("org.example.App".into()),
         };
-        let (streams, token) = format_screencast_streams(&info);
-        assert_eq!(token, "glide-stream-123");
+        let streams = format_screencast_streams(&info);
         assert_eq!(streams.len(), 1);
         let (node_id, props) = &streams[0];
         assert_eq!(*node_id, 456);
@@ -1013,7 +1061,7 @@ mod tests {
             window_count: 0,
             app_id: None,
         };
-        let (screen_streams, _) = format_screencast_streams(&screen_info);
+        let screen_streams = format_screencast_streams(&screen_info);
         let screen_source_type: u32 = screen_streams[0].1["source_type"].try_clone().unwrap().try_into().unwrap();
         assert_eq!(screen_source_type, 1);
 
@@ -1026,7 +1074,7 @@ mod tests {
             window_count: 3,
             app_id: None,
         };
-        let (multi_streams, _) = format_screencast_streams(&multi_info);
+        let multi_streams = format_screencast_streams(&multi_info);
         let multi_source_type: u32 = multi_streams[0].1["source_type"].try_clone().unwrap().try_into().unwrap();
         assert_eq!(multi_source_type, 4);
     }
@@ -1075,10 +1123,25 @@ mod tests {
             assert_eq!(sess.app_id, "org.example.screen");
         }
 
+        let version = client
+            .call_method(
+                Some(BUS_NAME),
+                PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.impl.portal.ScreenCast", "version"),
+            )
+            .expect("the frontend reads the version by its lower-case name");
+        let version: OwnedVariant = version.body().deserialize().expect("version body");
+        assert_eq!(u32::try_from(&version).unwrap(), 4);
+
         let mut select_opts = HashMap::new();
         select_opts.insert("multiple", zbus::Variant::from(true));
         select_opts.insert("cursor_mode", zbus::Variant::from(2u32));
         select_opts.insert("types", zbus::Variant::from(2u32));
+        select_opts.insert("persist_mode", zbus::Variant::from(1u32));
+        let handed_out = restore_results(1, 42).remove("restore_data").unwrap();
+        select_opts.insert("restore_data", zbus::Variant::from(handed_out));
 
         let sel_handle = zbus::ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_3/sc_select").unwrap();
         let select_reply = client
@@ -1099,6 +1162,7 @@ mod tests {
             assert!(sess.multiple);
             assert_eq!(sess.cursor_mode, 2);
             assert_eq!(sess.types, 2);
+            assert_eq!((sess.persist_mode, sess.restore), (1, Some(42)));
         }
     }
 }

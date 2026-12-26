@@ -9,7 +9,7 @@ use smithay::output::Output;
 use smithay::utils::{Logical, Point};
 
 use crate::raster::Rect;
-use crate::screen_share::{Hidden, ShareTarget, ShareWaiter};
+use crate::screen_share::{Grant, Hidden, ShareTarget, ShareWaiter};
 use crate::shot::refuse;
 use crate::state::GlideState;
 use crate::window::GlideWindow;
@@ -174,13 +174,25 @@ impl GlideState {
         self.queue_redraw();
     }
 
-    pub fn request_screen_share(&mut self, waiter: UnixStream, app_id: Option<String>, cursor: Option<bool>) {
+    pub fn request_screen_share(
+        &mut self, waiter: UnixStream, app_id: Option<String>, cursor: Option<bool>, restore: Option<u64>,
+    ) {
         if self.share_picker_active() {
             refuse(&waiter, "another application is already asking to share the screen");
             return;
         }
+        let granted = restore.and_then(|id| self.share_grant(id, app_id.as_deref()));
         self.session.share_waiters.push(ShareWaiter { stream: waiter, app_id, cursor });
-        self.open_share_picker();
+        match granted {
+            Some(grant) => self.start_screen_share(grant.target, grant.cursor),
+            None => self.open_share_picker(),
+        }
+    }
+
+    fn share_grant(&self, id: u64, app_id: Option<&str>) -> Option<Grant> {
+        let grant = self.session.share_grants.iter().find(|grant| grant.is_for(id, app_id))?;
+        let on_screen = self.space.outputs().any(|output| output == grant.target.output());
+        (on_screen && !self.screen_locked() && self.greeter.is_none()).then(|| grant.clone())
     }
 
     fn refuse_share_waiters(&mut self, reason: &str) {

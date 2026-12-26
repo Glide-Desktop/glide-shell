@@ -427,6 +427,7 @@ pub struct SessionServices {
     pub screen_shares: Vec<crate::screen_share::Stream>,
     pub share_report: Option<crate::screen_share::Report>,
     pub next_share_id: u64,
+    pub share_grants: Vec<crate::screen_share::Grant>,
     pub share_waiters: Vec<crate::screen_share::ShareWaiter>,
     pub share_picker: Option<crate::share_ui::SharePicker>,
     pub shot_preview: Option<crate::shot::FloatingPreview>,
@@ -2316,6 +2317,7 @@ impl GlideState {
                 self.stop_recording();
             }
             TopbarAction::StopSharing => {
+                self.session.share_grants.clear();
                 self.stop_all_screen_shares();
                 if self.session.cast.label().is_some() {
                     self.toggle_screen_mirroring();
@@ -4950,6 +4952,9 @@ impl GlideState {
         self.session.next_share_id = stream_id + 1;
         let app_id = self.session.share_waiters.first().and_then(|w| w.app_id.clone());
         let options = crate::screen_share::ShareOptions { app_id: app_id.clone(), cursor, framerate: 60 };
+        let grant =
+            crate::screen_share::Grant { id: stream_id, app_id: app_id.clone(), target: target.clone(), cursor };
+        crate::screen_share::remember(&mut self.session.share_grants, grant);
         let now = glide_ui::clock::now();
         let target_output = target.output().clone();
         let mut stream = crate::screen_share::Stream::new(stream_id, 0, target, options, now);
@@ -5066,6 +5071,7 @@ impl GlideState {
     }
 
     pub fn prune_window_from_shares(&mut self, window: &GlideWindow) {
+        self.session.share_grants.retain_mut(|grant| grant.target.on_window_closed(window));
         let mut stopped = Vec::new();
         self.session.screen_shares.retain_mut(|stream| {
             if stream.on_window_closed(window) {

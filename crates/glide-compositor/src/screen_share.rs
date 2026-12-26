@@ -40,6 +40,49 @@ impl<W> ShareTarget<W> {
             Self::Screen { output, .. } | Self::Window { output, .. } | Self::MultiWindow { output, .. } => output,
         }
     }
+
+    pub fn on_window_closed(&mut self, window: &W) -> bool
+    where
+        W: PartialEq,
+    {
+        match self {
+            Self::Window { window: target_window, .. } => target_window != window,
+            Self::MultiWindow { windows, .. } => {
+                windows.retain(|w| w != window);
+                !windows.is_empty()
+            }
+            Self::Screen { hidden, .. } => {
+                if let Some(hidden) = hidden {
+                    hidden.windows.retain(|w| w != window);
+                }
+                true
+            }
+        }
+    }
+}
+
+const REMEMBERED_GRANTS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct Grant<W = GlideWindow> {
+    pub id: u64,
+    pub app_id: Option<String>,
+    pub target: ShareTarget<W>,
+    pub cursor: bool,
+}
+
+impl<W> Grant<W> {
+    #[must_use]
+    pub fn is_for(&self, id: u64, app_id: Option<&str>) -> bool {
+        self.id == id && self.app_id.as_deref() == app_id
+    }
+}
+
+pub fn remember<W>(grants: &mut Vec<Grant<W>>, grant: Grant<W>) {
+    if grants.len() >= REMEMBERED_GRANTS {
+        grants.remove(0);
+    }
+    grants.push(grant);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,19 +288,7 @@ impl<W> Stream<W> {
     where
         W: PartialEq,
     {
-        match &mut self.target {
-            ShareTarget::Window { window: target_window, .. } => target_window != window,
-            ShareTarget::MultiWindow { windows, .. } => {
-                windows.retain(|w| w != window);
-                !windows.is_empty()
-            }
-            ShareTarget::Screen { hidden, .. } => {
-                if let Some(hidden) = hidden {
-                    hidden.windows.retain(|w| w != window);
-                }
-                true
-            }
-        }
+        self.target.on_window_closed(window)
     }
 }
 
@@ -455,5 +486,27 @@ mod tests {
         let screen_target = ShareTarget::Screen { output, hidden: None };
         let mut screen_stream = Stream::new(4, 4, screen_target, options, now);
         assert!(screen_stream.on_window_closed(&10));
+    }
+
+    #[test]
+    fn a_grant_is_for_one_share_of_one_app_and_the_oldest_ones_are_forgotten() {
+        let output = make_output("DP-1");
+        let grant = |id| Grant {
+            id,
+            app_id: Some("google-chrome".into()),
+            target: ShareTarget::Window { window: 100u32, output: output.clone() },
+            cursor: true,
+        };
+        assert!(grant(3).is_for(3, Some("google-chrome")));
+        assert!(!grant(3).is_for(4, Some("google-chrome")));
+        assert!(!grant(3).is_for(3, Some("com.obsproject.Studio")));
+        assert!(!grant(3).is_for(3, None));
+
+        let mut grants = Vec::new();
+        for id in 1..=20 {
+            remember(&mut grants, grant(id));
+        }
+        let kept: Vec<u64> = grants.iter().map(|grant| grant.id).collect();
+        assert_eq!(kept, (5..=20).collect::<Vec<u64>>());
     }
 }

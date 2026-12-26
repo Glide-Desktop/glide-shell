@@ -27,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 rust-version = "1.96"
 license = "GPL-3.0-or-later"
@@ -44,17 +44,17 @@ debug = "line-tables-only"
 debug = false
 
 [workspace.dependencies]
-glide-app = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-appmenu = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-bus = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-config = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-desktop = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-geom = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-ipc = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-netbird = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
-glide-ui = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
+glide-app = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-appmenu = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-bus = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-config = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-desktop = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-geom = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-ipc = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-netbird = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
+glide-ui = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.4" }
 smithay = { git = "https://github.com/Smithay/smithay", rev = "907cdaa774f9d7d62a2767a4de98bd4c6780df12", default-features = false }
 smithay-drm-extras = { git = "https://github.com/Smithay/smithay", rev = "907cdaa774f9d7d62a2767a4de98bd4c6780df12", default-features = false }
 tracing = "0.1.37"

@@ -306,7 +306,9 @@ fn parse_args(args: &[String]) -> anyhow::Result<Request> {
             _ => anyhow::bail!("Usage: glidectl record [start|stop|status]"),
         },
         "share" => match args.get(1).map(String::as_str) {
-            Some("start") | None => Ok(Request::ScreenShareStart { app_id: None, multiple: true, cursor: None }),
+            Some("start") | None => {
+                Ok(Request::ScreenShareStart { app_id: None, multiple: true, cursor: None, restore: None })
+            }
             Some("stop") => {
                 let stream_id = match args.get(2) {
                     Some(id) => Some(id.parse()?),
@@ -700,11 +702,9 @@ mod tests {
     #[test]
     fn usage_lists_share_and_parses_share_subcommands() {
         assert!(USAGE.contains("\n    share [start|stop [ID]|status] "));
-        assert_eq!(parse(&["share"]), Request::ScreenShareStart { app_id: None, multiple: true, cursor: None });
-        assert_eq!(
-            parse(&["share", "start"]),
-            Request::ScreenShareStart { app_id: None, multiple: true, cursor: None }
-        );
+        let start = Request::ScreenShareStart { app_id: None, multiple: true, cursor: None, restore: None };
+        assert_eq!(parse(&["share"]), start);
+        assert_eq!(parse(&["share", "start"]), start);
         assert_eq!(parse(&["share", "stop"]), Request::ScreenShareStop { stream_id: None });
         assert_eq!(parse(&["share", "stop", "42"]), Request::ScreenShareStop { stream_id: Some(42) });
         assert_eq!(parse(&["share", "status"]), Request::ScreenShareStatus);

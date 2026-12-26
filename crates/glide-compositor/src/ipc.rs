@@ -324,9 +324,10 @@ fn respond(stream: &UnixStream, state: &mut GlideState, line: &[u8]) {
         }
         return;
     }
-    if let Ok(Request::ScreenShareStart { app_id, cursor, .. }) = &request {
+    if let Ok(Request::ScreenShareStart { app_id, cursor, restore, .. }) = &request {
+        let restore = restore.filter(|_| may_capture_silently(stream, state));
         match stream.try_clone() {
-            Ok(waiter) => state.request_screen_share(waiter, app_id.clone(), *cursor),
+            Ok(waiter) => state.request_screen_share(waiter, app_id.clone(), *cursor, restore),
             Err(err) => reply(stream, &Response::Error { message: err.to_string() }),
         }
         return;
