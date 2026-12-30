@@ -14,12 +14,20 @@ use crate::{
 use super::{
     BUTTON_HIT_WIDTH, DOUBLE_CLICK_MS, DOUBLE_CLICK_SLOP, IDLE_BUTTON_OPACITY, MENU_CONTAINER_PADDING,
     MENU_CONTAINER_RADIUS, MENU_CORNER_RADIUS, MENU_PADDING, MENU_ROW_HEIGHT, MENU_WIDTH, RESIZE_BORDER,
-    menu::MenuItem, menu_open_anim, render::redraw_button, state_layer_anim,
+    SUBMENU_OVERLAP, SUBMENU_SPLIT, SUBMENU_WIDTH,
+    menu::{GroupMenu, MenuItem},
+    menu_open_anim,
+    render::redraw_button,
+    state_layer_anim,
 };
+use crate::overview::Cluster;
 
 use glide_theme::motion::{ease_io, ease_out};
 
 const ROW_ALPHA_STEPS: f64 = 15.0;
+const ARROW: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M9.5 6l6 6-6 6'/></svg>";
+const ARROW_SIDE: i32 = 14;
+const TICK_SIDE: i32 = 15;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Fade(glide_ui::Tween);
@@ -64,6 +72,8 @@ pub struct HeaderBar {
     pub(crate) menu_x: i32,
     pub(crate) menu_width: i32,
     pub(crate) menu_opener: Option<u32>,
+    pub(crate) menu_groups: Option<GroupMenu>,
+    pub(crate) submenu_t: Fade,
     pub(crate) pressed: Option<HitZone>,
     pub(crate) press_zone: Option<HitZone>,
     pub(crate) press_t: Fade,
@@ -83,7 +93,8 @@ pub struct HeaderBar {
 }
 
 type ButtonKey = (i32, [u32; 4], [u32; 4], bool, bool);
-type MenuKey = (i32, i32, Vec<u8>, bool, u32, u64);
+type MenuRasterKey = (i32, i32, Vec<u8>, bool, u32, u64);
+type SubmenuRasterKey = (i32, i32, Vec<u8>, GroupMenu, u32, u64);
 
 #[derive(Debug, Default)]
 pub(crate) struct HeaderBuffers {
@@ -93,9 +104,11 @@ pub(crate) struct HeaderBuffers {
     pub(crate) maximize: Option<MemoryRenderBuffer>,
     pub(crate) close: Option<MemoryRenderBuffer>,
     pub(crate) menu: Option<MemoryRenderBuffer>,
+    pub(crate) submenu: Option<MemoryRenderBuffer>,
     pub(super) titlebar_key: Option<(i32, i32, [u32; 4], u32)>,
     button_keys: [Option<ButtonKey>; 2],
-    menu_key: Option<MenuKey>,
+    menu_key: Option<MenuRasterKey>,
+    submenu_key: Option<SubmenuRasterKey>,
 }
 
 fn bits(colour: Color) -> [u32; 4] {
@@ -132,8 +145,100 @@ pub(crate) enum DecorationAction {
     ToggleMaximize,
     Close,
     Run(MenuItem),
+    Regroup(Cluster),
     StartMove,
     StartResize(ResizeEdge),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    Up,
+    Down,
+    Into,
+    Back,
+    Pick,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Tail<'a> {
+    None,
+    Accel(&'a str),
+    Arrow,
+    Tick,
+}
+
+fn paint_menu_panel(
+    slot: &mut Option<MemoryRenderBuffer>, (w, h): (i32, i32), scale: i32, theme: &DecorationTheme,
+    rows: impl FnOnce(&mut Canvas<&mut [u8]>),
+) {
+    let (pw, ph) = (w * scale, h * scale);
+    let buf =
+        slot.get_or_insert_with(|| MemoryRenderBuffer::new(Fourcc::Argb8888, (pw, ph), scale, Transform::Normal, None));
+    let mut ctx = buf.render();
+    ctx.resize((pw, ph));
+    let _ = ctx.draw(|pixels| {
+        let mut c = Canvas::over(pixels, w, h, scale);
+        c.panel(theme.menu_background, MENU_CONTAINER_RADIUS);
+        let s = scale as f32;
+        crate::paint::draw_inset_border(c.buf, pw, ph, s, MENU_CONTAINER_RADIUS * s, theme.menu_border);
+        rows(&mut c);
+        Ok::<_, ()>(vec![Rectangle::from_size((pw, ph).into())])
+    });
+}
+
+fn paint_menu_row(
+    c: &mut Canvas<&mut [u8]>, painter: &Painter, theme: &DecorationTheme, (top, alpha): (i32, u8),
+    (label, danger): (&str, bool), tail: Tail,
+) {
+    let (row_left, row_w) = (MENU_CONTAINER_PADDING, c.w - MENU_CONTAINER_PADDING * 2);
+    if alpha > 0 {
+        let row_t = (f64::from(alpha) / ROW_ALPHA_STEPS) as f32;
+        let hover = theme.menu_item_hover.with_alpha(theme.menu_item_hover.0[3] * row_t);
+        c.fill(rect(row_left, top, row_w, MENU_ROW_HEIGHT), hover, MENU_CORNER_RADIUS);
+    }
+    let bottom = top + MENU_ROW_HEIGHT;
+    let tail_w = match tail {
+        Tail::None => 0,
+        Tail::Accel(accel) => {
+            painter.text_width_styled(accel, &glide_theme::TextStyle::CAP).ceil() as i32 + MENU_PADDING
+        }
+        Tail::Arrow => ARROW_SIDE + MENU_PADDING,
+        Tail::Tick => TICK_SIDE + MENU_PADDING,
+    };
+    let left = row_left + MENU_PADDING;
+    let right = row_left + row_w - MENU_PADDING;
+    let label_right = (right - tail_w).max(left);
+    let color = if danger { theme.menu_text_danger } else { theme.menu_text };
+    let band = (left, label_right, top, bottom);
+    c.text(painter, band, TextAlign::Left, label, color, &glide_theme::TextStyle::MENU_ITEM);
+    let centred = |side: i32| (right - side, top + (MENU_ROW_HEIGHT - side) / 2);
+    match tail {
+        Tail::None => {}
+        Tail::Accel(accel) => {
+            let band = ((right - tail_w + MENU_PADDING).max(label_right), right, top, bottom);
+            c.text(painter, band, TextAlign::Left, accel, theme.menu_accel_text, &glide_theme::TextStyle::CAP);
+        }
+        Tail::Arrow => {
+            let pixels = glide_paint::render_svg_tinted(ARROW.as_bytes(), ARROW_SIDE * c.scale, theme.menu_accel_text);
+            if let Some(pixels) = pixels {
+                c.blit_square(&pixels, ARROW_SIDE, centred(ARROW_SIDE));
+            }
+        }
+        Tail::Tick => {
+            let (x, y) = centred(TICK_SIDE);
+            c.glyph(rect(x, y, TICK_SIDE, TICK_SIDE), |buf, w, h, scale| {
+                glide_paint::draw_tick_glyph_over(
+                    buf,
+                    w,
+                    h,
+                    TICK_SIDE as f32,
+                    1.75,
+                    scale,
+                    theme.maximize_button_hover,
+                );
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,9 +418,61 @@ impl HeaderBar {
         }
     }
 
-    #[allow(clippy::unused_self)]
+    fn menu_rows(&self) -> &'static [MenuItem] {
+        if self.menu_groups.is_some() { MenuItem::WITH_GROUP } else { MenuItem::ALL }
+    }
+
+    fn group_row(&self) -> Option<usize> {
+        self.menu_rows().iter().position(|item| *item == MenuItem::Group)
+    }
+
+    fn submenu_picks(&self) -> Vec<Cluster> {
+        self.menu_groups.as_ref().map(GroupMenu::picks).unwrap_or_default()
+    }
+
+    fn submenu_row_top(&self, row: usize) -> i32 {
+        let groups = self.menu_groups.as_ref().map_or(0, |menu| menu.groups.len());
+        let split = if groups > 0 && row >= groups { SUBMENU_SPLIT } else { 0 };
+        MENU_CONTAINER_PADDING + i32::try_from(row).unwrap_or(0) * MENU_ROW_HEIGHT + split
+    }
+
+    pub(crate) fn is_submenu_open(&self) -> bool {
+        self.menu.is_open() && self.submenu_t.target() > 0.0
+    }
+
+    fn is_submenu_visible(&self) -> bool {
+        self.submenu_t.target() > 0.0 || self.submenu_t.is_animating(menu_open_anim())
+    }
+
+    pub(crate) fn submenu_open_progress(&self) -> f64 {
+        self.submenu_t.value(menu_open_anim(), ease_out)
+    }
+
+    fn set_submenu(&mut self, open: bool) {
+        self.submenu_t.retarget(if open { 1.0 } else { 0.0 }, menu_open_anim(), ease_out);
+    }
+
+    pub(crate) fn submenu_rect(&self) -> glide_geom::Rectangle {
+        let menu = self.menu_panel_rect();
+        let width = SUBMENU_WIDTH.min(self.width).max(1);
+        let height = self.submenu_row_top(self.submenu_picks().len()) + MENU_CONTAINER_PADDING;
+        let right = menu.loc.x + menu.size.width - SUBMENU_OVERLAP;
+        let left = menu.loc.x + SUBMENU_OVERLAP - width;
+        let x = if right + width <= self.width {
+            right
+        } else if left >= 0 {
+            left
+        } else {
+            self.width - width
+        };
+        let row = i32::try_from(self.group_row().unwrap_or(0)).unwrap_or(0);
+        let bottom = self.height + self.content_height;
+        let y = (menu.loc.y + row * MENU_ROW_HEIGHT).min(bottom - height).max(self.height);
+        glide_geom::Rectangle::from_loc_and_size(x, y, width, height)
+    }
+
     fn menu_container_height(&self) -> i32 {
-        let row_count = i32::try_from(MenuItem::ALL.len()).unwrap_or(0);
+        let row_count = i32::try_from(self.menu_rows().len()).unwrap_or(0);
         MENU_CONTAINER_PADDING * 2 + MENU_ROW_HEIGHT * row_count
     }
 
@@ -351,12 +508,14 @@ impl HeaderBar {
     }
 
     fn in_menu_panel(&self, rel: Point<f64, Logical>) -> bool {
-        let panel = self.menu_panel_rect();
-        let (left, top) = (f64::from(panel.loc.x), f64::from(panel.loc.y));
-        rel.x >= left
-            && rel.x < left + f64::from(panel.size.width)
-            && rel.y >= top
-            && rel.y < top + f64::from(panel.size.height)
+        let inside = |panel: glide_geom::Rectangle| {
+            let (left, top) = (f64::from(panel.loc.x), f64::from(panel.loc.y));
+            rel.x >= left
+                && rel.x < left + f64::from(panel.size.width)
+                && rel.y >= top
+                && rel.y < top + f64::from(panel.size.height)
+        };
+        inside(self.menu_panel_rect()) || (self.is_submenu_open() && inside(self.submenu_rect()))
     }
 
     pub(crate) fn resize_edges_at(&self, rel: Point<f64, Logical>) -> Option<ResizeEdge> {
@@ -386,6 +545,21 @@ impl HeaderBar {
         if !self.menu.is_open() {
             return None;
         }
+        let rows = self.menu_rows().len();
+        if self.is_submenu_open() {
+            let panel = self.submenu_rect();
+            let (x, y) = (loc.x - f64::from(panel.loc.x), loc.y - f64::from(panel.loc.y));
+            if (0.0..f64::from(panel.size.width)).contains(&x) && (0.0..f64::from(panel.size.height)).contains(&y) {
+                let (left, right) = (MENU_CONTAINER_PADDING, panel.size.width - MENU_CONTAINER_PADDING);
+                let across = (f64::from(left)..f64::from(right)).contains(&x);
+                return (0..self.submenu_picks().len())
+                    .find(|row| {
+                        let top = f64::from(self.submenu_row_top(*row));
+                        across && (top..top + f64::from(MENU_ROW_HEIGHT)).contains(&y)
+                    })
+                    .map(|row| rows + row);
+            }
+        }
         let panel = self.menu_panel_rect();
         let x = loc.x - f64::from(panel.loc.x + MENU_CONTAINER_PADDING);
         let y = loc.y - f64::from(panel.loc.y + MENU_CONTAINER_PADDING);
@@ -394,19 +568,57 @@ impl HeaderBar {
             return None;
         }
         let row = (y / f64::from(MENU_ROW_HEIGHT)) as usize;
-        (row < MenuItem::ALL.len()).then_some(row)
+        (row < rows).then_some(row)
+    }
+
+    fn menu_action(&self, row: usize) -> Option<DecorationAction> {
+        let rows = self.menu_rows();
+        rows.get(row)
+            .map(|item| DecorationAction::Run(*item))
+            .or_else(|| self.submenu_picks().get(row - rows.len()).map(|pick| DecorationAction::Regroup(*pick)))
+    }
+
+    pub(crate) fn on_menu_key(&mut self, key: MenuKey) -> Option<DecorationAction> {
+        if !self.menu.is_open() {
+            return None;
+        }
+        let rows = self.menu_rows().len();
+        let hover = self.menu_hover;
+        let on_group = hover.is_some() && hover == self.group_row();
+        let inside = hover.is_some_and(|row| row >= rows);
+        let (first, count) = if inside { (rows, self.submenu_picks().len()) } else { (0, rows) };
+        match key {
+            MenuKey::Up | MenuKey::Down => {
+                let step = if key == MenuKey::Down { 1 } else { count - 1 };
+                let start = if key == MenuKey::Down { 0 } else { count - 1 };
+                self.set_menu_hover(Some(hover.map_or(start, |row| first + (row - first + step) % count)));
+            }
+            MenuKey::Into | MenuKey::Pick if on_group => self.set_menu_hover(Some(rows)),
+            MenuKey::Back if inside => self.set_menu_hover(self.group_row()),
+            MenuKey::Into | MenuKey::Back => {}
+            MenuKey::Pick => {
+                let action = hover.and_then(|row| self.menu_action(row))?;
+                self.dismiss_menu();
+                return Some(action);
+            }
+        }
+        None
     }
 
     fn set_menu_hover(&mut self, hover: Option<usize>) {
         self.menu_hover = hover;
+        if let Some(row) = hover.filter(|row| *row < self.menu_rows().len()) {
+            self.set_submenu(self.menu.is_open() && self.group_row() == Some(row));
+        }
         let duration = state_layer_anim();
         if let Some(row) = hover
             && !self.menu_row_fade.iter().any(|(i, _)| *i == row)
         {
             self.menu_row_fade.push((row, Fade::default()));
         }
+        let held = self.group_row().filter(|_| self.is_submenu_open());
         for (row, fade) in &mut self.menu_row_fade {
-            let to = if hover == Some(*row) { 1.0 } else { 0.0 };
+            let to = if hover == Some(*row) || held == Some(*row) { 1.0 } else { 0.0 };
             fade.retarget(to, duration, ease_io);
         }
         self.menu_row_fade.retain(|(_, fade)| fade.target() > 0.0 || fade.is_animating(duration));
@@ -451,6 +663,7 @@ impl HeaderBar {
         }
         self.menu_width = MENU_WIDTH.min(self.width);
         self.menu_x = (at_x - self.menu_width / 2).clamp(0, (self.width - self.menu_width).max(0));
+        self.submenu_t.jump(0.0);
         let hover = self.pointer_loc.and_then(|loc| self.menu_item_at(loc));
         self.set_menu_hover(hover);
     }
@@ -462,6 +675,7 @@ impl HeaderBar {
         if self.menu.close(duration) {
             self.menu_t.retarget(0.0, duration, ease);
         }
+        self.set_submenu(false);
     }
 
     #[must_use]
@@ -485,7 +699,7 @@ impl HeaderBar {
 
     #[must_use]
     pub(crate) fn is_menu_animating(&self) -> bool {
-        self.menu.is_animating(menu_open_anim())
+        self.menu.is_animating(menu_open_anim()) || self.submenu_t.is_animating(menu_open_anim())
     }
 
     #[must_use]
@@ -562,11 +776,15 @@ impl HeaderBar {
         self.release_press();
 
         if self.menu.is_open() {
-            let item = self.menu_item_at(loc).and_then(|i| MenuItem::ALL.get(i));
-            if opener && item.is_none() {
+            let row = self.menu_item_at(loc);
+            if opener && row.is_none() {
                 return None;
             }
-            let action = item.map(|&item| DecorationAction::Run(item));
+            if row.is_some() && row == self.group_row() {
+                self.set_menu_hover(row);
+                return None;
+            }
+            let action = row.and_then(|row| self.menu_action(row));
             self.close_menu();
             return action;
         }
@@ -604,13 +822,17 @@ impl HeaderBar {
         let focus_fade_t = self.focus_fade_t();
 
         let menu_visible = self.is_menu_visible();
-        let menu_row_alpha: Vec<u8> = if menu_visible {
-            (0..MenuItem::ALL.len())
-                .map(|row| (self.menu_row_alpha(row).clamp(0.0, 1.0) * ROW_ALPHA_STEPS).round() as u8)
-                .collect()
-        } else {
-            Vec::new()
+        let rows = self.menu_rows();
+        let picks = self.submenu_picks();
+        let row_alphas = |rows: std::ops::Range<usize>| -> Vec<u8> {
+            rows.map(|row| (self.menu_row_alpha(row).clamp(0.0, 1.0) * ROW_ALPHA_STEPS).round() as u8).collect()
         };
+        let menu_row_alpha = if menu_visible { row_alphas(0..rows.len()) } else { Vec::new() };
+        let submenu = self.menu_groups.clone().filter(|_| menu_visible && self.is_submenu_visible()).map(|groups| {
+            let alphas = row_alphas(rows.len()..rows.len() + picks.len());
+            let tops: Vec<i32> = (0..picks.len()).map(|row| self.submenu_row_top(row)).collect();
+            (groups, self.submenu_rect().size, alphas, tops)
+        });
 
         let container_h = self.menu_container_height();
         let menu_w = self.menu_panel_rect().size.width;
@@ -696,59 +918,47 @@ impl HeaderBar {
         if menu_visible && buffers.menu_key.as_ref() != Some(&menu_key) {
             buffers.menu_key = Some(menu_key);
             changed = true;
-            let (pw, ph) = (menu_w * scale, container_h * scale);
-            let buf = buffers.menu.get_or_insert_with(|| {
-                MemoryRenderBuffer::new(Fourcc::Argb8888, (pw, ph), scale, Transform::Normal, None)
-            });
-            let mut ctx = buf.render();
-            ctx.resize((pw, ph));
             let maximized = self.maximized;
-            let _ = ctx.draw(|pixels| {
-                let mut c = Canvas::over(pixels, menu_w, container_h, scale);
-                c.panel(theme.menu_background, MENU_CONTAINER_RADIUS);
-                let s = scale as f32;
-                crate::paint::draw_inset_border(c.buf, pw, ph, s, MENU_CONTAINER_RADIUS * s, theme.menu_border);
-
-                let (row_left, row_w) = (MENU_CONTAINER_PADDING, menu_w - MENU_CONTAINER_PADDING * 2);
-                for (i, item) in MenuItem::ALL.iter().enumerate() {
-                    let row_top = MENU_CONTAINER_PADDING + i32::try_from(i).unwrap_or(0) * MENU_ROW_HEIGHT;
-                    let row_alpha = menu_row_alpha.get(i).copied().unwrap_or(0);
-                    if row_alpha > 0 {
-                        let row_t = (f64::from(row_alpha) / ROW_ALPHA_STEPS) as f32;
-                        let hover = theme.menu_item_hover.with_alpha(theme.menu_item_hover.0[3] * row_t);
-                        c.fill(rect(row_left, row_top, row_w, MENU_ROW_HEIGHT), hover, MENU_CORNER_RADIUS);
-                    }
-                    let label_color = if item.is_danger() { theme.menu_text_danger } else { theme.menu_text };
-                    let row_bottom = row_top + MENU_ROW_HEIGHT;
-                    let accel = item.accel().unwrap_or("");
-                    let accel_w = if accel.is_empty() {
-                        0
-                    } else {
-                        painter.text_width_styled(accel, &glide_theme::TextStyle::CAP).ceil() as i32 + MENU_PADDING
+            paint_menu_panel(&mut buffers.menu, (menu_w, container_h), scale, theme, |c| {
+                for (i, item) in rows.iter().enumerate() {
+                    let top = MENU_CONTAINER_PADDING + i32::try_from(i).unwrap_or(0) * MENU_ROW_HEIGHT;
+                    let alpha = menu_row_alpha.get(i).copied().unwrap_or(0);
+                    let tail = match item.accel() {
+                        Some(accel) => Tail::Accel(accel),
+                        None if *item == MenuItem::Group => Tail::Arrow,
+                        None => Tail::None,
                     };
-                    let label_x_min = row_left + MENU_PADDING;
-                    let label_x_max = (row_left + row_w - MENU_PADDING - accel_w).max(label_x_min);
-                    let band = (label_x_min, label_x_max, row_top, row_bottom);
-                    let label = item.label(maximized);
-                    c.text(painter, band, TextAlign::Left, label, label_color, &glide_theme::TextStyle::MENU_ITEM);
-                    if !accel.is_empty() {
-                        let accel_x_max = row_left + row_w - MENU_PADDING;
-                        let band =
-                            ((accel_x_max - accel_w + MENU_PADDING).max(label_x_max), accel_x_max, row_top, row_bottom);
-                        c.text(
-                            painter,
-                            band,
-                            TextAlign::Left,
-                            accel,
-                            theme.menu_accel_text,
-                            &glide_theme::TextStyle::CAP,
-                        );
-                    }
+                    paint_menu_row(c, painter, theme, (top, alpha), (item.label(maximized), item.is_danger()), tail);
                 }
-                Ok::<_, ()>(vec![Rectangle::from_size((pw, ph).into())])
             });
         } else if !menu_visible && buffers.menu.take().is_some() {
             buffers.menu_key = None;
+            changed = true;
+        }
+
+        if let Some((groups, size, alphas, tops)) = submenu {
+            let size = (size.width, size.height);
+            let key = (size.0, size.1, alphas, groups, self.theme_rev, crate::paint::painter_generation());
+            if buffers.submenu_key.as_ref() != Some(&key) {
+                changed = true;
+                let (alphas, groups) = (&key.2, &key.3);
+                paint_menu_panel(&mut buffers.submenu, size, scale, theme, |c| {
+                    for (row, pick) in picks.iter().enumerate() {
+                        let current = groups.current.is_some_and(|id| *pick == Cluster::Group(id));
+                        let tail = if current { Tail::Tick } else { Tail::None };
+                        let place = (tops[row], alphas[row]);
+                        paint_menu_row(c, painter, theme, place, (groups.label(*pick), false), tail);
+                    }
+                    if !groups.groups.is_empty() {
+                        let line = tops[groups.groups.len()] - SUBMENU_SPLIT / 2 - 1;
+                        let inset = MENU_CONTAINER_PADDING + glide_theme::spacing::SP2;
+                        c.fill(rect(inset, line, c.w - inset * 2, 1), theme.menu_border, 0.0);
+                    }
+                });
+                buffers.submenu_key = Some(key);
+            }
+        } else if buffers.submenu.take().is_some() {
+            buffers.submenu_key = None;
             changed = true;
         }
 

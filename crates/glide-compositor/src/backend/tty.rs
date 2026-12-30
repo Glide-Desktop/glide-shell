@@ -2329,7 +2329,7 @@ impl GlideState {
         let slid = self.topbar.slide_away(output_geometry, topbar_hidden);
         let sliding = slid > 0.0 && slid < 1.0;
         let mut stage_title = None;
-        if let Some((left_out, apps, names_app)) = stage_cast.as_ref().filter(|_| !locked)
+        if let Some((left_out, running, names_app)) = stage_cast.as_ref().filter(|_| !locked)
             && let Some(open) = self.session.share_picker.as_mut()
         {
             profiling::scope!("share stage");
@@ -2342,7 +2342,7 @@ impl GlideState {
                 scale: integer_scale,
             };
             if let Some(scene) = glide_share::render::scene(&mut open.cache, &open.picker, look, output_rect.size) {
-                let dock = (!dock_suppressed).then(|| self.dock.for_viewers(open.dock.take(), apps));
+                let dock = (!dock_suppressed).then(|| self.dock.for_viewers(open.dock.take(), running));
                 open.dock = dock;
                 let layout = &self.layout;
                 let frame =
@@ -2931,7 +2931,7 @@ impl GlideState {
                     let mut dock = Vec::new();
                     if !dock_hidden_here {
                         let stream = &mut self.session.screen_shares[idx];
-                        let copy = self.dock.for_viewers(stream.dock.take(), &shown.apps);
+                        let copy = self.dock.for_viewers(stream.dock.take(), &shown.running);
                         let copy = stream.dock.insert(copy);
                         let drawn = crate::dock::render(
                             copy,

@@ -36,11 +36,18 @@ fn place() -> Place {
 }
 
 fn entry(id: WindowId, frame: Rectangle<i32, Logical>, workspace: WorkspaceId) -> Entry {
-    Entry { id, frame, workspace }
+    Entry { id, frame, workspace, group: None }
 }
 
 fn ui_with(entries: &[Entry], ms: u64, focused: Option<WindowId>, workspaces: &[WorkspaceId]) -> OverviewUi {
-    OverviewUi::new(entries, place(), &theme_with_duration(ms), focused, (workspaces.to_vec(), workspaces[0], true))
+    OverviewUi::new(
+        entries,
+        place(),
+        &theme_with_duration(ms),
+        focused,
+        (workspaces.to_vec(), workspaces[0], true),
+        None,
+    )
 }
 
 fn ui_with_one_window(duration_ms: u64) -> (OverviewUi, WindowId) {
@@ -514,7 +521,8 @@ mod page_switch {
     fn three_pages_in_the_middle_one_empty() -> (OverviewUi, WindowId) {
         let (first, third) = (WindowId::next(), WindowId::next());
         let entries = [entry(first, rect(100, 100, 800, 600), ONE), entry(third, rect(100, 100, 800, 600), THREE)];
-        let ui = OverviewUi::new(&entries, place(), &theme_with_duration(0), None, (vec![ONE, TWO, THREE], TWO, true));
+        let ui =
+            OverviewUi::new(&entries, place(), &theme_with_duration(0), None, (vec![ONE, TWO, THREE], TWO, true), None);
         (ui, third)
     }
 
@@ -535,7 +543,7 @@ mod page_switch {
         let (first, third) = (WindowId::next(), WindowId::next());
         let entries = [entry(first, rect(100, 100, 800, 600), ONE), entry(third, rect(100, 100, 800, 600), THREE)];
         let mut ui =
-            OverviewUi::new(&entries, place(), &theme_with_duration(0), None, (vec![ONE, TWO, THREE], TWO, true));
+            OverviewUi::new(&entries, place(), &theme_with_duration(0), None, (vec![ONE, TWO, THREE], TWO, true), None);
         let before = ui.preview_rect(first).unwrap();
         ui.set_workspaces(vec![ONE, THREE], ONE, true);
         assert!(ui.scroll.target().abs() < f64::EPSILON);
@@ -742,5 +750,252 @@ mod add_tile {
         }
         let (raster, shown) = raster_and_shown_widths(1.0);
         assert!((raster - f64::from(shown)).abs() < f64::EPSILON, "a fully open tile is rastered exactly");
+    }
+}
+
+mod grouped {
+    use smithay::backend::renderer::element::Element;
+
+    use super::*;
+    use crate::overview::probe::Probe;
+
+    const WORK: GroupId = GroupId(71);
+    const HOME: GroupId = GroupId(72);
+
+    fn info(kind: Cluster, workspace: WorkspaceId, windows: usize) -> ClusterInfo {
+        ClusterInfo { kind, workspace, name: format!("{kind:?}"), windows }
+    }
+
+    fn page(groups: &[Option<GroupId>], workspace: WorkspaceId) -> (Vec<Entry>, Vec<ClusterInfo>) {
+        let entries: Vec<Entry> = groups
+            .iter()
+            .map(|group| Entry { group: *group, ..entry(WindowId::next(), rect(100, 100, 800, 600), workspace) })
+            .collect();
+        let mut kinds: Vec<Option<GroupId>> = groups.to_vec();
+        kinds.sort_by_key(|group| group.map_or(u64::MAX, |group| group.0));
+        kinds.dedup();
+        let count = |kind| groups.iter().filter(|group| **group == kind).count();
+        let infos = kinds
+            .into_iter()
+            .map(|kind| info(kind.map_or(Cluster::Loose, Cluster::Group), workspace, count(kind)))
+            .collect();
+        (entries, infos)
+    }
+
+    fn ui(entries: &[Entry], infos: Option<Vec<ClusterInfo>>, workspaces: &[WorkspaceId]) -> OverviewUi {
+        let shown = (workspaces.to_vec(), workspaces[0], true);
+        let mut ui = OverviewUi::new(entries, place(), &theme_with_duration(0), None, shown, infos);
+        ui.phase = Phase::Open;
+        ui
+    }
+
+    fn two_groups_and_a_loose_window() -> (OverviewUi, Vec<WindowId>) {
+        let (entries, infos) = page(&[Some(WORK), Some(HOME), Some(WORK), None], ONE);
+        (ui(&entries, Some(infos), &[ONE]), entries.iter().map(|entry| entry.id).collect())
+    }
+
+    fn panel(ui: &OverviewUi, kind: Cluster) -> Rectangle<i32, Logical> {
+        ui.clusters.panels.iter().find(|panel| panel.kind == kind).expect("panel").target
+    }
+
+    fn settle() {
+        std::thread::sleep(slide() + Duration::from_millis(30));
+    }
+
+    fn lift(ui: &mut OverviewUi, id: WindowId) {
+        let at = centre(ui.preview_rect(id).unwrap());
+        assert!(ui.press(id, at));
+        assert!(ui.drag_motion(Point::from((at.x + 9.0, at.y))));
+        settle();
+    }
+
+    fn drop_on(ui: &mut OverviewUi, at: Point<f64, Logical>) -> Option<Release> {
+        ui.drag_motion(at);
+        ui.release()
+    }
+
+    #[test]
+    fn every_window_lies_in_the_panel_of_its_group() {
+        let (ui, ids) = two_groups_and_a_loose_window();
+        let kinds: Vec<Cluster> = ui.clusters.panels.iter().map(|panel| panel.kind).collect();
+        assert_eq!(kinds, [Cluster::Group(WORK), Cluster::Group(HOME), Cluster::Loose]);
+        let grid = ui.grid_area();
+        for (id, kind) in
+            ids.into_iter().zip([Cluster::Group(WORK), Cluster::Group(HOME), Cluster::Group(WORK), Cluster::Loose])
+        {
+            let (tile, panel) = (ui.preview_rect(id).unwrap(), panel(&ui, kind));
+            assert!(panel.contains_rect(tile) && grid.contains_rect(panel), "{tile:?} in {panel:?}");
+            assert!(tile.loc.y >= panel.loc.y + 52, "the header stays clear");
+        }
+    }
+
+    #[test]
+    fn without_groups_the_tiles_lie_where_they_do_without_grouping() {
+        let (entries, _) = page(&[None; 5], ONE);
+        let (off, on) = (ui(&entries, None, &[ONE]), ui(&entries, Some(Vec::new()), &[ONE]));
+        for entry in &entries {
+            assert_eq!(off.preview_rect(entry.id), on.preview_rect(entry.id));
+        }
+        assert!(on.clusters.panels.is_empty());
+    }
+
+    #[test]
+    fn dragging_with_grouping_off_moves_nothing_and_offers_no_group() {
+        let (entries, _) = page(&[None; 3], ONE);
+        let mut ui = ui(&entries, None, &[ONE]);
+        let before = ui.preview_rect(entries[1].id);
+        lift(&mut ui, entries[0].id);
+        assert_eq!(ui.preview_rect(entries[1].id), before);
+        assert!(ui.clusters.field_level().abs() < f64::EPSILON);
+        let field = centre(ui.field_rect());
+        assert_eq!(drop_on(&mut ui, field), Some(Release::Settled));
+    }
+
+    #[test]
+    fn a_window_dropped_on_a_panel_goes_to_that_group() {
+        for (target, to) in [
+            (Cluster::Group(HOME), Some(Cluster::Group(HOME))),
+            (Cluster::Loose, Some(Cluster::Loose)),
+            (Cluster::Group(WORK), None),
+        ] {
+            let (mut ui, ids) = two_groups_and_a_loose_window();
+            lift(&mut ui, ids[0]);
+            let at = centre(panel(&ui, target));
+            ui.drag_motion(at);
+            assert_eq!(ui.clusters.dropping(), to, "only another panel lights up");
+            let want = to.map_or(Release::Settled, |to| Release::Move { id: ids[0], to: MoveTo::Cluster(to) });
+            assert_eq!(drop_on(&mut ui, at), Some(want));
+            assert_eq!(ui.clusters.dropping(), None);
+        }
+    }
+
+    #[test]
+    fn the_field_for_a_new_group_shows_only_while_a_window_is_carried_and_covers_nothing() {
+        let (entries, _) = page(&[None; 6], ONE);
+        let (grouped, _) = two_groups_and_a_loose_window();
+        for mut ui in [ui(&entries, Some(Vec::new()), &[ONE]), grouped] {
+            let ids: Vec<WindowId> = ui.windows().collect();
+            let before: Vec<_> = ids.iter().map(|id| ui.preview_rect(*id)).collect();
+            assert!(ui.clusters.field_level().abs() < f64::EPSILON);
+            lift(&mut ui, ids[0]);
+            assert!((ui.clusters.field_level() - 1.0).abs() < f64::EPSILON);
+            let field = ui.field_rect();
+            assert!(ui.grid_area().contains_rect(field));
+            assert!(ids.iter().all(|id| !ui.preview_rect(*id).unwrap().overlaps(field)));
+            assert!(ui.clusters.panels.iter().all(|panel| !panel.target.overlaps(field)));
+            assert!(ui.cancel_drag());
+            settle();
+            assert!(ui.clusters.field_level().abs() < f64::EPSILON && !ui.is_animating());
+            assert_eq!(ids.iter().map(|id| ui.preview_rect(*id)).collect::<Vec<_>>(), before);
+
+            lift(&mut ui, ids[0]);
+            let to = MoveTo::Cluster(Cluster::New);
+            assert_eq!(drop_on(&mut ui, centre(field)), Some(Release::Move { id: ids[0], to }));
+        }
+    }
+
+    #[test]
+    fn a_window_carried_from_another_workspace_can_join_any_panel_here() {
+        let (mut entries, mut infos) = page(&[Some(WORK), None], ONE);
+        let (there, _) = page(&[None], TWO);
+        entries.extend(&there);
+        infos.push(info(Cluster::Loose, TWO, 1));
+        for kind in [Cluster::Loose, Cluster::Group(WORK)] {
+            let mut ui = OverviewUi::new(
+                &entries,
+                place(),
+                &theme_with_duration(0),
+                None,
+                (vec![ONE, TWO], TWO, true),
+                Some(infos.clone()),
+            );
+            ui.phase = Phase::Open;
+            lift(&mut ui, there[0].id);
+            ui.set_workspaces(vec![ONE, TWO], ONE, true);
+            settle();
+            let at = centre(panel(&ui, kind));
+            let to = MoveTo::Cluster(kind);
+            assert_eq!(drop_on(&mut ui, at), Some(Release::Move { id: there[0].id, to }));
+        }
+    }
+
+    #[test]
+    fn a_regrouped_window_glides_to_its_new_panel_and_the_panels_resize_with_it() {
+        let (entries, infos) = page(&[Some(WORK), Some(HOME), Some(WORK), None], ONE);
+        let mut ui = ui(&entries, Some(infos.clone()), &[ONE]);
+        let before = panel(&ui, Cluster::Group(HOME));
+        let mut after = entries.clone();
+        after[0].group = Some(HOME);
+        ui.set_clusters(Some(infos));
+        ui.relayout(&after, place());
+        assert_ne!(panel(&ui, Cluster::Group(HOME)).size, before.size);
+        if !glide_theme::motion::is_disabled() {
+            assert!(ui.is_animating());
+        }
+        settle();
+        assert!(!ui.is_animating(), "nothing runs at rest");
+        let tile = ui.preview_rect(entries[0].id).unwrap();
+        assert!(panel(&ui, Cluster::Group(HOME)).contains_rect(tile));
+    }
+
+    #[test]
+    fn a_renamed_group_is_laid_out_again_though_no_window_moved() {
+        let (entries, mut infos) = page(&[Some(WORK)], ONE);
+        let mut ui = ui(&entries, Some(infos.clone()), &[ONE]);
+        infos.clear();
+        ui.set_clusters(Some(infos));
+        ui.relayout(&entries, place());
+        assert!(ui.clusters.panels.is_empty());
+    }
+
+    #[test]
+    fn the_arrow_keys_walk_the_tiles_of_all_panels_as_they_are_seen() {
+        let (mut ui, ids) = two_groups_and_a_loose_window();
+        let mut seen: Vec<(usize, i32, WindowId)> = ui.previews.iter().map(|p| (p.row, p.target.loc.x, p.id)).collect();
+        seen.sort_unstable();
+        for (_, _, id) in &seen {
+            assert!(ui.navigate(Direction::Right));
+            assert_eq!(ui.hovered(), Some(*id));
+        }
+        assert!(!ui.navigate(Direction::Right));
+        assert_eq!(seen.len(), ids.len());
+    }
+
+    #[test]
+    fn the_panels_are_drawn_under_every_tile_and_only_with_grouping() {
+        let (mut on, ids) = two_groups_and_a_loose_window();
+        let (entries, _) = page(&[None; 4], ONE);
+        let mut off = ui(&entries, None, &[ONE]);
+        let painter = glide_paint::Painter::new(14.0, None);
+        let plan = |ui: &mut OverviewUi| {
+            let mut icons = crate::icon::IconLoader::new(None);
+            let lookup = |_: WindowId| Some(TileInfo { title: "Window".into(), app: None });
+            let frame = Frame {
+                scale: Scale::from(1.0),
+                output_scale: 1,
+                painter: &painter,
+                icons: &mut icons,
+                wallpaper: wallpaper(),
+                lookup,
+            };
+            ui.render(&mut Probe, frame)
+        };
+        let layers = plan(&mut on);
+        let at = |wanted: Rectangle<i32, Logical>| {
+            layers.iter().position(|layer| match layer {
+                Layer::Chrome(element) => {
+                    let geometry = element.geometry(Scale::from(1.0));
+                    (geometry.loc.x, geometry.loc.y, geometry.size.w, geometry.size.h)
+                        == (wanted.loc.x, wanted.loc.y, wanted.size.w, wanted.size.h)
+                }
+                Layer::Window(_) => false,
+            })
+        };
+        let panels: Vec<usize> =
+            on.clusters.panels.iter().map(|panel| at(panel.target).expect("the panel is drawn")).collect();
+        let last_tile = layers.iter().rposition(|layer| matches!(layer, Layer::Window(_))).unwrap();
+        assert!(panels.iter().all(|index| *index > last_tile));
+        assert_eq!(layers.iter().filter(|layer| matches!(layer, Layer::Window(_))).count(), ids.len() * 2);
+        assert_eq!(plan(&mut off).len() + panels.len(), layers.len(), "nothing else is added");
     }
 }

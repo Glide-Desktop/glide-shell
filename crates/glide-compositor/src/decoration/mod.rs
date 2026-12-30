@@ -12,15 +12,18 @@ use smithay::{
 
 use crate::{config::DecorationTheme, window::GlideWindow};
 
-pub use header::HeaderBar;
+pub(crate) use header::DecorationAction;
+pub use header::{HeaderBar, MenuKey};
 pub use input::Decoration;
 pub(crate) use input::resize_cursor;
+pub use menu::GroupMenu;
+pub(crate) use menu::run_menu_item;
 pub use render::{frame_buffers, shadow_and_border_buffer, shadow_and_border_fade};
 
 #[cfg(test)]
 use crate::grabs::resize_grab::ResizeEdge;
 #[cfg(test)]
-use header::{DecorationAction, HitZone, button_colors};
+use header::{HitZone, button_colors};
 #[cfg(test)]
 use menu::MenuItem;
 
@@ -36,6 +39,12 @@ pub fn glide_csd_app(app_id: &str) -> bool {
 }
 
 const MENU_WIDTH: i32 = 224;
+
+const SUBMENU_WIDTH: i32 = 200;
+
+const SUBMENU_OVERLAP: i32 = 4;
+
+const SUBMENU_SPLIT: i32 = 9;
 
 const MENU_CONTAINER_PADDING: i32 = 6;
 
@@ -758,6 +767,145 @@ mod tests {
             (400.0, 48.0, None),
         ] {
             assert_eq!(h.menu_item_at(point(x, y)), row, "({x}, {y})");
+        }
+    }
+
+    mod group_submenu {
+        use super::*;
+        use crate::overview::Cluster;
+        use glide_layout::GroupId;
+
+        const GROUP_ROW: usize = 4;
+
+        fn grouped(groups: u64, x: f64) -> HeaderBar {
+            let known: Vec<(GroupId, String)> =
+                (1..=groups).map(|id| (GroupId::from_u64(id), format!("Group {id}"))).collect();
+            let current = known.first().map(|(id, _)| *id);
+            let mut h = HeaderBar { menu_groups: Some(GroupMenu { groups: known, current }), ..header() };
+            h.open_menu_at_x(x as i32);
+            h
+        }
+
+        fn row(h: &HeaderBar, row: usize) -> Point<f64, Logical> {
+            let panel = h.menu_panel_rect();
+            point(f64::from(panel.loc.x + 20), f64::from(panel.loc.y + 6 + 34 * row as i32 + 17))
+        }
+
+        fn sub(h: &HeaderBar, y: i32) -> Point<f64, Logical> {
+            let panel = h.submenu_rect();
+            point(f64::from(panel.loc.x + 60), f64::from(panel.loc.y + y))
+        }
+
+        fn click(h: &mut HeaderBar, at: Point<f64, Logical>) -> Option<DecorationAction> {
+            h.pointer_enter(at);
+            assert_eq!(h.on_button(&press()), None);
+            h.on_button(&release())
+        }
+
+        #[test]
+        fn the_entry_stands_before_close_and_opens_the_groups_beside_its_row() {
+            let mut h = grouped(2, 300.0);
+            assert!(!h.is_submenu_open());
+            let at = row(&h, GROUP_ROW);
+            assert_eq!(click(&mut h, at), None);
+            assert!(h.is_menu_open() && h.is_submenu_open(), "a click on the entry keeps both open");
+            let (menu, submenu) = (h.menu_panel_rect(), h.submenu_rect());
+            assert_eq!((menu.size.width, menu.size.height), (224, 12 + 34 * 7));
+            assert_eq!((submenu.size.width, submenu.size.height), (200, 12 + 34 * 4 + 9));
+            assert_eq!((submenu.loc.x, submenu.loc.y), (menu.loc.x + 220, menu.loc.y + 34 * 4));
+            for (y, pick) in [(20, Some(7)), (60, Some(8)), (78, None), (100, Some(9)), (130, Some(10)), (3, None)] {
+                assert_eq!(h.menu_item_at(sub(&h, y)), pick, "y {y}");
+                assert!(h.contains(sub(&h, y)));
+            }
+            h.pointer_enter(sub(&h, 20));
+            settle_layer();
+            assert!((h.menu_row_alpha(GROUP_ROW) - 1.0).abs() < f64::EPSILON, "its entry stays lit meanwhile");
+            let close = row(&h, GROUP_ROW + 1);
+            h.pointer_enter(close);
+            assert!(!h.is_submenu_open(), "another entry closes it");
+            assert_eq!(click(&mut h, close), Some(DecorationAction::Run(MenuItem::Close)));
+        }
+
+        #[test]
+        fn every_row_picks_what_it_names() {
+            let group = |id| Cluster::Group(GroupId::from_u64(id));
+            for (y, pick, label) in [
+                (20, group(1), "Group 1"),
+                (60, group(2), "Group 2"),
+                (100, Cluster::New, crate::i18n::t(crate::i18n::Key::GroupNew)),
+                (130, Cluster::Loose, crate::i18n::t(crate::i18n::Key::GroupNone)),
+            ] {
+                let mut h = grouped(2, 300.0);
+                h.pointer_enter(row(&h, GROUP_ROW));
+                assert_eq!(h.menu_groups.as_ref().map(|menu| menu.label(pick)), Some(label));
+                let at = sub(&h, y);
+                assert_eq!(click(&mut h, at), Some(DecorationAction::Regroup(pick)));
+                assert!(!h.is_menu_open() && !h.is_submenu_open());
+            }
+            let mut h = grouped(0, 300.0);
+            h.pointer_enter(row(&h, GROUP_ROW));
+            assert_eq!(h.submenu_rect().size.height, 12 + 34 * 2, "no groups yet, no line");
+            let at = sub(&h, 20);
+            assert_eq!(click(&mut h, at), Some(DecorationAction::Regroup(Cluster::New)));
+        }
+
+        #[test]
+        fn the_submenu_turns_left_and_up_to_stay_in_the_window() {
+            let mut h = grouped(2, 780.0);
+            h.pointer_enter(row(&h, GROUP_ROW));
+            assert_eq!(h.submenu_rect().loc.x, h.menu_panel_rect().loc.x - 196);
+            for (width, content_height) in [(300, 600), (800, 260), (150, 600)] {
+                let mut h = HeaderBar { width, content_height, ..grouped(2, 20.0) };
+                h.open_menu_at_x(20);
+                h.pointer_enter(row(&h, GROUP_ROW));
+                let submenu = h.submenu_rect();
+                assert!(h.is_submenu_open() && submenu.loc.x >= 0 && submenu.loc.x + submenu.size.width <= width);
+                assert!(submenu.loc.y >= 32 && submenu.loc.y + submenu.size.height <= 32 + content_height);
+                assert_eq!(h.menu_item_at(sub(&h, 20)), Some(7), "the submenu lies above the menu");
+            }
+        }
+
+        #[test]
+        fn the_arrow_keys_walk_both_menus() {
+            let mut h = grouped(2, 300.0);
+            for _ in 0..=GROUP_ROW {
+                assert_eq!(h.on_menu_key(MenuKey::Down), None);
+            }
+            assert_eq!((h.menu_hover, h.is_submenu_open()), (Some(GROUP_ROW), true));
+            assert_eq!(h.on_menu_key(MenuKey::Into), None);
+            assert_eq!(h.menu_hover, Some(7));
+            h.on_menu_key(MenuKey::Up);
+            assert_eq!(h.menu_hover, Some(10), "the rows wrap inside the submenu");
+            h.on_menu_key(MenuKey::Back);
+            assert_eq!((h.menu_hover, h.is_submenu_open()), (Some(GROUP_ROW), true));
+            h.on_menu_key(MenuKey::Pick);
+            h.on_menu_key(MenuKey::Down);
+            let second = Cluster::Group(GroupId::from_u64(2));
+            assert_eq!(h.on_menu_key(MenuKey::Pick), Some(DecorationAction::Regroup(second)));
+            assert!(!h.is_menu_open());
+            assert_eq!(h.on_menu_key(MenuKey::Down), None);
+
+            let mut h = grouped(1, 300.0);
+            h.on_menu_key(MenuKey::Up);
+            assert_eq!(h.on_menu_key(MenuKey::Pick), Some(DecorationAction::Run(MenuItem::ForceQuit)));
+        }
+
+        #[test]
+        fn the_submenu_is_drawn_only_while_it_shows() {
+            let (mut h, p) = (grouped(2, 300.0), painter());
+            let drawn = |h: &HeaderBar| h.buffers_at(1).is_some_and(|b| b.submenu.is_some());
+            settle_menu();
+            h.redraw(&p, 1);
+            assert!(!drawn(&h));
+            h.pointer_enter(row(&h, GROUP_ROW));
+            assert!(h.is_menu_animating());
+            settle_menu();
+            assert!(h.redraw(&p, 1) && drawn(&h));
+            assert!(!h.redraw(&p, 1), "nothing is drawn again at rest");
+            h.dismiss_menu();
+            settle_menu();
+            h.redraw(&p, 1);
+            assert!(!drawn(&h) && !h.is_menu_animating());
         }
     }
 

@@ -1,4 +1,28 @@
-use crate::{GlideState, window::GlideWindow};
+use glide_layout::GroupId;
+
+use crate::{GlideState, overview::Cluster, window::GlideWindow};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupMenu {
+    pub groups: Vec<(GroupId, String)>,
+    pub current: Option<GroupId>,
+}
+
+impl GroupMenu {
+    pub(super) fn picks(&self) -> Vec<Cluster> {
+        let groups = self.groups.iter().map(|(id, _)| Cluster::Group(*id));
+        groups.chain([Cluster::New, Cluster::Loose]).collect()
+    }
+
+    pub(super) fn label(&self, pick: Cluster) -> &str {
+        use crate::i18n::{Key, t};
+        match pick {
+            Cluster::Group(id) => self.groups.iter().find(|(known, _)| *known == id).map_or("", |(_, name)| name),
+            Cluster::New => t(Key::GroupNew),
+            Cluster::Loose => t(Key::GroupNone),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
@@ -6,6 +30,7 @@ pub enum MenuItem {
     ToggleMaximize,
     TileLeft,
     TileRight,
+    Group,
     Close,
     ForceQuit,
 }
@@ -13,6 +38,16 @@ pub enum MenuItem {
 impl MenuItem {
     pub const ALL: &'static [Self] =
         &[Self::Minimize, Self::ToggleMaximize, Self::TileLeft, Self::TileRight, Self::Close, Self::ForceQuit];
+
+    pub const WITH_GROUP: &'static [Self] = &[
+        Self::Minimize,
+        Self::ToggleMaximize,
+        Self::TileLeft,
+        Self::TileRight,
+        Self::Group,
+        Self::Close,
+        Self::ForceQuit,
+    ];
 
     #[must_use]
     pub fn label(self, maximized: bool) -> &'static str {
@@ -28,6 +63,7 @@ impl MenuItem {
             }
             Self::TileLeft => t(Key::TileLeftHalf),
             Self::TileRight => t(Key::TileRightHalf),
+            Self::Group => t(Key::GroupLabel),
             Self::Close => t(Key::Close),
             Self::ForceQuit => t(Key::ForceQuit),
         }
@@ -41,7 +77,7 @@ impl MenuItem {
             Self::TileLeft => Some("Super+←"),
             Self::TileRight => Some("Super+→"),
             Self::Close => Some("Alt+F4"),
-            Self::ForceQuit => None,
+            Self::Group | Self::ForceQuit => None,
         }
     }
 
@@ -75,6 +111,7 @@ pub(crate) fn run_menu_item(state: &mut GlideState, window: &GlideWindow, item: 
                 crate::tiling::Side::Right
             });
         }
+        MenuItem::Group => {}
         MenuItem::Close => {
             tracing::info!(?id, "closing via titlebar menu");
             if let Some(toplevel) = window.toplevel() {
@@ -123,5 +160,8 @@ mod tests {
         assert!(MenuItem::ALL.contains(&MenuItem::Minimize));
         assert!(MenuItem::ALL.contains(&MenuItem::ToggleMaximize));
         assert!(MenuItem::ALL.contains(&MenuItem::Close));
+        let plain: Vec<MenuItem> =
+            MenuItem::WITH_GROUP.iter().copied().filter(|item| *item != MenuItem::Group).collect();
+        assert_eq!(plain, MenuItem::ALL, "grouping adds one entry and moves none");
     }
 }

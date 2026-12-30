@@ -3,9 +3,11 @@ pub mod layout;
 pub mod overview;
 
 pub use glide_geom::{Insets, Point, Rectangle, Size};
-pub use ids::{OutputId, WindowId, WorkspaceId};
-pub use layout::{Layout, NewWindowPolicy, OutputInfo, WindowState, Workspace, WorkspaceTarget};
-pub use overview::{OverviewOptions, OverviewSlot, compute_overview_layout};
+pub use ids::{GroupId, OutputId, WindowId, WorkspaceId};
+pub use layout::{Group, Layout, NewWindowPolicy, OutputInfo, WindowState, Workspace, WorkspaceTarget};
+pub use overview::{
+    ClusterFrame, ClusterSlot, OverviewOptions, OverviewSlot, compute_cluster_layout, compute_overview_layout,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1665,6 +1667,193 @@ mod tests {
             let ws = layout.window_state(on_b).map(|state| state.workspace_id);
             assert!(ws.is_some_and(|ws| layout.workspace_ids().contains(&ws)));
             assert_eq!(layout.workspace_count(), 2);
+        }
+    }
+
+    mod groups {
+        use super::*;
+
+        fn name(number: usize) -> String {
+            format!("Group {number}")
+        }
+
+        fn grouped(count: usize) -> (Layout, Vec<WindowId>, GroupId) {
+            let (mut layout, ids) = shared(count);
+            layout.set_grouping(true, true);
+            let group = layout.create_group(ids[0], name).unwrap();
+            for &id in &ids[1..] {
+                assert!(layout.join_group(id, group));
+            }
+            (layout, ids, group)
+        }
+
+        fn names(layout: &Layout) -> Vec<String> {
+            layout.groups_on(None).map(|group| group.name.clone()).collect()
+        }
+
+        #[test]
+        fn a_new_window_joins_the_active_group_instead_of_a_new_workspace() {
+            let (mut layout, _, group) = grouped(1);
+            layout.set_policy(NewWindowPolicy::NewWorkspace);
+            let home = layout.active_workspace();
+            let w = WindowId::next();
+            assert_eq!(layout.add_window(w, SIZE), home);
+            assert_eq!(layout.group_of(w), Some(group));
+
+            let quiet = WindowId::next();
+            layout.admit_window(quiet, SIZE, None);
+            layout.map_window(quiet, false);
+            assert_eq!(layout.group_of(quiet), Some(group), "a window that takes no focus joins too");
+
+            layout.clear_focus();
+            let loose = WindowId::next();
+            assert_ne!(layout.add_window(loose, SIZE), home, "without an active group the usual policy decides");
+            assert_eq!(layout.group_of(loose), None);
+        }
+
+        #[test]
+        fn new_windows_stay_out_when_asked_to() {
+            let (mut layout, _, _) = grouped(1);
+            layout.set_grouping(true, false);
+            layout.set_policy(NewWindowPolicy::NewWorkspace);
+            let home = layout.active_workspace();
+            let w = WindowId::next();
+            assert_ne!(layout.add_window(w, SIZE), home);
+            assert_eq!(layout.group_of(w), None);
+        }
+
+        #[test]
+        fn a_window_is_in_one_group_and_an_empty_group_disappears() {
+            let (mut layout, ids) = shared(3);
+            layout.set_grouping(true, true);
+            let first = layout.create_group(ids[0], name).unwrap();
+            let second = layout.create_group(ids[1], name).unwrap();
+            assert_eq!(names(&layout), ["Group 1", "Group 2"]);
+            assert!(layout.join_group(ids[0], second));
+            assert_eq!(layout.group_windows(second), [ids[1], ids[0]]);
+            assert!(layout.group(first).is_none(), "its last window left");
+            assert!(layout.create_group(ids[2], name).is_some());
+            assert_eq!(names(&layout), ["Group 2", "Group 1"], "the lowest free number is taken again");
+            layout.remove_window(ids[2]);
+            assert_eq!(names(&layout), ["Group 2"]);
+            assert!(layout.leave_group(ids[0]) && !layout.leave_group(ids[0]));
+            assert_eq!(layout.group_windows(second), [ids[1]]);
+        }
+
+        #[test]
+        fn a_group_lives_on_one_workspace() {
+            let (mut layout, ids, group) = grouped(3);
+            let home = layout.active_workspace();
+            layout.move_window_to_workspace(ids[1], WorkspaceTarget::New);
+            assert_ne!(state(&layout, ids[1]).workspace_id, home);
+            assert_eq!(layout.group_windows(group), [ids[0], ids[2]]);
+            assert!(layout.join_group(ids[1], group));
+            assert_eq!(state(&layout, ids[1]).workspace_id, home, "joining brings the window to the group");
+            assert_eq!(layout.group_windows(group), [ids[0], ids[2], ids[1]]);
+        }
+
+        #[test]
+        fn dialogs_follow_the_group_of_their_parent_and_are_not_counted() {
+            let (mut layout, ids, group) = grouped(2);
+            let dialog = WindowId::next();
+            layout.add_window_with_parent(dialog, SMALL, ids[0]);
+            assert_eq!(layout.group_of(dialog), Some(group));
+            assert_eq!(layout.group_windows(group), ids);
+            layout.focus_window(dialog);
+            assert_eq!(layout.active_group(), Some(group));
+            assert!(layout.hide_group(group));
+            assert!(state(&layout, dialog).minimized);
+            layout.leave_group(dialog);
+            assert_eq!((layout.group_of(dialog), layout.group_of(ids[0])), (None, None), "they leave together");
+            assert_eq!(layout.group_windows(group), [ids[1]]);
+        }
+
+        #[test]
+        fn raising_brings_every_window_back_above_the_others_in_its_own_order() {
+            let (mut layout, ids) = shared(5);
+            layout.set_grouping(true, true);
+            let group = layout.create_group(ids[0], name).unwrap();
+            layout.join_group(ids[2], group);
+            layout.join_group(ids[3], group);
+            layout.focus_window(ids[2]);
+            layout.focus_window(ids[4]);
+            assert_eq!(visible(&layout), [ids[0], ids[1], ids[3], ids[2], ids[4]]);
+            let before: Vec<Rectangle> = ids.iter().map(|&id| geometry(&layout, id)).collect();
+
+            assert!(layout.raise_group(group, None));
+            assert_eq!(visible(&layout), [ids[1], ids[4], ids[0], ids[3], ids[2]]);
+            assert_eq!((layout.focused_window(), layout.active_group()), (Some(ids[2]), Some(group)));
+
+            assert!(layout.hide_group(group));
+            assert!(layout.group_hidden(group));
+            assert_eq!(visible(&layout), [ids[1], ids[4]]);
+            assert_eq!(layout.focused_window(), Some(ids[4]));
+
+            assert!(layout.raise_group(group, None));
+            assert_eq!(visible(&layout), [ids[1], ids[4], ids[0], ids[3], ids[2]]);
+            assert_eq!(layout.focused_window(), Some(ids[2]), "the most recent window of the group");
+            assert_eq!(before, ids.iter().map(|&id| geometry(&layout, id)).collect::<Vec<_>>());
+
+            assert!(layout.raise_group(group, Some(ids[0])));
+            assert_eq!(visible(&layout), [ids[1], ids[4], ids[3], ids[2], ids[0]]);
+        }
+
+        #[test]
+        fn raising_switches_to_the_workspace_of_the_group() {
+            let (mut layout, ids, group) = grouped(2);
+            let home = layout.active_workspace();
+            layout.switch_to_workspace(WorkspaceTarget::New);
+            assert!(!layout.is_visible(ids[0]));
+            assert!(layout.raise_group(group, None));
+            assert_eq!(layout.active_workspace(), home);
+            assert!(layout.is_visible(ids[0]) && layout.is_visible(ids[1]));
+        }
+
+        #[test]
+        fn turning_grouping_off_forgets_the_groups_and_keeps_the_windows() {
+            let (mut layout, ids, group) = grouped(2);
+            assert!(layout.set_grouping(false, true));
+            assert!(layout.group(group).is_none() && layout.create_group(ids[0], name).is_none());
+            assert_eq!(visible(&layout), ids);
+            layout.set_grouping(true, true);
+            assert!(names(&layout).is_empty());
+        }
+
+        #[test]
+        fn a_new_window_opens_on_the_monitor_of_the_active_group() {
+            let mut layout = Layout::new();
+            let screens = two_outputs();
+            layout.outputs_changed(&screens);
+            layout.set_grouping(true, true);
+            let (first, second, late) = (WindowId::next(), WindowId::next(), WindowId::next());
+            layout.set_placement_anchor(Point::new(3000, 500));
+            layout.add_window(first, SIZE);
+            let group = layout.create_group(first, name).unwrap();
+            layout.set_placement_anchor(Point::new(500, 500));
+            layout.add_window(second, SIZE);
+            layout.add_window(late, Size::ZERO);
+            layout.update_window_size(late, SIZE);
+            assert_eq!(layout.group_windows(group), [first, second, late]);
+            for id in [second, late] {
+                assert!(screens[1].geometry.contains(geometry(&layout, id).center()));
+            }
+            assert_eq!(layout.groups_on(Some(screens[0].id)).count(), 0);
+            assert_eq!(layout.groups_on(Some(screens[1].id)).count(), 1);
+            layout.set_window_geometry(second, rect(100, 100, 400, 300));
+            assert_eq!(layout.group_of(second), None, "dragging it to the other monitor takes it out");
+        }
+
+        #[test]
+        fn a_group_follows_its_workspace_when_the_count_shrinks() {
+            let mut layout = Layout::new();
+            layout.set_fixed_workspaces(Some(3));
+            layout.set_grouping(true, true);
+            layout.switch_to_workspace(WorkspaceTarget::Index(2));
+            let ids = windows(&mut layout, 2, SIZE);
+            let group = layout.create_group(ids[0], name).unwrap();
+            layout.join_group(ids[1], group);
+            layout.set_fixed_workspaces(Some(2));
+            assert_eq!(layout.group_windows(group), ids);
         }
     }
 }

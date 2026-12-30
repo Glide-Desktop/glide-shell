@@ -1,5 +1,5 @@
 use crate::ids::WindowId;
-use glide_geom::{Point, Rectangle, Size};
+use glide_geom::{Insets, Point, Rectangle, Size};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverviewOptions {
@@ -176,6 +176,127 @@ pub fn compute_overview_layout(
     best.map(|(slots, _)| slots).unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterFrame {
+    pub gap: i32,
+    pub insets: Insets,
+    pub min_width: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterSlot {
+    pub rect: Rectangle,
+    pub windows: Vec<OverviewSlot>,
+}
+
+const WIDTH_PASSES: usize = 3;
+
+struct ClusterLine {
+    width: i32,
+    height: i32,
+    cells: Vec<(i32, Vec<OverviewSlot>)>,
+}
+
+fn bounds(slots: &[OverviewSlot]) -> Option<Rectangle> {
+    let left = slots.iter().map(|slot| slot.target.loc.x).min()?;
+    let top = slots.iter().map(|slot| slot.target.loc.y).min()?;
+    let right = slots.iter().map(|slot| slot.target.loc.x + slot.target.size.width).max()?;
+    let bottom = slots.iter().map(|slot| slot.target.loc.y + slot.target.size.height).max()?;
+    Some(Rectangle::from_loc_and_size(left, top, right - left, bottom - top))
+}
+
+fn cluster_rows(
+    clusters: &[Vec<(WindowId, Size)>], weights: &[f64], area: Rectangle, opts: &OverviewOptions, frame: &ClusterFrame,
+    rows: usize,
+) -> Option<(Vec<ClusterSlot>, i64)> {
+    let counts = distribute(clusters.len(), rows);
+    let gaps = |count: usize| frame.gap.checked_mul(i32::try_from(count).ok()? - 1);
+    let cell_height = area.size.height.checked_sub(gaps(rows)?)? / i32::try_from(rows).ok()?;
+    let insets = frame.insets;
+    let around = Size::new(insets.left + insets.right, insets.top + insets.bottom);
+    let label_strip = (opts.label_height + opts.label_offset).max(0);
+    let content_height = cell_height - around.height;
+
+    let mut covered: i64 = 0;
+    let mut lines: Vec<ClusterLine> = Vec::with_capacity(rows);
+    let mut index = 0usize;
+    for &count in &counts {
+        let budget = f64::from(area.size.width.checked_sub(gaps(count)?)?);
+        let total: f64 = weights[index..index + count].iter().sum();
+        let mut line = ClusterLine { width: gaps(count)?, height: 0, cells: Vec::with_capacity(count) };
+        for (windows, weight) in clusters[index..index + count].iter().zip(&weights[index..index + count]) {
+            let cell_width = (budget * weight / total) as i32;
+            let content = Rectangle::from_loc_and_size(0, 0, cell_width - around.width, content_height);
+            let slots = compute_overview_layout(windows, content, opts);
+            if slots.len() != windows.len() {
+                return None;
+            }
+            let used = bounds(&slots)?.size;
+            covered +=
+                slots.iter().map(|s| i64::from(s.target.size.width) * i64::from(s.target.size.height)).sum::<i64>();
+            let width = (used.width + around.width).max(frame.min_width.min(cell_width));
+            line.height = line.height.max(used.height + label_strip + around.height);
+            line.width += width;
+            line.cells.push((width, slots));
+        }
+        index += count;
+        lines.push(line);
+    }
+
+    let block_height = lines.iter().map(|line| line.height).sum::<i32>() + gaps(rows)?;
+    let mut y = area.loc.y + (area.size.height - block_height) / 2;
+    let mut first_row = 0usize;
+    let mut placed = Vec::with_capacity(clusters.len());
+    for line in lines {
+        let mut x = area.loc.x + (area.size.width - line.width) / 2;
+        let mut line_rows = 0usize;
+        for (width, mut windows) in line.cells {
+            let rect = Rectangle::from_loc_and_size(x, y, width, line.height);
+            let used = bounds(&windows)?;
+            let room = Size::new(width - around.width, line.height - around.height - label_strip);
+            let dx = x + insets.left + (room.width - used.size.width) / 2 - used.loc.x;
+            let dy = y + insets.top + (room.height - used.size.height) / 2 - used.loc.y;
+            for slot in &mut windows {
+                slot.target.loc = Point::new(slot.target.loc.x + dx, slot.target.loc.y + dy);
+                line_rows = line_rows.max(slot.row + 1);
+                slot.row += first_row;
+            }
+            placed.push(ClusterSlot { rect, windows });
+            x += width + frame.gap;
+        }
+        first_row += line_rows;
+        y += line.height + frame.gap;
+    }
+    Some((placed, covered))
+}
+
+#[must_use]
+pub fn compute_cluster_layout(
+    clusters: &[Vec<(WindowId, Size)>], area: Rectangle, opts: &OverviewOptions, frame: &ClusterFrame,
+) -> Option<Vec<ClusterSlot>> {
+    let area = apply_padding(area, opts.padding);
+    let opts = OverviewOptions { padding: 0, ..*opts };
+    let aspect = |size: &Size| f64::from(size.width.max(1)) / f64::from(size.height.max(1));
+    let shares: Vec<f64> = clusters
+        .iter()
+        .map(|windows| windows.iter().map(|(_, size)| aspect(size)).sum::<f64>().max(f64::EPSILON).sqrt())
+        .collect();
+    let mut best: Option<(Vec<ClusterSlot>, i64)> = None;
+    for rows in 1..=clusters.len() {
+        let mut weights = shares.clone();
+        for _ in 0..WIDTH_PASSES {
+            let Some(candidate) = cluster_rows(clusters, &weights, area, &opts, frame, rows) else {
+                break;
+            };
+            weights = candidate.0.iter().map(|slot| f64::from(slot.rect.size.width.max(1))).collect();
+            if best.as_ref().is_none_or(|(_, covered)| candidate.1 > *covered) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best.map(|(slots, _)| slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,7 +321,7 @@ mod tests {
         slots.iter().map(|s| s.row).max().map_or(0, |max| max + 1)
     }
 
-    fn bounds(slots: &[OverviewSlot], label_strip: i32) -> (i32, i32, i32, i32) {
+    fn edges(slots: &[OverviewSlot], label_strip: i32) -> (i32, i32, i32, i32) {
         let top = slots.iter().map(|s| s.target.loc.y).min().unwrap();
         let bottom = slots.iter().map(|s| s.target.loc.y + s.target.size.height).max().unwrap() + label_strip;
         let left = slots.iter().map(|s| s.target.loc.x).min().unwrap();
@@ -263,7 +384,7 @@ mod tests {
                 }
             }
 
-            let (top, bottom, _, _) = bounds(&slots, 0);
+            let (top, bottom, _, _) = edges(&slots, 0);
             assert!((top - (1080 - bottom)).abs() <= 2, "n={n}: vertical");
             for row in 0..rows_used(&slots) {
                 let in_row: Vec<_> = slots.iter().filter(|s| s.row == row).collect();
@@ -349,7 +470,7 @@ mod tests {
         let padded = OverviewOptions { padding: 64, label_height: 28, label_offset: -14, ..opts() };
         for n in 1..=5usize {
             let slots = compute_overview_layout(&same(n), area(), &padded);
-            let (top, bottom, left, right) = bounds(&slots, 14);
+            let (top, bottom, left, right) = edges(&slots, 14);
             assert!(top >= 64 && 1080 - bottom >= 64 && left >= 64 && 1920 - right >= 64);
         }
 
@@ -376,5 +497,98 @@ mod tests {
             let inside = OverviewOptions { label_height: 40, label_offset: offset, ..base };
             assert_eq!(height_with(inside), plain);
         }
+    }
+
+    fn frame() -> ClusterFrame {
+        ClusterFrame { gap: 24, insets: Insets { top: 52, bottom: 2, left: 16, right: 16 }, min_width: 160 }
+    }
+
+    fn themed() -> OverviewOptions {
+        OverviewOptions { gap: 16, label_height: 28, label_offset: -14, padding: 32, max_scale: 0.92 }
+    }
+
+    fn apart(a: Rectangle, b: Rectangle) -> bool {
+        a.loc.x + a.size.width <= b.loc.x
+            || b.loc.x + b.size.width <= a.loc.x
+            || a.loc.y + a.size.height <= b.loc.y
+            || b.loc.y + b.size.height <= a.loc.y
+    }
+
+    fn within(outer: Rectangle, inner: Rectangle) -> bool {
+        inner.loc.x >= outer.loc.x
+            && inner.loc.y >= outer.loc.y
+            && inner.loc.x + inner.size.width <= outer.loc.x + outer.size.width
+            && inner.loc.y + inner.size.height <= outer.loc.y + outer.size.height
+    }
+
+    #[test]
+    fn clusters_never_overlap_and_stay_in_the_area_for_any_mix_of_windows() {
+        let shapes = [(800, 600), (1900, 1000), (420, 900), (300, 200), (2560, 400), (1200, 1180)];
+        let areas = [(1920, 880), (1366, 560), (2560, 1240), (1080, 1700), (1280, 420)];
+        for (width, height) in areas {
+            let area = Rectangle::from_loc_and_size(40, 190, width, height);
+            for groups in 1..=8usize {
+                for most in [1usize, 2, 5, 12] {
+                    let clusters: Vec<Vec<(WindowId, Size)>> = (0..groups)
+                        .map(|group| {
+                            (0..=(group * 7 + most) % most)
+                                .map(|n| shapes[(group * 3 + n) % shapes.len()])
+                                .map(|(w, h)| win(w, h))
+                                .collect()
+                        })
+                        .collect();
+                    let label = format!("{groups} groups of up to {most} in {width}x{height}");
+                    let Some(placed) = compute_cluster_layout(&clusters, area, &themed(), &frame()) else {
+                        assert!(height < 500 && groups > 6, "{label} did not fit");
+                        continue;
+                    };
+                    assert_eq!(placed.len(), groups, "{label}");
+                    for (at, (slot, windows)) in placed.iter().zip(&clusters).enumerate() {
+                        assert!(within(area, slot.rect), "{label}: {:?}", slot.rect);
+                        assert!(placed[..at].iter().all(|other| apart(other.rect, slot.rect)), "{label}");
+                        let ids: Vec<WindowId> = slot.windows.iter().map(|window| window.id).collect();
+                        assert_eq!(ids, windows.iter().map(|(id, _)| *id).collect::<Vec<_>>(), "{label}");
+                        for (n, window) in slot.windows.iter().enumerate() {
+                            let mut body = slot.rect.inset(frame().insets);
+                            body.size.height -= 14;
+                            assert!(within(body, window.target), "{label}: {window:?} in {body:?}");
+                            assert!(window.scale <= 0.92, "{label}");
+                            let earlier = &slot.windows[..n];
+                            assert!(earlier.iter().all(|other| apart(other.target, window.target)), "{label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cluster_rows_are_numbered_from_the_top_without_a_break() {
+        let clusters: Vec<Vec<(WindowId, Size)>> = [4, 1, 9, 2].into_iter().map(same).collect();
+        let area = Rectangle::from_loc_and_size(0, 0, 1920, 880);
+        let placed = compute_cluster_layout(&clusters, area, &themed(), &frame()).unwrap();
+        let mut tops: std::collections::BTreeMap<usize, i32> = std::collections::BTreeMap::new();
+        for window in placed.iter().flat_map(|slot| &slot.windows) {
+            let top = tops.entry(window.row).or_insert(i32::MAX);
+            *top = window.target.loc.y.min(*top);
+        }
+        assert!(tops.keys().copied().eq(0..tops.len()), "{tops:?}");
+        assert!(tops.values().is_sorted(), "{tops:?}");
+    }
+
+    #[test]
+    fn a_window_alone_in_its_cluster_is_no_smaller_than_one_of_many() {
+        let clusters = vec![same(9), same(1)];
+        let area = Rectangle::from_loc_and_size(0, 0, 1920, 880);
+        let placed = compute_cluster_layout(&clusters, area, &themed(), &frame()).unwrap();
+        assert!(placed[1].windows[0].scale >= placed[0].windows[0].scale);
+    }
+
+    #[test]
+    fn an_area_too_small_for_the_clusters_says_so() {
+        let clusters: Vec<Vec<(WindowId, Size)>> = (0..8).map(|_| same(2)).collect();
+        let area = Rectangle::from_loc_and_size(0, 0, 200, 90);
+        assert_eq!(compute_cluster_layout(&clusters, area, &themed(), &frame()), None);
+        assert_eq!(compute_cluster_layout(&[], area, &themed(), &frame()), None);
     }
 }

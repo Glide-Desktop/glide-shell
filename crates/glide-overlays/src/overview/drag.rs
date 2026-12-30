@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 use glide_layout::{WindowId, WorkspaceId};
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
+use super::Cluster;
+
 pub const SLOP: f64 = 6.0;
 pub const LIFTED_WIDTH: f64 = 240.0;
 pub const OVER_SHRINK: f64 = 0.8;
@@ -19,6 +21,7 @@ pub enum Target {
     Workspace(WorkspaceId),
     New,
     Edge(Side),
+    Cluster(Cluster),
     Page,
 }
 

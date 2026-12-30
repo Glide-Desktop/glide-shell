@@ -1,3 +1,5 @@
+mod groups;
+
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -1208,6 +1210,7 @@ impl GlideState {
                 id: state.id,
                 frame: logical_rect(state.frame_geometry()),
                 workspace: state.workspace_id,
+                group: self.layout.group_of(state.id),
             })
             .collect()
     }
@@ -1246,6 +1249,7 @@ impl GlideState {
             &self.overview_theme,
             self.layout.focused_window(),
             self.overview_workspaces(),
+            self.overview_clusters(&entries),
         );
         Some((ui, entries.len()))
     }
@@ -1257,8 +1261,10 @@ impl GlideState {
         let place = self.overview_place();
         let entries = self.overview_entries(place);
         let (workspaces, active, can_add) = self.overview_workspaces();
+        let clusters = self.overview_clusters(&entries);
         if let Some(ui) = self.overview.as_mut() {
             ui.set_workspaces(workspaces, active, can_add);
+            ui.set_clusters(clusters);
             ui.relayout(&entries, place);
         }
     }
@@ -1289,6 +1295,7 @@ impl GlideState {
         let target = match to {
             crate::overview::MoveTo::Workspace(id) => glide_layout::WorkspaceTarget::Id(id),
             crate::overview::MoveTo::New => glide_layout::WorkspaceTarget::New,
+            crate::overview::MoveTo::Cluster(cluster) => return self.overview_regroup(id, cluster),
         };
         self.finish_workspace_swipe();
         if !self.layout.move_window_to_workspace(id, target) {
@@ -3446,8 +3453,17 @@ impl GlideState {
         if !self.layout.move_window_to_workspace(id, target) {
             return;
         }
+        if follow {
+            self.follow_window(id);
+        } else {
+            self.reconcile_space();
+        }
+        self.sync_ext_workspaces();
+    }
+
+    fn follow_window(&mut self, id: glide_layout::WindowId) {
         let destination = self.layout.window_state(id).map(|state| state.workspace_id);
-        match destination.filter(|workspace| follow && *workspace != self.layout.active_workspace()) {
+        match destination.filter(|workspace| *workspace != self.layout.active_workspace()) {
             Some(workspace) if self.layout.is_shown(workspace) => {
                 self.layout.focus_window(id);
                 self.reconcile_space();
@@ -3462,7 +3478,6 @@ impl GlideState {
             }
             None => self.reconcile_space(),
         }
-        self.sync_ext_workspaces();
     }
 
     pub fn switch_workspace_animated(&mut self, target: glide_layout::WorkspaceTarget) {

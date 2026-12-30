@@ -822,6 +822,8 @@
   "windows.edge-snapping": true,
   "windows.grid-columns": 3,
   "windows.grid-rows": 2,
+  "windows.grouping": false,
+  "windows.new-window-group": "active",
   "workspaces.fixed": 0,
   "workspaces.new-window": "new-workspace"
 }

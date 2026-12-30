@@ -125,6 +125,7 @@ pub enum KeyAction {
     ScreenMirroring,
     RestoreShortcuts,
     DismissWindowMenu,
+    WindowMenu(crate::decoration::MenuKey),
     FocusDock,
     FocusTopBar,
     RunPrompt,
@@ -135,6 +136,7 @@ pub enum KeyAction {
     DockLeave,
     DockMenuNav(i32),
     DockMenuActivate,
+    DockRename(crate::topbar::FieldKey),
     Terminal,
     MoveWindowToNeighbour(bool),
     Shell(crate::topbar::TopbarAction),
@@ -394,6 +396,28 @@ fn dock_menu_shortcut(
         }
     }
     process_keyboard_shortcut(keybinds, modifiers, raw_syms, modified_sym)
+}
+
+const fn window_menu_key(sym: Keysym) -> Option<crate::decoration::MenuKey> {
+    use crate::decoration::MenuKey;
+    match sym {
+        Keysym::Up => Some(MenuKey::Up),
+        Keysym::Down => Some(MenuKey::Down),
+        Keysym::Right => Some(MenuKey::Into),
+        Keysym::Left => Some(MenuKey::Back),
+        Keysym::Return | Keysym::KP_Enter => Some(MenuKey::Pick),
+        _ => None,
+    }
+}
+
+fn dock_rename_shortcut(modifiers: &ModifiersState, raw_syms: &[Keysym], modified_sym: Keysym) -> KeyAction {
+    let matches = |sym: Keysym| modified_sym == sym || raw_syms.contains(&sym);
+    let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.logo;
+    let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.logo;
+    crate::topbar::field_key(ctrl_only, plain, modified_sym.key_char(), matches)
+        .map(KeyAction::DockRename)
+        .or_else(|| vt_switch_shortcut(raw_syms, modified_sym))
+        .unwrap_or(KeyAction::None)
 }
 
 const fn keeps_dock_focus(action: &KeyAction) -> bool {
@@ -1763,6 +1787,7 @@ impl GlideState {
         let popup = self.topbar.open_popup();
         let dock_menu = self.dock.menu_rect().is_some();
         let dock_keys = self.dock.keyboard_active();
+        let dock_renaming = self.dock.is_renaming() && !self.layout.overview_active();
         let power_open = self.power_dialog_open();
         let picker_open = self.picker_active();
         let share_open = self.share_picker_active();
@@ -1774,6 +1799,7 @@ impl GlideState {
             .window_map
             .values()
             .any(|window| window.try_decoration_state().is_some_and(|deco| deco.header.is_menu_open()));
+        let window_menu_keys = window_menu_open && self.layout.grouping();
         let switcher_mode = self.switcher.as_ref().map_or(crate::switcher::Mode::Apps, crate::switcher::Switcher::mode);
         let greeter_active = self.greeter.is_some();
         let layout_before = self.active_layout_index();
@@ -1872,6 +1898,10 @@ impl GlideState {
                         Some(switcher_active_shortcut(modifiers, syms, sym, switcher_mode))
                     } else if window_menu_open && (sym == Keysym::Escape || syms.contains(&Keysym::Escape)) {
                         Some(KeyAction::DismissWindowMenu)
+                    } else if window_menu_keys && let Some(key) = window_menu_key(sym) {
+                        Some(KeyAction::WindowMenu(key))
+                    } else if dock_renaming && !exclusive {
+                        Some(dock_rename_shortcut(modifiers, syms, sym))
                     } else if replying && !exclusive {
                         Some(reply_active_shortcut(&keybinds, modifiers, syms, sym))
                     } else if launcher_open && !exclusive {
@@ -2069,11 +2099,13 @@ impl GlideState {
             }
             KeyAction::OpenWindowMenu => {
                 if let Some(focused) = self.layout.focused_window()
-                    && let Some(window) = self.window_map.get(&focused)
-                    && let Some(mut deco) = window.try_decoration_state_mut()
+                    && let Some(window) = self.window_map.get(&focused).cloned()
                 {
-                    tracing::info!(focused = ?focused, "opening titlebar menu via keybind");
-                    deco.header.open_menu_at_default_position();
+                    self.offer_groups(&window);
+                    if let Some(mut deco) = window.try_decoration_state_mut() {
+                        tracing::info!(focused = ?focused, "opening titlebar menu via keybind");
+                        deco.header.open_menu_at_default_position();
+                    }
                 }
                 self.queue_redraw();
             }
@@ -2285,6 +2317,7 @@ impl GlideState {
                     self.queue_redraw();
                 }
             }
+            KeyAction::WindowMenu(key) => self.window_menu_step(key),
             KeyAction::RunPrompt => self.open_run_prompt(),
             KeyAction::EmojiPicker => self.open_emoji_picker(),
             KeyAction::FocusDock
@@ -2295,6 +2328,7 @@ impl GlideState {
             | KeyAction::DockLeave
             | KeyAction::DockMenuNav(_)
             | KeyAction::DockMenuActivate => self.run_shell_focus_action(&action),
+            KeyAction::DockRename(key) => self.run_dock_rename(key),
             KeyAction::Tile(side) => self.tile_focused(side),
             KeyAction::TileCell(cell) => self.tile_focused_to(cell),
             KeyAction::TileMaximize => self.maximize_focused(),
@@ -2839,6 +2873,22 @@ impl GlideState {
         pointer.frame(self);
     }
 
+    fn window_menu_step(&mut self, key: crate::decoration::MenuKey) {
+        use crate::decoration::DecorationAction;
+        let picked = self.window_map.values().find_map(|window| {
+            let mut deco = window.try_decoration_state_mut().filter(|deco| deco.header.is_menu_open())?;
+            Some((window.clone(), deco.header.on_menu_key(key)))
+        });
+        self.queue_redraw();
+        match picked {
+            Some((window, Some(DecorationAction::Run(item)))) => {
+                crate::decoration::run_menu_item(self, &window, item);
+            }
+            Some((window, Some(DecorationAction::Regroup(to)))) => self.regroup_from_menu(&window, to),
+            _ => {}
+        }
+    }
+
     fn dismiss_window_menus(&mut self, target: Option<&crate::focus::PointerFocusTarget>) -> bool {
         let mut dismissed = false;
         for window in self.space.elements() {
@@ -3251,6 +3301,9 @@ impl GlideState {
                 self.run_dock_menu_item(index, item);
             }
             self.queue_redraw();
+            return true;
+        }
+        if self.dock.is_renaming() && self.dock.menu_rect().is_some_and(|rect| rect.to_f64().contains(pos)) {
             return true;
         }
         let menu_closed = self.dock.close_menu();

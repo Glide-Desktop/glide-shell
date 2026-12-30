@@ -162,9 +162,10 @@ impl XdgShellHandler for GlideState {
         let Some(id) = self.window_id_for_surface(surface.wl_surface()) else {
             return;
         };
-        let Some(window) = self.window_map.get(&id) else {
+        let Some(window) = self.window_map.get(&id).cloned() else {
             return;
         };
+        self.offer_groups(&window);
         let Some(mut deco) = window.try_decoration_state_mut() else {
             return;
         };

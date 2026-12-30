@@ -29,6 +29,9 @@ const CLOSE_INSET: i32 = 6;
 const CLOSE_GLYPH: f32 = 8.0;
 const CLOSE_STROKE: f32 = 1.6;
 const RISE: f64 = 6.0;
+const TITLE_H: i32 = 20;
+const TITLE_GAP: i32 = glide_theme::spacing::SP2;
+const COUNT_GAP: i32 = 4;
 const MAX_THUMBS: usize = 6;
 const MINIMIZED_ALPHA: f32 = 0.55;
 const RADIUS: f32 = glide_theme::shape::R3;
@@ -91,7 +94,7 @@ fn fitted((width, height): (i32, i32)) -> (i32, i32) {
 }
 
 #[must_use]
-pub fn layout(windows: &[PreviewWindow], tile: Rect, lift: i32, area: Rect) -> PreviewLayout {
+pub fn layout(windows: &[PreviewWindow], head: Option<i32>, tile: Rect, lift: i32, area: Rect) -> PreviewLayout {
     let room = area.size.w - EDGE_MARGIN * 2 - PAD * 2;
     let mut boxes: Vec<(u64, (i32, i32), i32)> = Vec::new();
     let mut used = 0;
@@ -105,8 +108,10 @@ pub fn layout(windows: &[PreviewWindow], tile: Rect, lift: i32, area: Rect) -> P
         used = next;
         boxes.push((window.id, content, width));
     }
-    let width = PAD * 2 + used;
-    let height = PAD + THUMB_H + LABEL_GAP + LABEL_H + PAD;
+    let inner = used.max(head.unwrap_or(0).min(room));
+    let head = if head.is_some() { TITLE_H + TITLE_GAP } else { 0 };
+    let width = PAD * 2 + inner;
+    let height = PAD + head + THUMB_H + LABEL_GAP + LABEL_H + PAD;
     let min_x = area.loc.x + EDGE_MARGIN;
     let max_x = (area.loc.x + area.size.w - EDGE_MARGIN - width).max(min_x);
     let x = (tile.loc.x + (tile.size.w - width) / 2).clamp(min_x, max_x);
@@ -114,7 +119,8 @@ pub fn layout(windows: &[PreviewWindow], tile: Rect, lift: i32, area: Rect) -> P
     let panel = rect(x, y, width, height);
     let bridge_top = y + height;
     let bridge = rect(tile.loc.x, bridge_top, tile.size.w, (tile.loc.y + tile.size.h - bridge_top).max(0));
-    let mut cursor = x + PAD;
+    let mut cursor = x + PAD + (inner - used) / 2;
+    let y = y + head;
     let thumbs = boxes
         .into_iter()
         .map(|(id, (content_w, content_h), box_w)| {
@@ -130,13 +136,14 @@ pub fn layout(windows: &[PreviewWindow], tile: Rect, lift: i32, area: Rect) -> P
     PreviewLayout { panel, bridge, thumbs }
 }
 
-type PanelKey = (Vec<(u64, String, bool, i32)>, u64, i32);
+type PanelKey = (Vec<(u64, String, bool, i32)>, Option<(String, String)>, u64, i32);
 
 #[derive(Debug)]
 pub struct Preview {
     pub index: usize,
     pub app_id: String,
     windows: Vec<PreviewWindow>,
+    title: Option<(String, String)>,
     reveal: glide_ui::Reveal,
     hover: glide_ui::HoverAnimation<u64>,
     hovered: Option<PreviewHit>,
@@ -157,6 +164,7 @@ impl Preview {
             index,
             app_id,
             windows,
+            title: None,
             reveal,
             hover: glide_ui::HoverAnimation::default(),
             hovered: None,
@@ -182,6 +190,20 @@ impl Preview {
         self.swap = glide_ui::Tween::at(0.35);
         self.swap.retarget(1.0, t2(), ease_out);
         true
+    }
+
+    pub fn set_title(&mut self, title: Option<(String, String)>) -> bool {
+        let changed = self.title != title;
+        self.title = title;
+        changed
+    }
+
+    #[must_use]
+    pub fn title_width(&self) -> Option<i32> {
+        let (name, count) = self.title.as_ref()?;
+        let painter = glide_paint::current();
+        let width = |text: &str, style| glide_shell::popup_menu::text_px(&painter, text, style);
+        Some(width(name, &glide_theme::TextStyle::HEAD) + COUNT_GAP + width(count, &glide_theme::TextStyle::CAP))
     }
 
     #[must_use]
@@ -268,7 +290,7 @@ fn panel_key(preview: &Preview, layout: &PreviewLayout, revision: u64, scale: i3
             Some((thumb.id, window.title.clone(), window.minimized, thumb.frame.size.w))
         })
         .collect();
-    (labels, revision, scale)
+    (labels, preview.title.clone(), revision, scale)
 }
 
 fn panel_canvas(
@@ -277,6 +299,15 @@ fn panel_canvas(
     let panel = layout.panel;
     let mut c = Canvas::popover((panel.size.w, panel.size.h), scale, RADIUS, theme.menu_background, theme.menu_border)?;
     let local = |area: Rect| rect(area.loc.x - panel.loc.x, area.loc.y - panel.loc.y, area.size.w, area.size.h);
+    if let Some((name, count)) = &preview.title {
+        let (head, note) = (&glide_theme::TextStyle::HEAD, &glide_theme::TextStyle::CAP);
+        let end = panel.size.w - PAD;
+        let count_w = glide_shell::popup_menu::text_px(painter, count, note);
+        let name_w = glide_shell::popup_menu::text_px(painter, name, head).min(end - PAD - COUNT_GAP - count_w);
+        c.text(painter, (PAD, PAD + name_w, PAD, PAD + TITLE_H), TextAlign::Left, name, theme.menu_text, head);
+        let beside = (PAD + name_w + COUNT_GAP, end, PAD, PAD + TITLE_H);
+        c.text(painter, beside, TextAlign::Left, count, theme.fallback_text, note);
+    }
     for thumb in &layout.thumbs {
         let Some(window) = preview.windows.iter().find(|window| window.id == thumb.id) else {
             continue;
@@ -444,7 +475,7 @@ mod tests {
     #[test]
     fn the_panel_sits_above_its_tile_and_every_thumb_keeps_its_windows_shape() {
         let windows = [window(1, (1600, 900)), window(2, (400, 800))];
-        let layout = layout(&windows, tile(), 4, area());
+        let layout = layout(&windows, None, tile(), 4, area());
         let panel = layout.panel;
         assert_eq!(panel.loc.y + panel.size.h, tile().loc.y - 4 - ANCHOR_GAP);
         assert_eq!(panel.loc.x + panel.size.w / 2, tile().loc.x + tile().size.w / 2, "centred on the tile");
@@ -463,19 +494,19 @@ mod tests {
     #[test]
     fn the_panel_stays_on_screen_and_drops_what_does_not_fit() {
         let edge = rect(4, 1000, 56, 56);
-        let layout = layout(&[window(1, (800, 600))], edge, 0, area());
+        let layout = layout(&[window(1, (800, 600))], None, edge, 0, area());
         assert_eq!(layout.panel.loc.x, EDGE_MARGIN);
         let many: Vec<PreviewWindow> = (0..10).map(|id| window(id, (1600, 900))).collect();
-        assert_eq!(super::layout(&many, tile(), 0, area()).thumbs.len(), MAX_THUMBS);
+        assert_eq!(super::layout(&many, None, tile(), 0, area()).thumbs.len(), MAX_THUMBS);
         let narrow = rect(0, 0, 500, 1080);
-        let squeezed = super::layout(&many, rect(200, 1000, 56, 56), 0, narrow);
+        let squeezed = super::layout(&many, None, rect(200, 1000, 56, 56), 0, narrow);
         assert!(squeezed.panel.size.w <= narrow.size.w - EDGE_MARGIN * 2);
         assert!(!squeezed.thumbs.is_empty());
     }
 
     #[test]
     fn the_pointer_can_travel_from_tile_to_panel_and_hits_resolve_to_windows_or_close() {
-        let layout = layout(&[window(7, (1280, 720))], tile(), 4, area());
+        let layout = layout(&[window(7, (1280, 720))], None, tile(), 4, area());
         let gap = Point::from((f64::from(tile().loc.x + 10), f64::from(tile().loc.y - 2)));
         assert!(layout.keeps(gap), "the gap between tile and panel is bridged");
         let thumb = &layout.thumbs[0];
@@ -524,7 +555,8 @@ mod tests {
                 },
             ];
             let preview = Preview::new(0, "mail".into(), windows);
-            let layout = layout(preview.windows(), rect(300, 400, 56, 56), 4, rect(0, 0, 800, 480));
+            let layout =
+                layout(preview.windows(), preview.title_width(), rect(300, 400, 56, 56), 4, rect(0, 0, 800, 480));
             let origin = layout.panel.loc;
             let (w, h) = ((layout.panel.size.w * scale) as u32, (layout.panel.size.h * scale) as u32);
             let mut image = Image::new(w + 64, h + 64).expect("image");

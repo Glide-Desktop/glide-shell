@@ -146,6 +146,9 @@ impl PointerTarget<GlideState> for Decoration {
 
     fn button(&self, seat: &Seat<GlideState>, data: &mut GlideState, event: &ButtonEvent) {
         release_held_grab_button(&self.0, event);
+        if event.state == ButtonState::Pressed && event.button == 0x111 {
+            data.offer_groups(&self.0);
+        }
         let action = self.0.try_decoration_state_mut().and_then(|mut deco| deco.header.on_button(event));
 
         match action {
@@ -162,6 +165,7 @@ impl PointerTarget<GlideState> for Decoration {
                 }
             }
             Some(DecorationAction::Run(item)) => run_menu_item(data, &self.0, item),
+            Some(DecorationAction::Regroup(to)) => data.regroup_from_menu(&self.0, to),
             Some(DecorationAction::StartMove) => start_move(seat, data, &self.0, event),
             Some(DecorationAction::StartResize(edges)) => {
                 start_resize(seat, data, &self.0, event, edges);

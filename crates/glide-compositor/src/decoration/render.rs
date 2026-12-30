@@ -68,13 +68,19 @@ pub fn frame_buffers(window: &GlideWindow, painter: &Painter, scale: i32) -> Vec
         return out;
     };
 
-    if let Some(buf) = &buffers.menu {
-        let t = header.menu_open_progress();
+    let submenu_t = header.submenu_open_progress().min(header.menu_open_progress());
+    for (buf, rect, t) in [
+        (&buffers.submenu, header.submenu_rect(), submenu_t),
+        (&buffers.menu, header.menu_panel_rect(), header.menu_open_progress()),
+    ] {
+        let Some(buf) = buf else {
+            continue;
+        };
         let rise = (super::MENU_OPEN_RISE * (1.0 - t)).round() as i32;
         let scale = super::MENU_OPEN_SCALE + (1.0 - super::MENU_OPEN_SCALE) * t;
         out.push(DecorationBuffer {
             buf: buf.clone(),
-            offset: Point::from((header.menu_x, header.height + rise)),
+            offset: Point::from((rect.loc.x, rect.loc.y + rise)),
             alpha: t as f32,
             scale: (t < 1.0).then_some(scale),
             overlay: true,

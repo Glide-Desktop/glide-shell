@@ -1,4 +1,8 @@
+mod groups;
+
 use std::collections::HashMap;
+
+pub use groups::Group;
 
 use crate::ids::{OutputId, WindowId, WorkspaceId};
 use glide_geom::{Insets, Point, Rectangle, Size};
@@ -210,6 +214,9 @@ pub struct Layout {
     anchors: HashMap<WindowId, Point>,
     fixed: Option<usize>,
     unsettled: HashMap<WindowId, Assigned>,
+    groups: Vec<Group>,
+    grouping: bool,
+    new_windows_join: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +259,9 @@ impl Layout {
             anchors: HashMap::new(),
             fixed: None,
             unsettled: HashMap::new(),
+            groups: Vec::new(),
+            grouping: false,
+            new_windows_join: true,
         }
     }
 
@@ -388,6 +398,9 @@ impl Layout {
             if let Some(state) = self.windows.get_mut(id) {
                 state.workspace_id = into;
             }
+        }
+        for group in self.groups.iter_mut().filter(|group| group.workspace == last.id) {
+            group.workspace = into;
         }
         if let Some(target) = self.workspace_mut(into) {
             target.windows.extend(last.windows.iter().copied());
@@ -575,6 +588,7 @@ impl Layout {
                 state.workspace_id = to;
             }
         }
+        self.prune_groups();
     }
 
     #[must_use]
@@ -842,8 +856,9 @@ impl Layout {
 
         state.workspace_id = target_id;
 
-        self.carry_between_outputs(w, old_ws_id, target_id);
+        self.carry_between_outputs(w, self.workspace_output(old_ws_id), self.workspace_output(target_id));
         self.detach(w, old_ws_id);
+        self.prune_groups();
 
         if let Some(target_ws) = self.workspace_mut(target_id) {
             target_ws.windows.push(w);
@@ -921,6 +936,9 @@ impl Layout {
             }
             Assigned::Fresh | Assigned::ByPolicy => {}
         }
+        if let Some(group) = self.group_to_join(state, assigned) {
+            return Home::Existing(group.workspace);
+        }
         let not_its_own = |id: &WindowId| self.windows.get(id).is_none_or(|other| other.parent != Some(state.id));
         let crowded = self.workspace(self.active).is_some_and(|ws| ws.windows.iter().any(not_its_own));
         if self.policy == NewWindowPolicy::NewWorkspace && self.fixed.is_none() && crowded {
@@ -946,7 +964,14 @@ impl Layout {
 
     fn settle(&mut self, w: WindowId, assigned: Assigned) {
         let owner = self.output_for_window(w).map(|output| output.id);
-        if owner.is_some() {
+        let group = self.windows.get(&w).and_then(|state| self.group_to_join(state, assigned));
+        let group = group.map(|group| (group.id, self.workspace_output(group.workspace)));
+        if let Some((_, there)) = group {
+            self.carry_between_outputs(w, owner, there);
+            if let Some(output) = self.outputs.iter().find(|output| Some(output.id) == there && there != owner) {
+                self.anchors.insert(w, output.work_area.center());
+            }
+        } else if owner.is_some() {
             self.enter(owner);
         }
         let Some(home) = self.windows.get(&w).map(|state| self.joins(state, assigned)) else {
@@ -967,6 +992,9 @@ impl Layout {
         }
         if let Some(ws) = self.workspace_mut(ws_id) {
             ws.windows.push(w);
+        }
+        if let Some((group, _)) = group {
+            self.add_to_group(group, w);
         }
         let mut followers: Vec<WindowId> = self
             .windows
@@ -1058,6 +1086,7 @@ impl Layout {
         if let Some(state) = self.windows.get_mut(&w) {
             state.parent = parent;
         }
+        self.prune_groups();
     }
 
     fn centered_over_parent(&self, parent: WindowId, content_size: Size, insets: Insets) -> Option<Rectangle> {
@@ -1295,6 +1324,7 @@ impl Layout {
                 other.parent = state.parent;
             }
         }
+        self.prune_groups();
         if self.unsettled.remove(&w).is_some() {
             return true;
         }
@@ -1413,6 +1443,7 @@ impl Layout {
             state.workspace_id = to;
         }
         self.detach(w, from);
+        self.prune_groups();
         if let Some(ws) = self.workspace_mut(to) {
             ws.windows.push(w);
         }
@@ -1421,9 +1452,9 @@ impl Layout {
         }
     }
 
-    fn carry_between_outputs(&mut self, w: WindowId, from: WorkspaceId, to: WorkspaceId) {
+    fn carry_between_outputs(&mut self, w: WindowId, from: Option<OutputId>, to: Option<OutputId>) {
         let find = |owner: Option<OutputId>| self.outputs.iter().find(|output| Some(output.id) == owner).cloned();
-        let (Some(old), Some(new)) = (find(self.workspace_output(from)), find(self.workspace_output(to))) else {
+        let (Some(old), Some(new)) = (find(from), find(to)) else {
             return;
         };
         if old.id == new.id {
@@ -1568,6 +1599,7 @@ impl Layout {
                     ws.windows.push(id);
                 }
             }
+            self.prune_groups();
             return was_active;
         }
         false

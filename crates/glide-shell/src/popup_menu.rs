@@ -12,6 +12,8 @@ pub const WIDTH: i32 = 224;
 pub const PADDING: i32 = glide_theme::spacing::SP1;
 pub const ROW_HEIGHT: i32 = 34;
 pub const HEADER_HEIGHT: i32 = 35;
+const SPLIT_MARGIN: i32 = glide_theme::spacing::SP1;
+pub const SPLIT_HEIGHT: i32 = SPLIT_MARGIN * 2 + 1;
 pub const ROW_PAD_X: i32 = glide_theme::spacing::SP3;
 pub const GAP: i32 = glide_theme::spacing::SP2;
 pub const EDGE_MARGIN: i32 = glide_theme::spacing::SP2;
@@ -102,9 +104,31 @@ pub fn text_px(painter: &glide_paint::Painter, text: &str, style: &glide_theme::
     painter.text_width_styled(text, style).ceil() as i32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub rows: usize,
+    pub header: bool,
+    pub split: Option<usize>,
+}
+
+impl From<usize> for Shape {
+    fn from(rows: usize) -> Self {
+        Self { rows, header: true, split: None }
+    }
+}
+
+impl Shape {
+    fn row_top(self, row: usize) -> i32 {
+        let header = if self.header { HEADER_HEIGHT } else { 0 };
+        let split = if self.split.is_some_and(|split| split <= row) { SPLIT_HEIGHT } else { 0 };
+        PADDING + header + i32::try_from(row).unwrap_or(0) * ROW_HEIGHT + split
+    }
+}
+
 #[must_use]
-pub fn height(rows: usize) -> i32 {
-    PADDING * 2 + HEADER_HEIGHT + i32::try_from(rows).unwrap_or(0) * ROW_HEIGHT
+pub fn height(shape: impl Into<Shape>) -> i32 {
+    let shape = shape.into();
+    shape.row_top(shape.rows) + PADDING
 }
 
 #[must_use]
@@ -115,9 +139,9 @@ pub fn rows_fitting_above(anchor: Rectangle<i32, Logical>, area: Rectangle<i32, 
 
 #[must_use]
 pub fn place_above(
-    anchor: Rectangle<i32, Logical>, area: Rectangle<i32, Logical>, rows: usize,
+    anchor: Rectangle<i32, Logical>, area: Rectangle<i32, Logical>, shape: impl Into<Shape>,
 ) -> Rectangle<i32, Logical> {
-    let height = height(rows);
+    let height = height(shape);
     let min_x = area.loc.x + EDGE_MARGIN;
     let max_x = (area.loc.x + area.size.w - EDGE_MARGIN - WIDTH).max(min_x);
     let x = (anchor.loc.x + (anchor.size.w - WIDTH) / 2).clamp(min_x, max_x);
@@ -126,45 +150,48 @@ pub fn place_above(
 }
 
 #[must_use]
-pub fn row_rect(menu: Rectangle<i32, Logical>, row: usize) -> Rectangle<i32, Logical> {
-    let row = i32::try_from(row).unwrap_or(0);
+pub fn row_rect(menu: Rectangle<i32, Logical>, shape: impl Into<Shape>, row: usize) -> Rectangle<i32, Logical> {
     Rectangle::new(
-        Point::from((menu.loc.x + PADDING, menu.loc.y + PADDING + HEADER_HEIGHT + row * ROW_HEIGHT)),
+        Point::from((menu.loc.x + PADDING, menu.loc.y + shape.into().row_top(row))),
         Size::from((WIDTH - PADDING * 2, ROW_HEIGHT)),
     )
 }
 
 #[must_use]
-pub fn row_at(menu: Rectangle<i32, Logical>, rows: usize, pos: Point<f64, Logical>) -> Option<usize> {
-    (0..rows).find(|row| row_rect(menu, *row).to_f64().contains(pos))
+pub fn row_at(menu: Rectangle<i32, Logical>, shape: impl Into<Shape>, pos: Point<f64, Logical>) -> Option<usize> {
+    let shape = shape.into();
+    (0..shape.rows).find(|row| row_rect(menu, shape, *row).to_f64().contains(pos))
 }
 
 #[must_use]
 pub fn draw(
-    painter: &glide_paint::Painter, colors: &MenuColors, title: &str, rows: &[MenuRow], hovered: Option<usize>,
+    painter: &glide_paint::Painter, colors: &MenuColors, title: &str, rows: &[MenuRow], shape: impl Into<Shape>,
     scale: i32,
 ) -> Option<MemoryRenderBuffer> {
-    Some(paint(painter, colors, title, rows, hovered, scale)?.finish())
+    Some(paint(painter, colors, title, rows, shape.into(), scale)?.finish())
 }
 
 fn paint(
-    painter: &glide_paint::Painter, colors: &MenuColors, title: &str, rows: &[MenuRow], hovered: Option<usize>,
-    scale: i32,
+    painter: &glide_paint::Painter, colors: &MenuColors, title: &str, rows: &[MenuRow], shape: Shape, scale: i32,
 ) -> Option<Canvas<'static>> {
-    let (w, h) = (WIDTH, height(rows.len()));
+    let (w, h) = (WIDTH, height(shape));
     let mut c = Canvas::popover((w, h), scale.max(1), RADIUS, colors.background, colors.border)?;
     let (left, right) = (PADDING + ROW_PAD_X, w - PADDING - ROW_PAD_X);
     let text_left = if rows.iter().any(|row| row.glyph.is_some()) { left + GLYPH + GLYPH_GAP } else { left };
-    let head = (left, right, PADDING, PADDING + HEADER_HEIGHT);
-    c.text(painter, head, TextAlign::Left, title, colors.text_muted, &glide_theme::TextStyle::CAP);
     let sp1 = glide_theme::spacing::SP1;
-    c.fill(rect(PADDING + sp1, PADDING + HEADER_HEIGHT - 1, w - PADDING * 2 - sp1 * 2, 1), colors.border, 0.0);
+    if shape.header {
+        let head = (left, right, PADDING, PADDING + HEADER_HEIGHT);
+        c.text(painter, head, TextAlign::Left, title, colors.text_muted, &glide_theme::TextStyle::CAP);
+        c.fill(rect(PADDING + sp1, PADDING + HEADER_HEIGHT - 1, w - PADDING * 2 - sp1 * 2, 1), colors.border, 0.0);
+    }
+    if let Some(split) = shape.split {
+        let line = shape.row_top(split) - SPLIT_MARGIN - 1;
+        let inset = PADDING + glide_theme::spacing::SP2;
+        c.fill(rect(inset, line, w - inset * 2, 1), colors.border, 0.0);
+    }
 
     for (row, item) in rows.iter().enumerate() {
-        let top = PADDING + HEADER_HEIGHT + i32::try_from(row).unwrap_or(0) * ROW_HEIGHT;
-        if hovered == Some(row) {
-            c.fill(rect(PADDING, top, w - PADDING * 2, ROW_HEIGHT), colors.item_hover, ROW_RADIUS);
-        }
+        let top = shape.row_top(row);
         let color = if item.danger {
             colors.text_danger
         } else if item.muted {
@@ -266,8 +293,8 @@ mod tests {
             MenuGlyph::Hide,
             MenuGlyph::Quit,
         ] {
-            let plain = paint(&painter, &colors, "App", &[row("", None)], None, 1).expect("canvas");
-            let drawn = paint(&painter, &colors, "App", &[row("", Some(glyph))], None, 1).expect("canvas");
+            let plain = paint(&painter, &colors, "App", &[row("", None)], 1.into(), 1).expect("canvas");
+            let drawn = paint(&painter, &colors, "App", &[row("", Some(glyph))], 1.into(), 1).expect("canvas");
             assert_ne!(plain.buf, drawn.buf, "{glyph:?} leaves a mark");
         }
     }
@@ -302,7 +329,7 @@ mod tests {
             for (column, with_glyphs) in [false, true].into_iter().enumerate() {
                 let rows: Vec<MenuRow> =
                     entries.iter().map(|(label, glyph)| row(label, with_glyphs.then_some(*glyph))).collect();
-                let menu = paint(&painter, &colors, "Firefox", &rows, Some(3), scale).expect("menu");
+                let menu = paint(&painter, &colors, "Firefox", &rows, rows.len().into(), scale).expect("menu");
                 let x = pad + i32::try_from(column).unwrap_or(0) * (WIDTH + gap);
                 sheet.blit(&menu.buf, rect(x, pad, WIDTH, menu_h));
             }
@@ -319,10 +346,24 @@ mod tests {
         let header = Point::from((f64::from(menu.loc.x) + 20.0, f64::from(menu.loc.y + PADDING) + 5.0));
         assert_eq!(row_at(menu, 2, header), None);
         for row in 0..2 {
-            let rect = row_rect(menu, row);
+            let rect = row_rect(menu, 2, row);
             let centre =
                 Point::from((f64::from(rect.loc.x + rect.size.w / 2), f64::from(rect.loc.y + rect.size.h / 2)));
             assert_eq!(row_at(menu, 2, centre), Some(row));
         }
+    }
+
+    #[test]
+    fn a_line_between_rows_pushes_the_rest_down_and_hits_nothing() {
+        let shape = Shape { rows: 4, header: false, split: Some(3) };
+        assert_eq!(height(shape), PADDING * 2 + 4 * ROW_HEIGHT + SPLIT_HEIGHT);
+        let menu = place_above(Rectangle::new(Point::from((500, 900)), Size::from((42, 42))), area(), shape);
+        assert_eq!(row_rect(menu, shape, 0).loc.y, menu.loc.y + PADDING, "no header above the first row");
+        let (above, below) = (row_rect(menu, shape, 2), row_rect(menu, shape, 3));
+        assert_eq!(below.loc.y - above.loc.y, ROW_HEIGHT + SPLIT_HEIGHT);
+        let at = |y: i32| Point::from((f64::from(menu.loc.x + 40), f64::from(y)));
+        assert_eq!(row_at(menu, shape, at(below.loc.y - SPLIT_MARGIN)), None);
+        assert_eq!(row_at(menu, shape, at(below.loc.y + 1)), Some(3));
+        assert_eq!(below.loc.y + ROW_HEIGHT + PADDING, menu.loc.y + menu.size.h);
     }
 }

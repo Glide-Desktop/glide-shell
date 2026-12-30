@@ -893,11 +893,27 @@ pub struct WindowsConfig {
     pub edge_snapping: bool,
     pub grid_columns: u8,
     pub grid_rows: u8,
+    pub grouping: bool,
+    pub new_window_group: NewWindowGroup,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum NewWindowGroup {
+    #[default]
+    Active,
+    None,
 }
 
 impl Default for WindowsConfig {
     fn default() -> Self {
-        Self { edge_snapping: true, grid_columns: 3, grid_rows: 2 }
+        Self {
+            edge_snapping: true,
+            grid_columns: 3,
+            grid_rows: 2,
+            grouping: false,
+            new_window_group: NewWindowGroup::Active,
+        }
     }
 }
 
@@ -1219,6 +1235,10 @@ impl Config {
         if state.layout.set_fixed_workspaces(fixed) {
             state.reconcile_space();
             state.sync_ext_workspaces();
+        }
+        let new_windows_join = self.windows.new_window_group == NewWindowGroup::Active;
+        if state.layout.set_grouping(self.windows.grouping, new_windows_join) {
+            state.reconcile_space();
         }
         state.edge_snapping = self.windows.edge_snapping;
         state.session.snap_grid = (self.windows.grid_columns.clamp(1, 12), self.windows.grid_rows.clamp(1, 12));
@@ -2068,6 +2088,8 @@ new-window = "active-workspace"
 
 [windows]
 edge-snapping = false
+grouping = true
+new-window-group = "none"
 
 [animations]
 enabled = true
@@ -2196,6 +2218,10 @@ action = { exec = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle" }
         assert!(!config.overview.label);
         assert!(config.overview.hot_corner);
         assert!(!config.windows.edge_snapping);
+        assert!(config.windows.grouping);
+        assert_eq!(config.windows.new_window_group, NewWindowGroup::None);
+        assert!(!WindowsConfig::default().grouping, "grouping is asked for");
+        assert_eq!(WindowsConfig::default().new_window_group, NewWindowGroup::Active);
         assert!((config.dock.theme.hover_scale - 1.2).abs() < f64::EPSILON);
         assert_eq!(config.dock.theme.hover_lift, 6);
         assert_eq!(config.dock.theme.bottom_margin, 16);

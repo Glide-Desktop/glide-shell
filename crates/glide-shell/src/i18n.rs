@@ -6,6 +6,17 @@ glide_app::catalogue! {
     PinToDock => "Pin to Dock", "Закріпити в доку";
     UnpinFromDock => "Unpin from Dock", "Відкріпити від дока";
     CloseAllWindows => "Close All Windows", "Закрити всі вікна";
+    GroupLabel => "Group", "Група";
+    GroupNumbered => "Group {n}", "Група {n}";
+    GroupNew => "New Group", "Нова група";
+    GroupNone => "No Group", "Без групи";
+    GroupHide => "Hide Group", "Сховати групу";
+    GroupShow => "Show Group", "Показати групу";
+    GroupRename => "Rename", "Перейменувати";
+    GroupDissolve => "Ungroup", "Розпустити групу";
+    GroupWindowsOne => "{n} window", "{n} вікно";
+    GroupWindowsFew => "{n} windows", "{n} вікна";
+    GroupWindowsMany => "{n} windows", "{n} вікон";
     Applications => "Applications", "Застосунки";
     InputSettings => "Input Settings", "Налаштування вводу";
     Notifications => "Notifications", "Сповіщення";
@@ -780,6 +791,12 @@ pub fn plural(count: u64, keys: [Key; 3]) -> String {
     plural_key(lang, count, keys).text(lang).replace("{n}", &count.to_string())
 }
 
+#[must_use]
+pub fn window_count(count: usize) -> String {
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    plural(count, [Key::GroupWindowsOne, Key::GroupWindowsFew, Key::GroupWindowsMany])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalDay {
     pub minute_of_day: u64,
@@ -959,6 +976,15 @@ mod tests {
         );
         assert_eq!(plural_key(Lang::En, 1, cycles).en(), "cycle");
         assert_eq!(plural_key(Lang::En, 2, cycles).en(), "cycles");
+    }
+
+    #[test]
+    fn the_windows_of_a_group_are_counted_in_both_languages() {
+        let windows = [Key::GroupWindowsOne, Key::GroupWindowsFew, Key::GroupWindowsMany];
+        let count = |lang: Lang, n: u64| plural_key(lang, n, windows).text(lang).replace("{n}", &n.to_string());
+        let uk = [1, 2, 4, 5, 11, 21, 23, 112].map(|n| count(Lang::Uk, n));
+        assert_eq!(uk, ["1 вікно", "2 вікна", "4 вікна", "5 вікон", "11 вікон", "21 вікно", "23 вікна", "112 вікон"]);
+        assert_eq!([1, 2, 5, 21].map(|n| count(Lang::En, n)), ["1 window", "2 windows", "5 windows", "21 windows"]);
     }
 
     const fn day(minute_of_day: u64, month0: usize, day: u32) -> LocalDay {

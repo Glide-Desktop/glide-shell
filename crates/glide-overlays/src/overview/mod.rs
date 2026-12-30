@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use glide_layout::{WindowId, WorkspaceId, compute_overview_layout};
+use glide_layout::{GroupId, WindowId, WorkspaceId, compute_overview_layout};
 use glide_theme::{OverviewTheme, WallpaperFit};
 use smithay::{
     backend::renderer::{
@@ -18,11 +18,13 @@ use smithay::{
 use crate::raster::ShellRenderer;
 
 pub mod close;
+mod clusters;
 pub mod drag;
 #[cfg(test)]
 mod probe;
 mod strip;
 
+pub use clusters::ClusterInfo;
 pub use drag::{Side, Target};
 pub use strip::Slot;
 
@@ -37,6 +39,7 @@ pub struct Entry {
     pub id: WindowId,
     pub frame: Rectangle<i32, Logical>,
     pub workspace: WorkspaceId,
+    pub group: Option<GroupId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,10 +69,18 @@ impl<R: ShellRenderer> Layer<R> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cluster {
+    Group(GroupId),
+    Loose,
+    New,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveTo {
     Workspace(WorkspaceId),
     New,
+    Cluster(Cluster),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +191,25 @@ const RUBBER_BAND: f64 = 0.25;
 const MINI_RADIUS: f32 = 2.0;
 
 #[derive(Debug, Clone)]
+struct Glide(Rectangle<i32, Logical>, glide_ui::Tween);
+
+impl Glide {
+    fn from(rect: Rectangle<f64, Logical>) -> Self {
+        let mut tween = glide_ui::Tween::at(0.0);
+        tween.retarget(1.0, slide(), glide_theme::motion::ease_out);
+        Self(round_rect(rect), tween)
+    }
+
+    fn now(&self, target: Rectangle<i32, Logical>) -> Rectangle<f64, Logical> {
+        lerp_rect(self.0.to_f64(), target.to_f64(), self.1.value(slide(), glide_theme::motion::ease_out))
+    }
+
+    fn is_running(&self) -> bool {
+        self.1.is_animating(slide())
+    }
+}
+
+#[derive(Debug, Clone)]
 struct Preview {
     id: WindowId,
     frame: Rectangle<i32, Logical>,
@@ -187,7 +217,7 @@ struct Preview {
     target: Rectangle<i32, Logical>,
     row: usize,
     stack: usize,
-    glide: Option<(Rectangle<i32, Logical>, glide_ui::Tween)>,
+    glide: Option<Glide>,
     label: PerScale<CachedLabel>,
     highlight: PerScale<CachedHighlight>,
     close: PerScale<CachedClose>,
@@ -195,16 +225,11 @@ struct Preview {
 
 impl Preview {
     fn target_now(&self) -> Rectangle<f64, Logical> {
-        match &self.glide {
-            Some((from, tween)) => {
-                lerp_rect(from.to_f64(), self.target.to_f64(), tween.value(slide(), glide_theme::motion::ease_out))
-            }
-            None => self.target.to_f64(),
-        }
+        self.glide.as_ref().map_or_else(|| self.target.to_f64(), |glide| glide.now(self.target))
     }
 
     fn is_gliding(&self) -> bool {
-        self.glide.as_ref().is_some_and(|(_, tween)| tween.is_animating(slide()))
+        self.glide.as_ref().is_some_and(Glide::is_running)
     }
 }
 
@@ -262,6 +287,7 @@ pub struct OverviewUi {
     landings: Vec<Landing>,
     scrim: SolidColorBuffer,
     page_cards: PerScale<(RasterKey, (i32, i32), MemoryRenderBuffer)>,
+    clusters: clusters::Clusters,
 }
 
 const HANDOFF_LIFT: f64 = 280.0;
@@ -301,6 +327,7 @@ fn mini_rect(
 
 fn layout_previews(
     entries: &[Entry], grid: Rectangle<i32, Logical>, theme: &OverviewTheme, old: &mut [Preview],
+    clusters: &mut clusters::Clusters,
 ) -> Vec<Preview> {
     let layout_area = glide_layout::Rectangle::from_loc_and_size(grid.loc.x, grid.loc.y, grid.size.w, grid.size.h);
     let mut workspaces: Vec<WorkspaceId> = Vec::new();
@@ -310,16 +337,22 @@ fn layout_previews(
         }
     }
     let mut slots = std::collections::HashMap::new();
+    let panels = std::mem::take(&mut clusters.panels);
     for workspace in workspaces {
-        let sizes: Vec<(WindowId, glide_layout::Size)> = entries
+        let on_page: Vec<&Entry> = entries.iter().filter(|entry| entry.workspace == workspace).collect();
+        if let Some(placed) = clusters.arrange(&on_page, workspace, layout_area, theme) {
+            slots.extend(placed.into_iter().map(|slot| (slot.id, slot)));
+            continue;
+        }
+        let sizes: Vec<(WindowId, glide_layout::Size)> = on_page
             .iter()
-            .filter(|entry| entry.workspace == workspace)
             .map(|entry| (entry.id, glide_layout::Size::new(entry.frame.size.w, entry.frame.size.h)))
             .collect();
         for slot in compute_overview_layout(&sizes, layout_area, &options(theme)) {
             slots.insert(slot.id, slot);
         }
     }
+    clusters.inherit(panels);
     entries
         .iter()
         .enumerate()
@@ -333,9 +366,7 @@ fn layout_previews(
                     let glide = if p.target == target && p.workspace == entry.workspace {
                         p.glide.take()
                     } else if p.workspace == entry.workspace {
-                        let mut tween = glide_ui::Tween::at(0.0);
-                        tween.retarget(1.0, slide(), glide_theme::motion::ease_out);
-                        Some((round_rect(p.target_now()), tween))
+                        Some(Glide::from(p.target_now()))
                     } else {
                         None
                     };
@@ -367,7 +398,7 @@ impl OverviewUi {
     #[must_use]
     pub fn new(
         entries: &[Entry], place: Place, theme: &OverviewTheme, focused: Option<WindowId>,
-        (workspaces, active, can_add): (Vec<WorkspaceId>, WorkspaceId, bool),
+        (workspaces, active, can_add): (Vec<WorkspaceId>, WorkspaceId, bool), clusters: Option<Vec<ClusterInfo>>,
     ) -> Self {
         let mut hover = glide_ui::HoverAnimation::default();
         let mut strip = strip::Strip::default();
@@ -398,8 +429,9 @@ impl OverviewUi {
             landings: Vec::new(),
             scrim: SolidColorBuffer::default(),
             page_cards: PerScale::default(),
+            clusters: clusters::Clusters::new(clusters),
         };
-        ui.previews = layout_previews(entries, ui.grid_area(), theme, &mut []);
+        ui.previews = layout_previews(entries, ui.grid_area(), theme, &mut [], &mut ui.clusters);
         hover.retarget_without_restarting(focused.filter(|id| ui.on_active_page(*id)));
         ui.hover = hover;
         ui
@@ -453,6 +485,48 @@ impl OverviewUi {
             Point::from((area.loc.x, area.loc.y + band)),
             Size::from((area.size.w, (area.size.h - band).max(1))),
         )
+    }
+
+    fn arrange(&mut self) {
+        let lifted = self.clusters.is_on() && self.is_dragging();
+        let grid = self.grid_area();
+        let area = if lifted { clusters::above_field(grid) } else { grid };
+        let mut old = std::mem::take(&mut self.previews);
+        self.previews = layout_previews(&self.entries, area, &self.theme, &mut old, &mut self.clusters);
+    }
+
+    fn field_rect(&self) -> Rectangle<i32, Logical> {
+        clusters::field_rect(self.grid_area(), self.theme.padding)
+    }
+
+    fn cluster_at(&self, pos: Point<f64, Logical>) -> Option<Cluster> {
+        if !self.clusters.is_on() {
+            return None;
+        }
+        if self.field_rect().to_f64().contains(pos) {
+            return Some(Cluster::New);
+        }
+        let dx = self.page_dx(self.active_page());
+        self.clusters
+            .panels
+            .iter()
+            .filter(|panel| panel.workspace == self.active)
+            .find(|panel| moved_by(panel.target_now(), dx).contains(pos))
+            .map(|panel| panel.kind)
+    }
+
+    fn set_clusters_dragging(&mut self, dragging: bool) {
+        if !dragging {
+            self.clusters.set_drop(None);
+        }
+        if self.clusters.is_on() {
+            self.clusters.set_field(dragging);
+            self.arrange();
+        }
+    }
+
+    pub fn set_clusters(&mut self, clusters: Option<Vec<ClusterInfo>>) {
+        self.clusters.set_infos(clusters);
     }
 
     fn stride(&self) -> f64 {
@@ -603,14 +677,13 @@ impl OverviewUi {
     }
 
     pub fn relayout(&mut self, entries: &[Entry], place: Place) {
-        if self.place == place && self.entries == entries {
+        if !self.clusters.take_stale() && self.place == place && self.entries == entries {
             return;
         }
         self.place = place;
         self.entries = entries.to_vec();
         let old_hover_index = self.hover.target().and_then(|id| self.active_ids().iter().position(|p| *p == id));
-        let mut old = std::mem::take(&mut self.previews);
-        self.previews = layout_previews(entries, self.grid_area(), &self.theme, &mut old);
+        self.arrange();
 
         if let Some((id, rect)) = self.moved.take() {
             self.settle_moved(id, rect);
@@ -619,6 +692,7 @@ impl OverviewUi {
             self.drag = None;
             self.strip.set_dragging(false);
             self.strip.set_drop(None);
+            self.set_clusters_dragging(false);
         }
         self.landings.retain(|landing| entries.iter().any(|entry| entry.id == landing.id));
 
@@ -652,9 +726,7 @@ impl OverviewUi {
             return;
         };
         let local = moved_by(rect, -self.page_dx(page));
-        let mut tween = glide_ui::Tween::at(0.0);
-        tween.retarget(1.0, slide(), glide_theme::motion::ease_out);
-        self.previews[index].glide = Some((round_rect(local), tween));
+        self.previews[index].glide = Some(Glide::from(local));
     }
 
     fn active_ids(&self) -> Vec<WindowId> {
@@ -715,6 +787,7 @@ impl OverviewUi {
             || self.strip.is_animating()
             || self.scroll.is_animating(self.scroll_duration())
             || self.previews.iter().any(Preview::is_gliding)
+            || self.clusters.is_animating()
             || !self.landings.is_empty()
             || self.drag.as_ref().is_some_and(|drag| drag.is_animating() || drag.dwell_pending())
     }
@@ -850,7 +923,7 @@ impl OverviewUi {
 
     pub fn navigate(&mut self, dir: Direction) -> bool {
         let t = self.progress();
-        let active: Vec<(WindowId, usize, f64)> = self
+        let mut active: Vec<(WindowId, usize, f64)> = self
             .previews
             .iter()
             .filter(|p| p.workspace == self.active)
@@ -861,6 +934,9 @@ impl OverviewUi {
             .collect();
         if active.is_empty() {
             return false;
+        }
+        if !self.clusters.panels.is_empty() {
+            active.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)));
         }
         let Some(current) = self.hover.target().and_then(|id| active.iter().position(|(p, ..)| *p == id)) else {
             let default = match dir {
@@ -947,6 +1023,7 @@ impl OverviewUi {
             self.strip.set_dragging(true);
             self.hover.retarget_without_restarting(None);
             self.close_hover.retarget_without_restarting(None);
+            self.set_clusters_dragging(true);
         }
         let source = self.drag.as_ref().and_then(|drag| self.workspace_of(drag.id));
         let target = self.drop_target(pos, source);
@@ -956,6 +1033,8 @@ impl OverviewUi {
             _ => None,
         };
         self.strip.set_drop(slot);
+        let cluster = if let Some(Target::Cluster(cluster)) = target { Some(cluster) } else { None };
+        self.clusters.set_drop(cluster);
         if let Some(drag) = self.drag.as_mut() {
             drag.set_target(target, glide_ui::clock::now());
         }
@@ -981,6 +1060,17 @@ impl OverviewUi {
         if pos.x > output.loc.x + output.size.w - EDGE_ZONE && (self.neighbour(1).is_some() || self.can_add) {
             return Some(Target::Edge(Side::Right));
         }
+        if let Some(cluster) = self.cluster_at(pos) {
+            let dragged = self.drag.as_ref().map(|drag| drag.id);
+            let own = self
+                .entries
+                .iter()
+                .find(|entry| Some(entry.id) == dragged && entry.workspace == self.active)
+                .map(|entry| entry.group.map_or(Cluster::Loose, Cluster::Group));
+            if own != Some(cluster) {
+                return Some(Target::Cluster(cluster));
+            }
+        }
         grid.contains(pos).then_some(Target::Page)
     }
 
@@ -1003,11 +1093,13 @@ impl OverviewUi {
         if !drag.is_lifted() {
             return Some(Release::Click(drag.id));
         }
+        self.set_clusters_dragging(false);
         let rect = drag.rect();
         let source = self.workspace_of(drag.id);
         let to = match drag.target() {
             Some(Target::Workspace(id)) => Some(MoveTo::Workspace(id)),
             Some(Target::New) => Some(MoveTo::New),
+            Some(Target::Cluster(cluster)) => Some(MoveTo::Cluster(cluster)),
             Some(Target::Edge(Side::Left)) => self.neighbour(-1).map(MoveTo::Workspace),
             Some(Target::Edge(Side::Right)) => {
                 self.neighbour(1).map(MoveTo::Workspace).or_else(|| self.can_add.then_some(MoveTo::New))
@@ -1034,6 +1126,7 @@ impl OverviewUi {
         self.strip.set_dragging(false);
         self.strip.set_drop(None);
         if drag.is_lifted() {
+            self.set_clusters_dragging(false);
             self.glide_from(drag.id, drag.rect());
         }
         true
@@ -1519,6 +1612,27 @@ impl OverviewUi {
         }
 
         let card_alpha = glide_theme::motion::assist(t) as f32 * exit_alpha;
+        if card_alpha > 0.0 && self.clusters.is_on() {
+            let look = (&theme, frame.painter);
+            let field = self.field_rect();
+            let drawn = self.clusters.render_field(renderer, field, look, card_alpha, (scale, output_scale));
+            layers.extend(drawn.into_iter().map(Layer::chrome));
+            for index in 0..self.clusters.panels.len() {
+                let panel = &self.clusters.panels[index];
+                let Some(page) = self.page(panel.workspace) else {
+                    continue;
+                };
+                let rect = handoff_rect(moved_by(panel.target_now(), self.page_dx(page)), lift);
+                if !rect.overlaps(output_f) {
+                    continue;
+                }
+                let here = panel.workspace == self.active;
+                let alpha = if here { card_alpha } else { card_alpha * NEIGHBOUR_ALPHA };
+                let drawn =
+                    self.clusters.render_panel(renderer, (index, rect), look, (here, alpha), (scale, output_scale));
+                layers.extend(drawn.into_iter().map(Layer::chrome));
+            }
+        }
         let card = self.page_card();
         let active = self.active_page();
         let pages: Vec<Rectangle<f64, Logical>> = (0..self.workspaces.len())

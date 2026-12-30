@@ -13,7 +13,7 @@ use crate::{
     state::GlideState,
     window::GlideWindow,
 };
-use glide_layout::WindowId;
+use glide_layout::{GroupId, WindowId};
 
 pub const GLIDE_TERMINAL_APP: &str = "glide-terminal";
 
@@ -196,7 +196,7 @@ impl GlideState {
         Some(self.resolve_dock_key(id, app_id.as_deref(), pid))
     }
 
-    fn cached_dock_key(&mut self, id: WindowId) -> Option<(String, Option<String>)> {
+    pub(crate) fn cached_dock_key(&mut self, id: WindowId) -> Option<(String, Option<String>)> {
         let app_id = own_app_id(self.window_map.get(&id)?);
         if let Some((key, name)) = self.dock_keys.key(id, app_id.as_deref()) {
             return Some((key.to_string(), name.map(str::to_string)));
@@ -222,11 +222,16 @@ impl GlideState {
         let window_map = &self.window_map;
         self.dock_keys.retain_windows(|id| window_map.contains_key(&id));
         self.resolve_anonymous_windows();
-        let apps = self.running_apps(&HashSet::new());
-        self.dock.set_running(&apps)
+        let running = self.running(&HashSet::new());
+        let regrouped = self.dock.set_groups(running.groups);
+        self.dock.set_running(&running.apps) || regrouped
     }
 
-    pub fn running_apps(&mut self, left_out: &HashSet<WindowId>) -> Vec<crate::dock::RunningApp> {
+    pub fn running(&mut self, left_out: &HashSet<WindowId>) -> crate::dock::Running {
+        crate::dock::Running { apps: self.running_apps(left_out), groups: self.running_groups(left_out) }
+    }
+
+    fn running_apps(&mut self, left_out: &HashSet<WindowId>) -> Vec<crate::dock::RunningApp> {
         let focused = self.layout.focused_window();
         let mapped = |id: &WindowId| self.layout.is_mapped(*id) && !left_out.contains(id);
         let mut ids: Vec<WindowId> = self.window_map.keys().copied().filter(mapped).collect();
@@ -284,10 +289,14 @@ impl GlideState {
 
     #[must_use]
     pub fn dock_menu_context(&self, index: usize) -> MenuContext {
-        let Some(item) = self.dock.items().get(index).filter(|item| item.action == DockAction::Activate) else {
+        let Some(item) = self.dock.items().get(index).filter(|item| item.action != DockAction::OpenLauncher) else {
             return MenuContext::default();
         };
-        let windows = most_recent_first(&self.windows_for_app(&item.app_id), self.layout.recent_windows())
+        let windows = match item.action {
+            DockAction::Group(id) => self.layout.group_windows(GroupId::from_u64(id)),
+            _ => self.windows_for_app(&item.app_id),
+        };
+        let windows = most_recent_first(&windows, self.layout.recent_windows())
             .into_iter()
             .map(|id| MenuWindow {
                 id: id.as_u64(),
@@ -372,6 +381,11 @@ impl GlideState {
         let Some(item) = self.dock.items().get(index).cloned() else {
             return;
         };
+        if let DockAction::Group(id) = item.action {
+            self.press_group(GroupId::from_u64(id));
+            self.queue_redraw();
+            return;
+        }
         let ordered = most_recent_first(&self.windows_for_app(&item.app_id), self.layout.recent_windows());
         let candidates: Vec<(WindowId, bool)> = ordered.iter().map(|id| (*id, self.is_minimized(*id))).collect();
         match dock_click(&candidates, self.layout.focused_window()) {
@@ -445,6 +459,11 @@ impl GlideState {
         let Some(tile) = self.dock.items().get(index).cloned() else {
             return;
         };
+        if let DockAction::Group(id) = tile.action {
+            self.run_group_menu_item(GroupId::from_u64(id), item);
+            self.queue_redraw();
+            return;
+        }
         match item {
             DockMenuItem::Window(raw) => {
                 let id = WindowId::from_u64(raw);
@@ -490,8 +509,44 @@ impl GlideState {
                 }
                 self.reconcile_space();
             }
+            DockMenuItem::HideGroup
+            | DockMenuItem::ShowGroup
+            | DockMenuItem::RenameGroup
+            | DockMenuItem::DissolveGroup
+            | DockMenuItem::CloseGroup => {}
         }
         self.refresh_dock();
+        self.queue_redraw();
+    }
+
+    fn run_group_menu_item(&mut self, id: GroupId, item: DockMenuItem) {
+        match item {
+            DockMenuItem::Window(window) => self.raise_group(id, Some(WindowId::from_u64(window))),
+            DockMenuItem::HideGroup => self.hide_group(id),
+            DockMenuItem::ShowGroup => self.raise_group(id, None),
+            DockMenuItem::RenameGroup => {
+                self.dock.begin_rename(id.as_u64(), self.dock_area());
+            }
+            DockMenuItem::DissolveGroup => self.dissolve_group(id),
+            DockMenuItem::CloseGroup => self.close_group(id),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn run_dock_rename(&mut self, key: crate::topbar::FieldKey) {
+        match key {
+            crate::topbar::FieldKey::Submit => {
+                if let Some((id, name)) = self.dock.finish_rename() {
+                    self.rename_group(GroupId::from_u64(id), &name);
+                }
+            }
+            crate::topbar::FieldKey::Cancel => {
+                self.dock.close_menu();
+            }
+            key => {
+                self.dock.edit_name(|field| key.edit(field));
+            }
+        }
         self.queue_redraw();
     }
 

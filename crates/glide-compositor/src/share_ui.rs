@@ -25,7 +25,7 @@ pub struct SharePicker {
 
 pub struct Shown {
     pub windows: Vec<GlideWindow>,
-    pub apps: Vec<crate::dock::RunningApp>,
+    pub running: crate::dock::Running,
     pub names_app: bool,
 }
 
@@ -368,7 +368,22 @@ impl GlideState {
         with_dialogs(hidden, &self.window_map.keys().map(|id| (*id, parent(id))).collect())
     }
 
-    pub fn stage_cast(&mut self, output: &Output) -> Option<(HashSet<WindowId>, Vec<crate::dock::RunningApp>, bool)> {
+    pub fn unseen_by_viewers(&mut self) -> Vec<HashSet<WindowId>> {
+        let targets: Vec<ShareTarget> = self.session.screen_shares.iter().map(|stream| stream.target.clone()).collect();
+        let all_but = |state: &Self, shared: &[GlideWindow]| {
+            state.window_map.iter().filter(|(_, window)| !shared.contains(window)).map(|(id, _)| *id).collect()
+        };
+        targets
+            .iter()
+            .filter_map(|target| match target {
+                ShareTarget::Screen { hidden, .. } => hidden.as_ref().map(|hidden| self.left_out(hidden)),
+                ShareTarget::Window { window, .. } => Some(all_but(self, std::slice::from_ref(window))),
+                ShareTarget::MultiWindow { windows, .. } => Some(all_but(self, windows)),
+            })
+            .collect()
+    }
+
+    pub fn stage_cast(&mut self, output: &Output) -> Option<(HashSet<WindowId>, crate::dock::Running, bool)> {
         let open = self.session.share_picker.as_ref().filter(|open| open.output == *output)?;
         let hidden = open.picker.hidden().iter().map(|id| WindowId::from_u64(*id)).collect();
         let start = open.picker.start();
@@ -379,8 +394,8 @@ impl GlideState {
             _ => HashSet::new(),
         };
         let names_app = self.layout.focused_window().is_none_or(|id| !unseen.contains(&id));
-        let apps = self.running_apps(&unseen);
-        Some((left_out, apps, names_app))
+        let running = self.running(&unseen);
+        Some((left_out, running, names_app))
     }
 
     pub fn shown_in_shares(&mut self, output: &Output) -> HashMap<u64, Shown> {
@@ -402,7 +417,7 @@ impl GlideState {
             let kept = |window: &&GlideWindow| self.window_to_id.get(*window).is_some_and(|id| !left_out.contains(id));
             let windows = self.space.elements().rev().filter(kept).cloned().collect();
             let names_app = self.layout.focused_window().is_none_or(|id| !left_out.contains(&id));
-            shown.insert(stream, Shown { windows, apps: self.running_apps(&left_out), names_app });
+            shown.insert(stream, Shown { windows, running: self.running(&left_out), names_app });
         }
         shown
     }

@@ -1,4 +1,5 @@
 pub mod config;
+mod groups;
 pub mod preview;
 
 use std::{
@@ -25,6 +26,7 @@ use glide_shell::raster::{Canvas, ShellRenderer, rect};
 use glide_theme::{Color, DockTheme};
 
 use crate::config::{DockAutohide, DockConfig, DockItemConfig};
+pub use crate::groups::{Running, RunningGroup};
 
 const AUTOHIDE_DELAY: Duration = Duration::from_millis(400);
 pub const REVEAL_EDGE: f64 = 3.0;
@@ -227,13 +229,14 @@ fn fade_all<K>(layers: &mut Layers<K>, duration: Duration) {
     }
 }
 
-fn focus_layer<K: Eq + Hash>(layers: &mut Layers<K>, target: Option<K>, duration: Duration) {
+fn focus_layer<K: Eq + Hash>(layers: &mut Layers<K>, targets: impl IntoIterator<Item = K>, duration: Duration) {
+    let targets: Vec<K> = targets.into_iter().collect();
     for (key, tween) in layers.iter_mut() {
-        if Some(key) != target.as_ref() {
+        if !targets.contains(key) {
             tween.retarget(0.0, duration, ease_io);
         }
     }
-    if let Some(key) = target {
+    for key in targets {
         layers.entry(key).or_insert_with(|| glide_ui::Tween::at(0.0)).retarget(1.0, duration, ease_io);
     }
 }
@@ -356,6 +359,7 @@ struct Departure {
     tile: Buffers<i32>,
     x: i32,
     started: Instant,
+    whole: bool,
 }
 
 fn departure(started: Instant, now: Instant) -> f64 {
@@ -380,7 +384,12 @@ fn push_departures<R: ShellRenderer>(
         let mut at = HoverGeometry::for_tile(theme, rect, false, false, 0.0, 0.0);
         at.position.y += ARRIVAL_DROP * progress;
         let present = glide_theme::motion::assist(1.0 - progress) as f32;
-        frame.push_tile(gone.tile.get(&frame.output_scale), &at, opacity * present);
+        let buffer = gone.tile.get(&frame.output_scale);
+        if gone.whole {
+            frame.push(buffer, at.position, opacity * present, None);
+        } else {
+            frame.push_tile(buffer, &at, opacity * present);
+        }
     }
 }
 
@@ -464,6 +473,7 @@ fn raster_revision(theme: &DockTheme) -> u64 {
 pub enum DockAction {
     Activate,
     OpenLauncher,
+    Group(u64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -679,6 +689,8 @@ pub struct Dock {
     scroll: glide_shell::scroll::ScrollAccumulator,
     preview: Option<crate::preview::Preview>,
     frame_until: Option<Instant>,
+    groups: Vec<groups::GroupTile>,
+    tiles_only: bool,
 }
 
 type Buffers<K> = HashMap<K, MemoryRenderBuffer>;
@@ -701,6 +713,8 @@ struct Rasters {
     progress: Buffers<(u16, i32)>,
     focus_well: Buffers<i32>,
     launcher_hover: Buffers<i32>,
+    group_layers: Buffers<(groups::GroupLayer, i32, i32)>,
+    rename: groups::FieldRasters,
 }
 
 fn cached<K: Eq + Hash>(
@@ -774,6 +788,8 @@ impl Dock {
             scroll: glide_shell::scroll::ScrollAccumulator::default(),
             preview: None,
             frame_until: None,
+            groups: Vec::new(),
+            tiles_only: false,
         }
     }
 
@@ -790,6 +806,7 @@ impl Dock {
         fresh.hide_pending = self.hide_pending;
         fresh.edge_since = self.edge_since;
         fresh.reveal_until = self.reveal_until;
+        fresh.groups = std::mem::take(&mut self.groups);
         let keyboard_app =
             self.keyboard_index().and_then(|index| self.items.get(index)).map(|item| item.app_id.clone());
         if self.keyboard && fresh.begin_keyboard() {
@@ -803,10 +820,11 @@ impl Dock {
     }
 
     #[must_use]
-    pub fn for_viewers(&self, previous: Option<Self>, running: &[RunningApp]) -> Self {
+    pub fn for_viewers(&self, previous: Option<Self>, running: &Running) -> Self {
         let same = |copy: &Self| copy.pinned == self.pinned && copy.base_theme == self.base_theme;
         if let Some(mut copy) = previous.filter(same) {
-            copy.set_running(running);
+            copy.set_groups(running.groups.clone());
+            copy.set_running(&running.apps);
             return copy;
         }
         let mut copy = Self::new(&DockConfig {
@@ -816,7 +834,8 @@ impl Dock {
             pins: Vec::new(),
         });
         copy.pinned.clone_from(&self.pinned);
-        copy.set_running(running);
+        copy.set_groups(running.groups.clone());
+        copy.set_running(&running.apps);
         for alpha in copy.run_alphas.values_mut() {
             alpha.tween.jump(alpha.target());
         }
@@ -1124,6 +1143,7 @@ impl Dock {
             item.separator_before = slot == 0 && !self.pinned.is_empty();
             items.push(item);
         }
+        items.extend(self.group_items());
         items.push(DockItem::launcher());
         items
     }
@@ -1132,6 +1152,9 @@ impl Dock {
         items
             .iter()
             .map(|item| {
+                if let DockAction::Group(id) = item.action {
+                    return self.group_run_state(id);
+                }
                 let key = app_key(&item.app_id);
                 let signal = if self.urgent.contains_key(&key) {
                     Signal::Urgent
@@ -1199,7 +1222,8 @@ impl Dock {
                 }
                 if let Some(slide) = self.slides.get(&old.app_id) {
                     let x = slide.position(now, t2()).round() as i32;
-                    self.departures.push(Departure { tile, x, started: now });
+                    let whole = matches!(old.action, DockAction::Group(_));
+                    self.departures.push(Departure { tile, x, started: now, whole });
                 }
             }
             self.tiles = vec![HashMap::new(); items.len()];
@@ -1270,12 +1294,13 @@ impl Dock {
                 None => {}
             }
         }
-        let focused: Option<String> = self
+        let focused: Vec<String> = self
             .items
             .iter()
             .zip(&self.run)
-            .find(|(item, state)| state.focused && item.action == DockAction::Activate)
-            .map(|(item, _)| item.app_id.clone());
+            .filter(|(item, state)| state.focused && item.action != DockAction::OpenLauncher)
+            .map(|(item, _)| item.app_id.clone())
+            .collect();
         focus_layer(&mut self.focus_wells, focused, t2());
     }
 
@@ -1377,8 +1402,10 @@ impl Dock {
         let Some(item) = self.items.get(index) else {
             return Vec::new();
         };
-        if item.action != DockAction::Activate {
-            return Vec::new();
+        match item.action {
+            DockAction::Activate => {}
+            DockAction::OpenLauncher => return Vec::new(),
+            DockAction::Group(id) => return self.group_menu(id),
         }
         let running = self.run.get(index).is_some_and(|state| state.running);
         let launchable = !item.command.trim().is_empty();
@@ -1438,13 +1465,13 @@ impl Dock {
             return false;
         };
         let entries = fit_menu_entries(entries, glide_shell::popup_menu::rows_fitting_above(tile, area));
-        let rect = glide_shell::popup_menu::place_above(tile, area, entries.len());
-        let heading = self.menu_title(index);
+        let heading = if self.group_title(index).is_some() { String::new() } else { self.menu_title(index) };
+        let rect = glide_shell::popup_menu::place_above(tile, area, menu_shape(&heading, &entries));
         if self.menu.as_ref().is_some_and(|menu| menu.index != index) {
             self.menu_reveal = popup_reveal();
             self.menu_rows.clear();
         }
-        self.menu = Some(DockMenu { index, entries, rect, hovered: None, title: heading });
+        self.menu = Some(DockMenu { index, entries, rect, hovered: None, title: heading, field: None });
         self.menu_reveal.open(t2());
         self.tooltip_reveal.close(t1());
         true
@@ -1532,23 +1559,27 @@ impl Dock {
         }
         self.hover
             .target()
-            .filter(|index| self.items.get(*index).is_some_and(|item| item.action == DockAction::Activate))
+            .filter(|index| self.items.get(*index).is_some_and(|item| item.action != DockAction::OpenLauncher))
     }
 
     pub fn show_preview(&mut self, index: usize, windows: Vec<crate::preview::PreviewWindow>) -> bool {
         let Some(app_id) = self.items.get(index).map(|item| item.app_id.clone()) else {
             return false;
         };
+        let title = self.group_title(index);
         match self.preview.as_mut() {
             Some(preview) if preview.app_id == app_id => {
                 let reopened = !preview.is_open();
                 preview.index = index;
                 preview.reopen();
+                let retitled = preview.set_title(title);
                 let changed = preview.set_windows(windows);
-                reopened || changed
+                reopened || retitled || changed
             }
             _ => {
-                self.preview = Some(crate::preview::Preview::new(index, app_id, windows));
+                let mut preview = crate::preview::Preview::new(index, app_id, windows);
+                preview.set_title(title);
+                self.preview = Some(preview);
                 self.tooltip_reveal.close(t1());
                 true
             }
@@ -1574,7 +1605,7 @@ impl Dock {
     pub fn preview_layout(&self, area: Rectangle<i32, Logical>) -> Option<crate::preview::PreviewLayout> {
         let preview = self.preview.as_ref().filter(|preview| preview.is_visible())?;
         let tile = *self.item_rects(area).get(preview.index)?;
-        Some(crate::preview::layout(preview.windows(), tile, self.theme.hover_lift, area))
+        Some(crate::preview::layout(preview.windows(), preview.title_width(), tile, self.theme.hover_lift, area))
     }
 
     #[must_use]
@@ -1760,7 +1791,7 @@ impl Dock {
         let Some(item) = self.items.get(index) else {
             return;
         };
-        if item.action != DockAction::Activate {
+        if item.action == DockAction::OpenLauncher {
             return;
         }
         let app_id = item.app_id.clone();
@@ -1781,6 +1812,9 @@ impl Dock {
         let Some(drag) = self.drag.as_mut() else {
             return false;
         };
+        if self.items.get(drag.index).is_none_or(|item| item.action != DockAction::Activate) {
+            return false;
+        }
         drag.pointer = pos;
         if !drag.active {
             let dx = pos.x - drag.pressed_at.x;
@@ -1930,12 +1964,15 @@ impl Dock {
         if count == 0 {
             return Size::from((0, 0));
         }
-        Size::from((dock_width(theme, count, separators), theme.padding_y * 2 + theme.item_size + RUN_BAND))
+        let labels: i32 = self.items.iter().map(|item| self.label_width(item)).sum();
+        let width = dock_width(theme, count, separators) + labels;
+        Size::from((width, theme.padding_y * 2 + theme.item_size + RUN_BAND))
     }
 
     pub fn fit_to(&mut self, area: Rectangle<i32, Logical>) {
         let (count, separators) = self.counts();
         let available = area.size.w - DOCK_EDGE_MARGIN * 2;
+        self.fit_labels(dock_width(&self.base_theme, count, separators), available);
         self.theme = fitted_theme(&self.base_theme, count, separators, available);
     }
 
@@ -1968,8 +2005,9 @@ impl Dock {
                         x += SEPARATOR_WIDTH + SEPARATOR_MARGIN * 2;
                     }
                 }
-                let rect = Rectangle::new(Point::from((x, y)), Size::from((theme.item_size, theme.item_size)));
-                x += theme.item_size;
+                let width = theme.item_size + self.label_width(item);
+                let rect = Rectangle::new(Point::from((x, y)), Size::from((width, theme.item_size)));
+                x += width;
                 rect
             })
             .collect()
@@ -2010,6 +2048,11 @@ pub enum DockMenuItem {
     Unpin,
     Hide,
     Quit,
+    HideGroup,
+    ShowGroup,
+    RenameGroup,
+    DissolveGroup,
+    CloseGroup,
 }
 
 impl DockMenuItem {
@@ -2025,18 +2068,23 @@ impl DockMenuItem {
             Self::Unpin => t(Key::UnpinFromDock),
             Self::Hide => t(Key::DockHide),
             Self::Quit => t(Key::DockQuit),
+            Self::HideGroup => t(Key::GroupHide),
+            Self::ShowGroup => t(Key::GroupShow),
+            Self::RenameGroup => t(Key::GroupRename),
+            Self::DissolveGroup => t(Key::GroupDissolve),
+            Self::CloseGroup => t(Key::CloseAllWindows),
         }
     }
 
     #[must_use]
     pub const fn is_danger(self) -> bool {
-        matches!(self, Self::Quit)
+        matches!(self, Self::Quit | Self::CloseGroup)
     }
 
     #[must_use]
-    pub const fn glyph(self) -> glide_shell::popup_menu::MenuGlyph {
+    pub const fn glyph(self) -> Option<glide_shell::popup_menu::MenuGlyph> {
         use glide_shell::popup_menu::MenuGlyph;
-        match self {
+        Some(match self {
             Self::Window(_) => MenuGlyph::Window,
             Self::ShowAllWindows => MenuGlyph::Windows,
             Self::Open => MenuGlyph::Open,
@@ -2046,7 +2094,18 @@ impl DockMenuItem {
             Self::Unpin => MenuGlyph::Unpin,
             Self::Hide => MenuGlyph::Hide,
             Self::Quit => MenuGlyph::Quit,
-        }
+            Self::HideGroup | Self::ShowGroup | Self::RenameGroup | Self::DissolveGroup | Self::CloseGroup => {
+                return None;
+            }
+        })
+    }
+}
+
+fn menu_shape(title: &str, entries: &[MenuEntry]) -> glide_shell::popup_menu::Shape {
+    glide_shell::popup_menu::Shape {
+        rows: entries.len(),
+        header: !title.is_empty(),
+        split: entries.iter().position(|entry| entry.item == DockMenuItem::CloseGroup),
     }
 }
 
@@ -2057,11 +2116,16 @@ struct DockMenu {
     rect: Rectangle<i32, Logical>,
     hovered: Option<usize>,
     title: String,
+    field: Option<glide_shell::field::TextField>,
 }
 
 impl DockMenu {
+    fn shape(&self) -> glide_shell::popup_menu::Shape {
+        menu_shape(&self.title, &self.entries)
+    }
+
     fn row_at(&self, pos: Point<f64, Logical>) -> Option<usize> {
-        glide_shell::popup_menu::row_at(self.rect, self.entries.len(), pos)
+        glide_shell::popup_menu::row_at(self.rect, self.shape(), pos)
     }
 
     fn rows(&self) -> Vec<glide_shell::popup_menu::MenuRow> {
@@ -2071,7 +2135,7 @@ impl DockMenu {
                 label: entry.label.clone().into(),
                 danger: entry.danger,
                 muted: entry.muted,
-                glyph: Some(entry.item.glyph()),
+                glyph: entry.item.glyph(),
             })
             .collect()
     }
@@ -2177,6 +2241,10 @@ fn push_tiles<R: ShellRenderer>(
     let theme = frame.theme;
     let now = glide_ui::clock::now();
     for (&index, rect) in order.iter().zip(drawn_rects) {
+        if let DockAction::Group(id) = dock.items[index].action {
+            groups::push_group(dock, frame, (index, id), *rect, opacity);
+            continue;
+        }
         let app_id = &dock.items[index].app_id;
         let arrive = arrival(&dock.arrivals, app_id, now);
         let opacity = opacity * glide_theme::motion::assist(arrive) as f32;
@@ -2408,21 +2476,25 @@ fn push_menu<R: ShellRenderer>(dock: &mut Dock, frame: &mut Frame<'_, R>) {
         });
         for (row, alpha) in row_alphas.iter().enumerate() {
             if *alpha > 0.0 {
-                let row_rect = glide_shell::popup_menu::row_rect(menu.rect, row);
+                let row_rect = glide_shell::popup_menu::row_rect(menu.rect, menu.shape(), row);
                 frame.push_placed(buffer, &placement, row_rect, *alpha);
             }
         }
     }
 
-    let key = (menu.title.clone(), menu.entries.clone(), output_scale);
-    let cache = &mut dock.rasters.menu;
-    if !cache.contains_key(&key) {
-        cache.retain(|(title, entries, _), _| (title, entries) == (&key.0, &key.1));
-    }
-    let buffer = cached(cache, key, || {
-        let colors = glide_shell::popup_menu::MenuColors::from_dock(theme);
-        glide_shell::popup_menu::draw(painter, &colors, &menu.title, &menu.rows(), None, output_scale)
-    });
+    let buffer = if let Some(field) = &menu.field {
+        groups::rename_buffer(&mut dock.rasters.rename, painter, theme, field, output_scale)
+    } else {
+        let key = (menu.title.clone(), menu.entries.clone(), output_scale);
+        let cache = &mut dock.rasters.menu;
+        if !cache.contains_key(&key) {
+            cache.retain(|(title, entries, _), _| (title, entries) == (&key.0, &key.1));
+        }
+        cached(cache, key, || {
+            let colors = glide_shell::popup_menu::MenuColors::from_dock(theme);
+            glide_shell::popup_menu::draw(painter, &colors, &menu.title, &menu.rows(), menu.shape(), output_scale)
+        })
+    };
     frame.push_placed(buffer, &placement, menu.rect, placement.alpha);
 
     let shadow_key = (menu.rect.size.w, menu.rect.size.h, output_scale);
@@ -2691,7 +2763,7 @@ fn push_run_indicator<R: ShellRenderer>(
     let buffer = cached(&mut dock.rasters.runs, (width, kind, dots, scale), || {
         draw_run_indicator(theme, (width, dots), kind, scale)
     });
-    let pos = Point::from((rect.loc.x + (theme.item_size - width) / 2, rect.loc.y + theme.item_size + RUN_GAP));
+    let pos = Point::from((rect.loc.x + (rect.size.w - width) / 2, rect.loc.y + theme.item_size + RUN_GAP));
     frame.push(buffer, pos.to_f64(), opacity * unit_alpha(run_alpha), None);
 }
 
@@ -2870,17 +2942,21 @@ mod tests {
         dock.set_urgent("vault", true);
 
         let ids = |dock: &Dock| dock.items().iter().map(|item| item.app_id.clone()).collect::<Vec<_>>();
-        let seen = dock.for_viewers(None, &[app("mail")]);
+        let running = |apps| Running { apps, groups: Vec::new() };
+        let seen = dock.for_viewers(None, &running(vec![app("mail")]));
         assert_eq!(ids(&seen)[..2], ["vault".to_string(), "mail".to_string()]);
         assert!(!ids(&seen).iter().any(|id| id == "chat"), "an unpinned app is left out");
         assert_eq!(seen.run[0], RunState::default(), "a pinned app looks closed");
         assert!(seen.run_alpha("vault").abs() < f64::EPSILON && seen.badge_for("vault").is_empty());
         assert!((seen.run_alpha("mail") - 1.0).abs() < f64::EPSILON, "a shown app keeps its dot from the first frame");
 
-        let kept = dock.for_viewers(Some(seen), &everything);
+        let kept = dock.for_viewers(Some(seen), &running(everything.to_vec()));
         assert!(ids(&kept).iter().any(|id| id == "chat") && kept.run[0].running);
         dock.unpin_app("vault");
-        assert!(!dock.for_viewers(Some(kept), &[]).is_app_pinned("vault"), "a changed set of pins is followed");
+        assert!(
+            !dock.for_viewers(Some(kept), &running(Vec::new())).is_app_pinned("vault"),
+            "a changed set of pins is followed"
+        );
         assert!(ids(&dock).iter().any(|id| id == "chat"), "the person's own dock is untouched");
     }
 
@@ -3421,7 +3497,7 @@ mod tests {
 
             let items = menu_items(&dock, index);
             for (row, item) in items.iter().enumerate() {
-                let rect = glide_shell::popup_menu::row_rect(dock.menu_rect().expect("open"), row);
+                let rect = glide_shell::popup_menu::row_rect(dock.menu_rect().expect("open"), items.len(), row);
                 let centre =
                     Point::from((f64::from(rect.loc.x + rect.size.w / 2), f64::from(rect.loc.y + rect.size.h / 2)));
                 assert_eq!(dock.menu_item_at(centre), Some(*item));
@@ -3441,7 +3517,7 @@ mod tests {
             let items = menu_items(&dock, index);
             assert!(items.len() >= 2);
 
-            let row = |index| Some(centre_of(glide_shell::popup_menu::row_rect(menu_rect, index)));
+            let row = |index| Some(centre_of(glide_shell::popup_menu::row_rect(menu_rect, items.len(), index)));
             let outside = Some(Point::from((f64::from(menu_rect.loc.x - 100), f64::from(menu_rect.loc.y - 100))));
             assert_eq!(dock.open_menu_state().unwrap().hovered, None);
             assert!(!dock.set_menu_hover(None));

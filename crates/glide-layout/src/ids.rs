@@ -23,4 +23,4 @@ macro_rules! ids {
     )*};
 }
 
-ids!(WindowId, WorkspaceId, OutputId);
+ids!(WindowId, WorkspaceId, OutputId, GroupId);

@@ -2019,7 +2019,7 @@ fn push_menu<R: ShellRenderer>(launcher: &mut Launcher, frame: &mut Frame<'_, R>
             })
             .collect();
         if let Some(buffer) =
-            crate::popup_menu::draw(frame.painter, &frame.theme.menu, &key.0, &rows, None, output_scale)
+            crate::popup_menu::draw(frame.painter, &frame.theme.menu, &key.0, &rows, rows.len(), output_scale)
         {
             launcher.menu_cache.insert(key.clone(), buffer);
         }
@@ -2043,7 +2043,7 @@ fn push_menu<R: ShellRenderer>(launcher: &mut Launcher, frame: &mut Frame<'_, R>
                 .finish(),
             )
         }) {
-            let source = crate::popup_menu::row_rect(menu.rect, row);
+            let source = crate::popup_menu::row_rect(menu.rect, menu.items.len(), row);
             let target = scale_about(source, anchor, rise, factor);
             frame.push(buffer, target.loc, Some((source.size, target.size)), alpha * menu_alpha);
         }
@@ -3051,7 +3051,7 @@ mod tests {
         assert!(menu.loc.y + menu.size.h < icon.loc.y);
         assert_eq!(launcher.menu_result(), Some(2));
 
-        let centre = centre(crate::popup_menu::row_rect(menu, 1));
+        let centre = centre(crate::popup_menu::row_rect(menu, 2, 1));
         assert_eq!(launcher.menu_item_at(centre), Some(LauncherMenuItem::Pin));
         assert!(launcher.set_menu_hover(centre));
         assert!(!launcher.set_menu_hover(centre));
@@ -3067,7 +3067,7 @@ mod tests {
     fn typing_with_the_context_menu_open_closes_it_instead_of_aiming_it_at_another_app() {
         let mut launcher = launcher(12);
         assert!(launcher.open_menu(7, area(), false));
-        let row = centre(crate::popup_menu::row_rect(launcher.menu_rect().expect("menu rect"), 1));
+        let row = centre(crate::popup_menu::row_rect(launcher.menu_rect().expect("menu rect"), 2, 1));
         assert_eq!(launcher.menu_result(), Some(7));
         assert_eq!(launcher.menu_item_at(row), Some(LauncherMenuItem::Pin));
 
@@ -3194,7 +3194,7 @@ mod tests {
         let mut launcher = launcher(4);
         assert!(launcher.open_menu(2, area(), false));
         let menu = launcher.menu_rect().expect("menu rect");
-        let centre = centre(crate::popup_menu::row_rect(menu, 0));
+        let centre = centre(crate::popup_menu::row_rect(menu, 2, 0));
 
         launcher.begin_close();
         assert!(launcher.open_menu_ref().is_none());

@@ -158,6 +158,9 @@ impl GlideState {
                 self.switch_workspace_animated(glide_layout::WorkspaceTarget::Next);
             }
             DragTarget::DockItem(index) => {
+                if let Some(crate::dock::DockAction::Group(id)) = self.dock.items().get(index).map(|item| item.action) {
+                    self.raise_group(glide_layout::GroupId::from_u64(id), None);
+                }
                 let has_windows =
                     self.dock.items().get(index).is_some_and(|item| !self.windows_for_app(&item.app_id).is_empty());
                 if has_windows {
