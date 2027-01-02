@@ -32,11 +32,11 @@ build() {
     cd "$pkgbase"
     export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$_target"
     cargo build --frozen --release -p glide-compositor -p glidectl -p glide-logd -p glide-xembed -p glide-configd -p glide-portal
-    for image in tile lower upper; do
-        rsvg-convert -w 512 "data/boot/theme/$image.svg" -o "data/boot/theme/$image.png"
+    # About twice the drawn size: Plymouth's own scaling turns anything larger jagged.
+    local image
+    for image in tile:256 lower:256 upper:256 ground:1280 field:656 field-wrong:656 go:72 go-ready:72 dot:12 caret:8; do
+        rsvg-convert -w "${image#*:}" "data/boot/theme/${image%:*}.svg" -o "data/boot/theme/${image%:*}.png"
     done
-    rsvg-convert -w 1280 data/boot/theme/ground.svg -o data/boot/theme/ground.png
-    rsvg-convert -w 640 data/boot/theme/field.svg -o data/boot/theme/field.png
 }
 
 check() {
@@ -143,7 +143,7 @@ package_glide-boot() {
 
     cd "$pkgbase/data/boot"
     local theme="$pkgdir/usr/share/plymouth/themes/glide"
-    install -Dm644 -t "$theme" theme/glide.plymouth theme/glide.script theme/{tile,lower,upper,ground,field}.png
+    install -Dm644 -t "$theme" theme/glide.plymouth theme/glide.script theme/{tile,lower,upper,ground,field,field-wrong,go,go-ready,dot,caret}.png
     install -Dm644 mkinitcpio.conf "$pkgdir/etc/mkinitcpio.conf.d/glide-boot.conf"
     install -Dm644 cmdline.conf "$pkgdir/usr/share/glide-boot/cmdline.conf"
     install -Dm644 glide-boot.hook "$pkgdir/usr/share/libalpm/hooks/91-glide-boot.hook"

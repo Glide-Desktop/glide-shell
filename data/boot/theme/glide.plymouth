@@ -6,3 +6,5 @@ ModuleName=script
 [script]
 ImageDir=/usr/share/plymouth/themes/glide
 ScriptFile=/usr/share/plymouth/themes/glide/glide.script
+# Glide's interface font; mkinitcpio's plymouth hook copies it into the initramfs.
+Font=Adwaita Sans

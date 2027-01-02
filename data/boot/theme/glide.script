@@ -5,26 +5,40 @@
 Window.SetBackgroundTopColor(0, 0, 0);
 Window.SetBackgroundBottomColor(0, 0, 0);
 
-w = Window.GetWidth();
-h = Window.GetHeight();
-s = h / 800;                       # the design is drawn for an 800 px tall screen
-size = Math.Int(96 * s);
-cx = Math.Int(w / 2);
-cy = Math.Int(h / 2);
-
-ground = Sprite(Image("ground.png").Scale(w, h));
-ground.SetZ(-10);
-ground.SetOpacity(0);
-
-tile_image = Image("tile.png");
+ground = Sprite();
 tile = Sprite();
+lower = Sprite();
+upper = Sprite();
+ground.SetOpacity(0);
 tile.SetOpacity(0);
-lower = Sprite(Image("lower.png").Scale(size, size));
-upper = Sprite(Image("upper.png").Scale(size, size));
-lower.SetPosition(cx - size / 2, cy - size / 2, 2);
-upper.SetPosition(cx - size / 2, cy - size / 2, 2);
 lower.SetOpacity(0);
 upper.SetOpacity(0);
+ground_image = Image("ground.png");
+tile_image = Image("tile.png");
+lower_image = Image("lower.png");
+upper_image = Image("upper.png");
+
+# Measures the screen and places the mark on it. Runs again when the screen
+# changes: the graphics driver replaces the firmware's framebuffer part-way
+# through boot, often at another resolution.
+fun place_mark() {
+    global.w = Window.GetWidth();
+    global.h = Window.GetHeight();
+    global.s = h / 800;            # the design is drawn for an 800 px tall screen
+    global.size = Math.Int(96 * s);
+    global.cx = Math.Int(w / 2);
+    global.cy = Math.Int(h / 2);
+
+    ground.SetImage(ground_image.Scale(w, h));
+    ground.SetPosition(0, 0, -10);
+    tile.SetImage(tile_image.Scale(size, size));
+    tile.SetPosition(cx - Math.Int(size / 2), cy - Math.Int(size / 2), 1);
+    lower.SetImage(lower_image.Scale(size, size));
+    upper.SetImage(upper_image.Scale(size, size));
+    lower.SetPosition(cx - Math.Int(size / 2), cy - Math.Int(size / 2), 2);
+    upper.SetPosition(cx - Math.Int(size / 2), cy - Math.Int(size / 2), 2);
+}
+place_mark();
 
 fun clamp01(x) {
     if (x < 0) return 0;
@@ -59,7 +73,7 @@ fun refresh() {
         k = ease(ms / 420);
         side = Math.Int(size * (0.86 + 0.14 * k));
         tile.SetImage(tile_image.Scale(side, side));
-        tile.SetPosition(cx - side / 2, cy - side / 2, 1);
+        tile.SetPosition(cx - Math.Int(side / 2), cy - Math.Int(side / 2), 1);
         tile.SetOpacity(k);
     }
 
@@ -70,51 +84,243 @@ fun refresh() {
         lower.SetOpacity(climb(ms - 950));
         upper.SetOpacity(climb(ms - 1190));
     }
+
+    # Caps Lock has no event of its own.
+    if (asking) {
+        on = Plymouth.GetCapslockState();
+        if (on != caps) {
+            global.caps = on;
+            draw_field();
+        }
+    }
+    # Nothing tells that a disk other than the root one is open: 20 s is plenty.
+    if (checking) {
+        global.checking = checking + 1;
+        if (checking > 1000) finish_checking();
+    }
 }
 Plymouth.SetRefreshFunction(refresh);
 
-# Disk unlock: a pill under the mark, like the greeter's password field.
-field_image = Image("field.png").Scale(Math.Int(320 * s), Math.Int(46 * s));
-field = Sprite(field_image);
-field.SetPosition(cx - field_image.GetWidth() / 2, cy + Math.Int(92 * s), 5);
-field.SetOpacity(0);
-field_text = Sprite();
-field_text.SetZ(6);
-font = "Sans " + Math.Int(11 * s);
+# Disk unlock: the greeter's password field (glide-greeter, draw_field) under the
+# mark, with what is being unlocked above it and what is going on below it. The
+# dots are images: the initramfs has no UTF-8 locale, so Plymouth draws any
+# non-ASCII text as boxes.
+max_dots = 24;
+field_image = Image("field.png");
+wrong_image = Image("field-wrong.png");
+go_image = Image("go.png");
+ready_image = Image("go-ready.png");
+dot_image = Image("dot.png");
+caret_image = Image("caret.png");
+title = Sprite();
+disk = Sprite();
+field = Sprite();
+go = Sprite();
+placeholder = Sprite();
+caret = Sprite();
+status = Sprite();
+warning = Sprite();
+for (i = 0; i < max_dots; i = i + 1) dots[i] = Sprite();
 
-fun show_field_text(text, alpha) {
-    image = Image.Text(text, 1, 1, 1, alpha, font);
-    field_text.SetImage(image);
-    field_text.SetX(cx - Math.Int(140 * s));
-    field_text.SetY(cy + Math.Int(92 * s) + Math.Int((46 * s - image.GetHeight()) / 2));
-    field_text.SetOpacity(1);
+asking = 0;
+checking = 0;                      # ticks since the answer went to cryptsetup, 0 when none
+typed = 0;                         # characters in the field
+asked = "";                        # the prompt on screen, or the last one answered
+attempt = 1;
+caps = 0;
+
+fun hide_field() {
+    title.SetOpacity(0);
+    disk.SetOpacity(0);
+    field.SetOpacity(0);
+    go.SetOpacity(0);
+    placeholder.SetOpacity(0);
+    caret.SetOpacity(0);
+    status.SetOpacity(0);
+    warning.SetOpacity(0);
+    for (i = 0; i < max_dots; i = i + 1) dots[i].SetOpacity(0);
+}
+
+# Text no wider than the field: what does not fit ends in "...".
+fun fit(text, px, red, green, blue, alpha) {
+    face = "Sans " + Math.Int(px * s) + "px";
+    image = Image.Text(text, red, green, blue, alpha, face);
+    length = String(text).Length();
+    while (image.GetWidth() > field_w && length > 1) {
+        length = length - 1;
+        image = Image.Text(String(text).SubString(0, length) + "...", red, green, blue, alpha, face);
+    }
+    return image;
+}
+
+fun show_line(sprite, image, y) {
+    sprite.SetImage(image);
+    sprite.SetPosition(cx - Math.Int(image.GetWidth() / 2), field_y + Math.Int(y * s - image.GetHeight() / 2), 6);
+    sprite.SetOpacity(1);
+}
+
+# The part of text between two marks, or NULL.
+fun between(text, before, after) {
+    text = String(text);
+    length = text.Length();
+    skip = String(before).Length();
+    start = -1;
+    for (i = 0; i + skip <= length && start < 0; i = i + 1)
+        if (text.SubString(i, i + skip) == before) start = i + skip;
+    if (start < 0) return NULL;
+    skip = String(after).Length();
+    for (i = start; i + skip <= length; i = i + 1)
+        if (text.SubString(i, i + skip) == after) return text.SubString(start, i);
+    return NULL;
+}
+
+# "Samsung SSD 980 (cryptroot)" out of systemd's question, "cryptroot" out of
+# mkinitcpio's encrypt hook's. Any other question is shown as it is.
+fun disk_name(prompt) {
+    name = between(prompt, "for disk ", ":");
+    if (!name) name = between(prompt, "to access the ", " volume");
+    if (!name) name = prompt;
+    return name;
+}
+
+fun place_field() {
+    global.field_w = Math.Int(320 * s);
+    global.field_h = Math.Int(46 * s);
+    global.field_x = cx - Math.Int(160 * s);
+    global.field_y = cy + Math.Int(136 * s);
+    global.text_x = field_x + Math.Int(16 * s);
+    global.pitch = Math.Int(10 * s);
+    edge = Math.Int(4 * s);        # the red ring around a wrong password
+
+    global.field_scaled = field_image.Scale(Math.Int(328 * s), Math.Int(54 * s));
+    global.wrong_scaled = wrong_image.Scale(Math.Int(328 * s), Math.Int(54 * s));
+    field.SetPosition(field_x - edge, field_y - edge, 5);
+
+    side = Math.Int(36 * s);
+    global.go_scaled = go_image.Scale(side, side);
+    global.ready_scaled = ready_image.Scale(side, side);
+    go.SetPosition(field_x + field_w - Math.Int(5 * s) - side, field_y + Math.Int((field_h - side) / 2), 6);
+
+    image = fit("Password", 14.5, 1, 1, 1, 0.5);
+    placeholder.SetImage(image);
+    placeholder.SetPosition(text_x, field_y + Math.Int((field_h - image.GetHeight()) / 2), 6);
+
+    side = Math.Int(6 * s);
+    image = dot_image.Scale(side, side);
+    for (i = 0; i < max_dots; i = i + 1) {
+        dots[i].SetImage(image);
+        dots[i].SetPosition(text_x + i * pitch + Math.Int((pitch - side) / 2), field_y + Math.Int((field_h - side) / 2), 6);
+    }
+
+    image = caret_image.Scale(Math.Max(1, Math.Int(s)), Math.Int(18 * s));
+    caret.SetImage(image);
+    caret.SetPosition(text_x, field_y + Math.Int((field_h - image.GetHeight()) / 2), 7);
+}
+
+# What does not change while typing.
+fun draw_question() {
+    show_line(title, fit("Unlock the disk", 19, 1, 1, 1, 0.95), -52);
+    show_line(disk, fit(disk_name(asked), 13, 1, 1, 1, 0.6), -25);
+}
+
+fun draw_field() {
+    wrong = attempt > 1 && !typed && !checking;
+    if (wrong) field.SetImage(wrong_scaled);
+    else field.SetImage(field_scaled);
+    field.SetOpacity(1);
+    if (typed && !checking) go.SetImage(ready_scaled);
+    else go.SetImage(go_scaled);
+    go.SetOpacity(1);
+
+    if (typed) placeholder.SetOpacity(0);
+    else placeholder.SetOpacity(1);
+    for (i = 0; i < max_dots; i = i + 1) {
+        if (i >= typed) dots[i].SetOpacity(0);
+        else if (checking) dots[i].SetOpacity(0.45);
+        else dots[i].SetOpacity(1);
+    }
+    if (typed) caret.SetX(text_x + Math.Min(typed, max_dots) * pitch + Math.Int(s));
+    else caret.SetX(text_x - Math.Int(3 * s));
+    if (checking) caret.SetOpacity(0);
+    else caret.SetOpacity(1);
+
+    if (checking) image = fit("Checking the password...", 12.5, 1, 1, 1, 0.75);
+    else if (wrong) image = fit("Incorrect password. Attempt " + attempt, 12.5, 1, 0.604, 0.565, 1);
+    else if (typed) image = fit("Press Enter to unlock", 12.5, 1, 1, 1, 0.6);
+    else image = fit("Enter its password to start the system", 12.5, 1, 1, 1, 0.6);
+    show_line(status, image, 67);
+    if (caps && !checking) show_line(warning, fit("Caps Lock is on", 12.5, 0.941, 0.78, 0.416, 1), 89);
+    else warning.SetOpacity(0);
 }
 
 fun display_password(prompt, bullets) {
-    field.SetOpacity(1);
-    if (bullets == 0) {
-        if (prompt == "") prompt = "Password";
-        show_field_text(prompt, 0.5);
-    } else {
-        dots = "";
-        for (i = 0; i < bullets && i < 32; i = i + 1) dots = dots + "•";
-        show_field_text(dots, 1);
+    if (!asking) {
+        # The same question again: cryptsetup did not take the last answer.
+        if (checking && prompt == asked) global.attempt = attempt + 1;
+        else if (prompt != asked) global.attempt = 1;
+        global.caps = Plymouth.GetCapslockState();
+        global.asked = prompt;
+        draw_question();
     }
+    global.asking = 1;
+    global.checking = 0;
+    global.typed = bullets;
+    draw_field();
 }
 Plymouth.SetDisplayPasswordFunction(display_password);
 
 fun display_normal() {
-    field.SetOpacity(0);
-    field_text.SetOpacity(0);
+    if (!asking) return;
+    global.asking = 0;
+    if (typed) {
+        global.checking = 1;
+        draw_field();
+    } else hide_field();
 }
 Plymouth.SetDisplayNormalFunction(display_normal);
 
+# The disk is open once the real root is there.
+fun finish_checking() {
+    if (!checking) return;
+    global.checking = 0;
+    hide_field();
+}
+Plymouth.SetRootMountedFunction(finish_checking);
+
 # fsck, updates and other messages: one quiet line near the bottom.
 message = Sprite();
-message.SetZ(6);
+message_text = "";
 fun display_message(text) {
-    image = Image.Text(text, 1, 1, 1, 0.6, font);
+    global.message_text = text;
+    image = Image.Text(text, 1, 1, 1, 0.6, "Sans " + Math.Int(14.5 * s) + "px");
     message.SetImage(image);
-    message.SetPosition(cx - image.GetWidth() / 2, h - Math.Int(72 * s), 6);
+    message.SetPosition(cx - Math.Int(image.GetWidth() / 2), h - Math.Int(72 * s), 6);
+    message.SetOpacity(1);
 }
 Plymouth.SetMessageFunction(display_message);
+
+fun hide_message(text) {
+    if (text == message_text) {
+        global.message_text = "";
+        message.SetOpacity(0);
+    }
+}
+Plymouth.SetHideMessageFunction(hide_message);
+
+hide_field();
+place_field();
+
+fun screen_changed() {
+    width = Window.GetWidth();
+    height = Window.GetHeight();
+    if (width < 1 || height < 1) return;       # between two drivers there is no screen
+    if (width == w && height == h) return;
+    place_mark();
+    place_field();
+    if (asking || checking) {
+        draw_question();
+        draw_field();
+    }
+    if (message_text != "") display_message(message_text);
+}
+Plymouth.SetDisplayHotplugFunction(screen_changed);
