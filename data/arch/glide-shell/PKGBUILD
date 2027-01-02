@@ -164,5 +164,6 @@ package_glide-desktop() {
         glide-passwords glide-photos glide-folio glide-clips glide-phone
         glide-flash glide-logs glide-contacts
         glide-icon-theme
+        glide-wallpapers
     )
 }
