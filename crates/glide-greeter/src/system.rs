@@ -47,6 +47,11 @@ const UID_MIN: u32 = 1000;
 const UID_MAX: u32 = 60000;
 
 #[must_use]
+pub fn is_login_uid(uid: u32) -> bool {
+    (UID_MIN..=UID_MAX).contains(&uid)
+}
+
+#[must_use]
 pub fn list_users() -> Vec<UserEntry> {
     let users = fs::read("/etc/passwd").map(|content| parse_passwd_bytes(&content)).unwrap_or_default();
     if users.is_empty() { default_users() } else { users }
@@ -70,11 +75,7 @@ pub fn parse_passwd(content: &str) -> Vec<UserEntry> {
             continue;
         };
         let shell = fields[6].trim();
-        if !(UID_MIN..=UID_MAX).contains(&uid)
-            || shell.ends_with("/false")
-            || shell.ends_with("/nologin")
-            || username.is_empty()
-        {
+        if !is_login_uid(uid) || shell.ends_with("/false") || shell.ends_with("/nologin") || username.is_empty() {
             continue;
         }
         let gecos = fields[4].split(',').next().unwrap_or_default().trim();

@@ -92,6 +92,7 @@ package_glide-shell() {
     _exec ExecStart /usr/bin/glide data/glide.service "$pkgdir/usr/lib/systemd/user/glide.service"
     _exec ExecStart /usr/bin/glide-logd data/glide-logd.service "$pkgdir/usr/lib/systemd/user/glide-logd.service"
     install -Dm644 data/glide-logd.tmpfiles "$pkgdir/usr/lib/tmpfiles.d/glide-logd.conf"
+    install -Dm644 data/glide-shell.tmpfiles "$pkgdir/usr/lib/tmpfiles.d/glide-shell.conf"
     install -Dm644 data/glide-shutdown.target "$pkgdir/usr/lib/systemd/user/glide-shutdown.target"
     install -Dm644 data/pam.d/glide-lock "$pkgdir/etc/pam.d/glide-lock"
     install -Dm644 data/dbus/org.glide.Shell1.xml "$pkgdir/usr/share/dbus-1/interfaces/org.glide.Shell1.xml"

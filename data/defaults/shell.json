@@ -80,6 +80,7 @@
   "general.autostart": [],
   "general.background": "#222c3cff",
   "general.blank-after-seconds": 600,
+  "general.blur-lock-background": true,
   "general.cursor-theme": null,
   "general.font-family": null,
   "general.language": null,

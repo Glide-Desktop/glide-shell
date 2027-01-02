@@ -4115,6 +4115,7 @@ impl GlideState {
 
         self.greeter = Some(ui);
         self.greeter_handle = handle;
+        self.show_login_wallpaper();
         self.sync_greeter_layout();
 
         let inserted = event_loop.handle().insert_source(receiver, |event, (), state| {
@@ -4148,6 +4149,11 @@ impl GlideState {
         }
 
         Ok(())
+    }
+
+    fn show_login_wallpaper(&mut self) {
+        let uid = self.greeter.as_ref().and_then(crate::greeter::GreeterUi::active_user).map(|user| user.uid);
+        self.session.wallpapers.show_for_login(std::path::Path::new(crate::greeter::backdrop::DIR), uid);
     }
 
     pub fn sync_greeter_layout(&mut self) {
@@ -4919,6 +4925,7 @@ impl GlideState {
         let user = self.greeter.as_mut().and_then(crate::greeter::GreeterUi::cycle_user);
         if let Some(user) = user {
             self.send_greetd(crate::greeter::GreetdCommand::CreateSession(user));
+            self.show_login_wallpaper();
             self.queue_redraw();
         }
     }
@@ -4927,6 +4934,7 @@ impl GlideState {
         let user = self.greeter.as_mut().and_then(|greeter| greeter.select_user(index));
         if let Some(user) = user {
             self.send_greetd(crate::greeter::GreetdCommand::CreateSession(user));
+            self.show_login_wallpaper();
             self.queue_redraw();
         }
     }

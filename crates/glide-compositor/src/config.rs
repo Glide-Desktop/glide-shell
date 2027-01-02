@@ -831,6 +831,7 @@ pub struct GeneralConfig {
     pub wallpaper_fit: WallpaperFit,
     pub wallpaper_folder: Option<PathBuf>,
     pub wallpaper_interval_minutes: u32,
+    pub blur_lock_background: bool,
     pub font_family: Option<String>,
     pub cursor_theme: Option<String>,
     pub blank_after_seconds: u64,
@@ -867,6 +868,7 @@ impl Default for GeneralConfig {
             wallpaper_fit: WallpaperFit::default(),
             wallpaper_folder: None,
             wallpaper_interval_minutes: 30,
+            blur_lock_background: true,
             font_family: None,
             cursor_theme: None,
             blank_after_seconds: 600,
@@ -1878,14 +1880,16 @@ position = [2560, 0]
         let general = GeneralConfig::default();
         assert_eq!(general.background, Color::from_hex("#222c3cff").unwrap());
         assert!(general.autostart.is_empty() && general.xdg_autostart && general.polkit_agent);
+        assert!(general.blur_lock_background, "the lock and login screens are blurred unless turned off");
         assert!(general.pause_media_on_disconnect, "headphones going away pause the music unless turned off");
         assert_eq!((general.wallpaper, general.wallpaper_fit), (None, WallpaperFit::Cover));
 
         let config: Config = toml::from_str(
-            "[general]\nbackground = \"#101020\"\npolkit-agent = false\npause-media-on-disconnect = false\nautostart = [\"foot\", \"waybar --config /tmp/bar.json\"]\nwallpaper = \"/home/user/Pictures/wall.png\"\nwallpaper-fit = \"contain\"\n",
+            "[general]\nbackground = \"#101020\"\npolkit-agent = false\npause-media-on-disconnect = false\nautostart = [\"foot\", \"waybar --config /tmp/bar.json\"]\nwallpaper = \"/home/user/Pictures/wall.png\"\nwallpaper-fit = \"contain\"\nblur-lock-background = false\n",
         )
         .unwrap();
         let general = config.general;
+        assert!(!general.blur_lock_background);
         assert_eq!(general.background, Color::from_hex("#101020").unwrap());
         assert!(!general.polkit_agent && !general.pause_media_on_disconnect);
         assert_eq!(general.autostart, vec!["foot", "waybar --config /tmp/bar.json"]);
@@ -2040,6 +2044,7 @@ position = [2560, 0]
 language = "en"
 wallpaper = "/tmp/wall.jpg"
 wallpaper-fit = "contain"
+blur-lock-background = false
 background = "#1d2433"
 font-family = "Inter"
 blank-after-seconds = 300

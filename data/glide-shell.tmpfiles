@@ -1,0 +1,5 @@
+# Wallpapers that sessions leave for the login screen: every user can add a
+# file and replace only their own (sticky), and the files belong to the greeter's
+# group (setgid), so no other user can list or read them
+d /var/lib/glide-shell 0755 root root -
+d /var/lib/glide-shell/backdrops 3713 root greeter -

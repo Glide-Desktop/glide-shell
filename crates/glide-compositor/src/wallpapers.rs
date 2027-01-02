@@ -5,8 +5,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use glide_greeter::backdrop::{self, Backdrop};
 use smithay::{output::Output, reexports::calloop::channel};
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PremultipliedColorU8};
 
 use crate::{
     GlideState,
@@ -15,11 +16,18 @@ use crate::{
 
 pub const BUILTIN: &str = "builtin";
 const OWN_GENERATION: u64 = 1 << 63;
+const SHARP_LOGIN: u64 = 1 << 62;
+
+#[must_use]
+pub const fn is_sharp_login(generation: u64) -> bool {
+    generation & SHARP_LOGIN != 0
+}
 
 #[derive(Clone)]
 pub struct Picture {
     pub generation: u64,
     own: Option<Arc<Pixmap>>,
+    pub blurred: bool,
 }
 
 impl Picture {
@@ -29,6 +37,13 @@ impl Picture {
             None => glide_paint::draw_wallpaper_into(buf, w, h, fit),
         }
     }
+}
+
+#[derive(Clone)]
+struct Login {
+    generation: u64,
+    picture: Arc<Pixmap>,
+    blurred: bool,
 }
 
 type Target = Option<(i32, i32)>;
@@ -46,16 +61,65 @@ pub struct Wallpapers {
     loads: u64,
     slide: Option<(PathBuf, u64)>,
     first: Option<std::thread::JoinHandle<()>>,
+    login: Option<Login>,
+    left: Option<Left>,
+    leaving: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Wallpapers {
     #[must_use]
     pub fn on(&mut self, output: &str) -> Picture {
+        if let Some(Login { generation, picture, blurred }) = self.login.clone() {
+            return Picture { generation, own: Some(picture), blurred };
+        }
         if let Some((generation, picture)) = self.own.get(output).and_then(|own| own.picture.clone()) {
-            return Picture { generation, own: Some(picture) };
+            return Picture { generation, own: Some(picture), blurred: false };
         }
         self.finish_first();
-        Picture { generation: glide_paint::wallpaper_generation(), own: None }
+        Picture { generation: glide_paint::wallpaper_generation(), own: None, blurred: false }
+    }
+
+    pub fn show_for_login(&mut self, dir: &Path, uid: Option<u32>) {
+        self.loads += 1;
+        let generation = OWN_GENERATION | self.loads;
+        let left = uid.and_then(|uid| Backdrop::load(dir, uid));
+        self.login = left.and_then(|left| {
+            let sharp = if left.blurred { 0 } else { SHARP_LOGIN };
+            Some(Login { generation: generation | sharp, picture: Arc::new(pixmap(&left)?), blurred: left.blurred })
+        });
+    }
+
+    pub fn leave_for_login(&mut self, left: Left, pixels: impl FnOnce() -> Option<Arc<Vec<u8>>>) {
+        if self.left == Some(left) {
+            return;
+        }
+        self.left = Some(left);
+        // SAFETY: `getuid` cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if glide_greeter::system::is_login_uid(uid)
+            && let Some(pixels) = pixels()
+        {
+            self.leave_in(Path::new(backdrop::DIR), uid, left, pixels);
+        }
+    }
+
+    fn leave_in(&mut self, dir: &Path, uid: u32, left: Left, pixels: Arc<Vec<u8>>) {
+        let (dir, earlier) = (dir.to_path_buf(), self.leaving.take());
+        let work = move || {
+            if let Some(earlier) = earlier {
+                let _ = earlier.join();
+            }
+            let Some(picture) = left.backdrop(&pixels) else {
+                return;
+            };
+            if let Err(err) = picture.save(&dir, uid) {
+                tracing::debug!(%err, "could not leave the wallpaper for the login screen");
+            }
+        };
+        match std::thread::Builder::new().name("glide-backdrop".into()).spawn(work) {
+            Ok(leaving) => self.leaving = Some(leaving),
+            Err(err) => tracing::warn!(%err, "could not leave the wallpaper for the login screen"),
+        }
     }
 
     fn finish_first(&mut self) {
@@ -80,6 +144,45 @@ impl Wallpapers {
             own.picture = picture.map(|picture| (generation, Arc::new(picture)));
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Left {
+    pub generation: u64,
+    pub fit: WallpaperFit,
+    pub size: (i32, i32),
+    pub ground: [f32; 4],
+    pub blurred: bool,
+}
+
+impl Left {
+    fn backdrop(&self, pixels: &[u8]) -> Option<Backdrop> {
+        let [red, green, blue, _] = self.ground;
+        let size = backdrop::fitting_size(self.size);
+        let small = (size != self.size).then(|| shrunk_to(pixels, self.size, size));
+        let pixels = match &small {
+            Some(small) => small.as_deref()?,
+            None => pixels,
+        };
+        Backdrop::from_bgra(pixels, size, [red, green, blue], self.blurred)
+    }
+}
+
+fn shrunk_to(pixels: &[u8], (from_w, from_h): (i32, i32), (width, height): (i32, i32)) -> Option<Vec<u8>> {
+    let size = tiny_skia::IntSize::from_wh(u32::try_from(from_w).ok()?, u32::try_from(from_h).ok()?)?;
+    let source = Pixmap::from_vec(pixels.to_vec(), size)?;
+    let mut small = vec![0; usize::try_from(width).ok()? * usize::try_from(height).ok()? * 4];
+    glide_paint::compose_wallpaper(&mut small, width, height, &source, WallpaperFit::Cover);
+    small.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));
+    Some(small)
+}
+
+fn pixmap(backdrop: &Backdrop) -> Option<Pixmap> {
+    let mut picture = Pixmap::new(backdrop.width, backdrop.height)?;
+    for (pixel, rgb) in picture.pixels_mut().iter_mut().zip(backdrop.rgb.chunks_exact(3)) {
+        *pixel = PremultipliedColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255)?;
+    }
+    Some(picture)
 }
 
 const WORTH_SHRINKING: f32 = 0.75;
@@ -293,6 +396,76 @@ mod tests {
         assert_eq!(wallpapers.on("DP-1").generation, second, "the shown picture stays until the new one is ready");
         wallpapers.loaded("DP-1", larger, Pixmap::new(1, 1));
         assert_eq!(wallpapers.on("DP-1").generation, larger);
+    }
+
+    #[test]
+    fn the_login_screen_shows_the_picked_users_picture_or_the_usual_one() {
+        let dir = std::env::temp_dir().join(format!("glide-login-wallpaper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        // SAFETY: `getuid` cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let picture = Backdrop { width: 1, height: 1, blurred: true, rgb: vec![10, 20, 30] };
+        picture.save(&dir, uid).expect("saved");
+
+        let mut wallpapers = Wallpapers::default();
+        wallpapers.show_for_login(&dir, Some(uid));
+        let shown = wallpapers.on("eDP-1");
+        let mut pixels = vec![0; 2 * 2 * 4];
+        shown.draw(&mut pixels, 2, 2, WallpaperFit::Cover);
+        assert!(shown.blurred && !is_sharp_login(shown.generation), "it is not blurred twice");
+        assert_eq!(pixels, [30, 20, 10, 255].repeat(4));
+
+        Backdrop { blurred: false, ..picture }.save(&dir, uid).expect("saved");
+        wallpapers.show_for_login(&dir, Some(uid));
+        let sharp = wallpapers.on("eDP-1");
+        assert!(is_sharp_login(sharp.generation) && !sharp.blurred, "the user turned the blur off");
+
+        wallpapers.show_for_login(&dir, Some(uid + 1));
+        let usual = wallpapers.on("eDP-1");
+        assert!(
+            !usual.blurred && !is_sharp_login(usual.generation) && usual.own.is_none(),
+            "a user who left nothing gets Glide's own wallpaper"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_session_leaves_is_what_the_login_screen_shows_blurred_or_sharp() {
+        let dir = std::env::temp_dir().join(format!("glide-login-handover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        // SAFETY: `getuid` cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let (mut session, mut login) = (Wallpapers::default(), Wallpapers::default());
+        let sides =
+            [(true, (2, 1), [30, 20, 10, 255]), (false, (4, 2), [90, 80, 70, 255]), (true, (2, 1), [3, 2, 1, 255])];
+        for (blurred, size, pixel) in sides {
+            let left = Left { generation: 1, fit: WallpaperFit::Cover, size, ground: [0.0; 4], blurred };
+            let pixels = pixel.repeat((size.0 * size.1) as usize);
+            session.leave_in(&dir, uid, left, Arc::new(pixels));
+            session.leaving.take().expect("a thread").join().expect("left");
+
+            login.show_for_login(&dir, Some(uid));
+            let shown = login.on("eDP-1");
+            assert_eq!(
+                (shown.blurred, is_sharp_login(shown.generation)),
+                (blurred, !blurred),
+                "switching rewrites the file"
+            );
+            let mut drawn = vec![0; 8 * 4 * 4];
+            shown.draw(&mut drawn, 8, 4, WallpaperFit::Cover);
+            assert_eq!(drawn, pixel.repeat(8 * 4), "the colours arrive as they were");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_too_large_for_the_login_screen_is_shrunk_and_keeps_its_colours() {
+        let size = (3000, 2000);
+        let left = Left { generation: 1, fit: WallpaperFit::Cover, size, ground: [0.0; 4], blurred: false };
+        let backdrop = left.backdrop(&[30, 20, 10, 255].repeat(3000 * 2000)).expect("a picture");
+        assert!(!backdrop.blurred && backdrop.width < 3000);
+        assert!(backdrop.rgb.chunks_exact(3).all(|pixel| pixel == [10, 20, 30]), "red stays red");
+        assert_ne!(left, Left { blurred: true, ..left }, "turning the switch leaves the picture again");
     }
 
     #[test]

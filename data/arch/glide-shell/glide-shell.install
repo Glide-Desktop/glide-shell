@@ -29,3 +29,7 @@ post_upgrade() {
 pre_remove() {
     glide-dm-setup --undo || echo ">>> glide-dm-setup --undo failed; check /etc/greetd/config.toml"
 }
+
+post_remove() {
+    rm -rf /var/lib/glide-shell/backdrops
+}

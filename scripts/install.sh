@@ -119,7 +119,7 @@ $PORTALDIR/portals/glide.portal $DBUSDIR/org.freedesktop.impl.portal.desktop.gli
 $DBUSDIR/org.glide.Files.service $DBUSDIR/org.glide.Terminal.service $DBUSDIR/org.glide.Phone.service $DBUSDIR/org.glide.Config.service
 $INTERFACEDIR/org.glide.Shell1.xml $INTERFACEDIR/org.glide.Config1.xml
 $SEARCHDIR/glide-files-search-provider.ini $SEARCHDIR/glide-terminal-search-provider.ini
-$UNITDIR/glide.service $UNITDIR/glide-logd.service $UNITDIR/glide-shutdown.target /usr/lib/tmpfiles.d/glide-logd.conf $PAMDIR/glide-lock $PAM_MODULEDIR/$PAM_MODULE"
+$UNITDIR/glide.service $UNITDIR/glide-logd.service $UNITDIR/glide-shutdown.target /usr/lib/tmpfiles.d/glide-logd.conf /usr/lib/tmpfiles.d/glide-shell.conf $PAMDIR/glide-lock $PAM_MODULEDIR/$PAM_MODULE"
 
 pam_lines() {
     action="$1"
@@ -263,10 +263,12 @@ chmod 644 "$DESTDIR$UNITDIR/glide.service"
 sed "s|^ExecStart=.*|ExecStart=$BINDIR/glide-logd|" "$ROOT/data/glide-logd.service" > "$DESTDIR$UNITDIR/glide-logd.service"
 chmod 644 "$DESTDIR$UNITDIR/glide-logd.service"
 install -Dm644 "$ROOT/data/glide-logd.tmpfiles" "$DESTDIR/usr/lib/tmpfiles.d/glide-logd.conf"
+install -Dm644 "$ROOT/data/glide-shell.tmpfiles" "$DESTDIR/usr/lib/tmpfiles.d/glide-shell.conf"
 install -Dm644 "$ROOT/data/glide-shutdown.target" "$DESTDIR$UNITDIR/glide-shutdown.target"
 if [ -z "$DESTDIR" ]; then
     if command -v systemd-tmpfiles >/dev/null 2>&1; then
         systemd-tmpfiles --create /usr/lib/tmpfiles.d/glide-logd.conf 2>/dev/null || true
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/glide-shell.conf 2>/dev/null || true
     else
         install -d -m 755 /var/log/glide
         install -d -m 1777 /var/log/glide/crash-bundles

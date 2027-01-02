@@ -147,10 +147,15 @@ fn backdrop_element(
     renderer: &mut GlesRenderer, buffer: &MemoryRenderBuffer, alpha: f32, (phys_w, phys_h): (i32, i32),
     logical_size: (i32, i32),
 ) -> Option<GlideRenderElements> {
-    let src = smithay::utils::Rectangle::from_size(smithay::utils::Size::<f64, Logical>::from((
-        f64::from(phys_w) / f64::from(BLUR_SHRINK),
-        f64::from(phys_h) / f64::from(BLUR_SHRINK),
-    )));
+    let shrink = f64::from(BLUR_SHRINK);
+    let pixels = (f64::from(phys_w) / shrink, f64::from(phys_h) / shrink);
+    screen_element(renderer, buffer, alpha, pixels, logical_size)
+}
+
+fn screen_element(
+    renderer: &mut GlesRenderer, buffer: &MemoryRenderBuffer, alpha: f32, pixels: (f64, f64), logical_size: (i32, i32),
+) -> Option<GlideRenderElements> {
+    let src = smithay::utils::Rectangle::from_size(smithay::utils::Size::<f64, Logical>::from(pixels));
     let size: smithay::utils::Size<i32, Logical> = logical_size.into();
     smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement::from_buffer(
         renderer,
@@ -202,13 +207,62 @@ impl SurfaceData {
             MemoryRenderBuffer::from_slice(bytes, Fourcc::Argb8888, size, 1, Transform::Normal, opaque)
         };
         let same = same_screen(self.wallpaper_key, key);
-        self.wallpaper_old = self.wallpaper_buf.take().filter(|_| same).map(|buffer| (buffer, glide_ui::clock::now()));
+        let (sharp_login, blurred_old) = (self.sharp_login(), self.wallpaper_blur_buf.take());
+        self.wallpaper_old = self.wallpaper_buf.take().filter(|_| same).map(|sharp| OldWallpaper {
+            sharp,
+            blurred: blurred_old,
+            since: glide_ui::clock::now(),
+            sharp_login,
+        });
         self.wallpaper_buf = Some(buffer(&sharp, (width, height)));
         self.wallpaper_blur_buf = Some(buffer(&blurred, blurred_size((width, height))));
         self.wallpaper_blur_rgba = Some(std::sync::Arc::new(blurred));
         self.wallpaper_key = Some(key);
         self.wallpaper_wanted = None;
     }
+
+    fn sharp_login(&self) -> bool {
+        self.wallpaper_key.is_some_and(|(_, _, _, generation, _)| crate::wallpapers::is_sharp_login(generation))
+    }
+
+    fn cover(
+        &self, renderer: &mut GlesRenderer, sharp: bool, alpha: f32, mode: (i32, i32), logical_size: (i32, i32),
+    ) -> Option<GlideRenderElements> {
+        if sharp {
+            let pixels = (f64::from(mode.0), f64::from(mode.1));
+            return screen_element(renderer, self.wallpaper_buf.as_ref()?, alpha, pixels, logical_size);
+        }
+        backdrop_element(renderer, self.wallpaper_blur_buf.as_ref()?, alpha, mode, logical_size)
+    }
+
+    fn leaving_cover(
+        &self, renderer: &mut GlesRenderer, sharp: bool, mode: (i32, i32), logical_size: (i32, i32),
+    ) -> Option<GlideRenderElements> {
+        let old = self.wallpaper_old.as_ref()?;
+        let left = wallpaper_fade_left(old.since);
+        if sharp {
+            return screen_element(renderer, &old.sharp, left, (f64::from(mode.0), f64::from(mode.1)), logical_size);
+        }
+        backdrop_element(renderer, old.blurred.as_ref()?, left, mode, logical_size)
+    }
+}
+
+fn pixels_of(buffer: &MemoryRenderBuffer) -> Vec<u8> {
+    let mut pixels = Vec::new();
+    let _ = buffer.clone().render().draw(|bytes| {
+        pixels.extend_from_slice(bytes);
+        Ok::<_, std::convert::Infallible>(Vec::new())
+    });
+    pixels
+}
+
+fn wallpaper_fade_left(since: std::time::Instant) -> f32 {
+    let fade = glide_theme::motion::t3();
+    if fade.is_zero() {
+        return 0.0;
+    }
+    let done = glide_ui::clock::since(since).as_secs_f64() / fade.as_secs_f64();
+    (1.0 - glide_theme::motion::ease_io(done.min(1.0))) as f32
 }
 
 fn same_screen(shown: Option<WallpaperKey>, next: WallpaperKey) -> bool {
@@ -280,8 +334,13 @@ fn compose_wallpaper(picture: &crate::wallpapers::Picture, key: WallpaperKey) ->
     let (width, height, fit, _, fractional) = key;
     let mut sharp = vec![0; usize::try_from(width * height * 4).unwrap_or_default()];
     picture.draw(&mut sharp, width, height, fit);
-    let mut blurred = shrunk(&sharp, usize::try_from(width).unwrap_or_default());
     let (small_w, small_h) = blurred_size((width, height));
+    if picture.blurred {
+        let mut blurred = vec![0; usize::try_from(small_w * small_h * 4).unwrap_or_default()];
+        picture.draw(&mut blurred, small_w, small_h, fit);
+        return Composed { key, sharp, blurred };
+    }
+    let mut blurred = shrunk(&sharp, usize::try_from(width).unwrap_or_default());
     let radius = backdrop_box_radius(f64::from_bits(fractional) / f64::from(BLUR_SHRINK));
     glide_paint::box_blur_rgba(&mut blurred, small_w, small_h, radius);
     glide_paint::saturate_in_place(&mut blurred, BACKDROP_SATURATION);
@@ -318,6 +377,13 @@ struct CoverIds {
     dot: Vec<Id>,
 }
 
+struct OldWallpaper {
+    sharp: MemoryRenderBuffer,
+    blurred: Option<MemoryRenderBuffer>,
+    since: std::time::Instant,
+    sharp_login: bool,
+}
+
 struct SurfaceData {
     output: Output,
     global: Option<GlobalId>,
@@ -333,7 +399,7 @@ struct SurfaceData {
     wallpaper_blur_rgba: Option<std::sync::Arc<Vec<u8>>>,
     wallpaper_key: Option<WallpaperKey>,
     wallpaper_wanted: Option<WallpaperKey>,
-    wallpaper_old: Option<(MemoryRenderBuffer, std::time::Instant)>,
+    wallpaper_old: Option<OldWallpaper>,
     cover_ids: CoverIds,
     lock_backdrop: SolidColorBuffer,
     screenshot_flash: SolidColorBuffer,
@@ -962,18 +1028,16 @@ fn push_wallpaper_elements(
     ))));
 
     let fade = glide_theme::motion::t3();
-    if surface.wallpaper_old.as_ref().is_some_and(|(_, since)| fade.is_zero() || glide_ui::clock::since(*since) >= fade)
-    {
+    if surface.wallpaper_old.as_ref().is_some_and(|old| fade.is_zero() || glide_ui::clock::since(old.since) >= fade) {
         surface.wallpaper_old = None;
     }
-    if let Some((buffer, since)) = surface.wallpaper_old.as_mut() {
-        let done = glide_ui::clock::since(*since).as_secs_f64() / fade.as_secs_f64();
-        let left = 1.0 - glide_theme::motion::ease_io(done.min(1.0));
+    if let Some(old) = surface.wallpaper_old.as_ref() {
+        let left = wallpaper_fade_left(old.since);
         if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
             gles_renderer,
             origin,
-            buffer,
-            Some(left as f32),
+            &old.sharp,
+            Some(left),
             src,
             size,
             Kind::Unspecified,
@@ -2127,6 +2191,20 @@ impl GlideState {
         let output_geometry =
             self.space.output_geometry(&output).unwrap_or_else(|| Rectangle::from_size(logical_size.into()));
         let primary = self.space.outputs().next() == Some(&output);
+        if primary
+            && self.greeter.as_ref().is_none_or(crate::greeter::GreeterUi::is_lock)
+            && let Some((width, height, fit, generation, _)) = surface.wallpaper_key
+        {
+            let blurred = self.session.config.general.blur_lock_background;
+            let size = if blurred { blurred_size((width, height)) } else { (width, height) };
+            let left = crate::wallpapers::Left { generation, fit, size, ground: self.background_color.0, blurred };
+            self.session.wallpapers.leave_for_login(left, || {
+                if blurred {
+                    return surface.wallpaper_blur_rgba.clone();
+                }
+                surface.wallpaper_buf.as_ref().map(|buffer| std::sync::Arc::new(pixels_of(buffer)))
+            });
+        }
         let origin = output_geometry.loc.to_f64().to_physical(scale).to_i32_round::<i32>();
         let shell_offset = Point::<i32, smithay::utils::Physical>::from((-origin.x, -origin.y));
         let popup_here = topbar_popup_open && self.topbar.is_home(output_geometry);
@@ -2147,9 +2225,14 @@ impl GlideState {
             let area = Rectangle::new(output_geometry.loc, logical_size.into());
             let drawn = greeter.render(gles_renderer, &painter, area, scale, integer_scale, primary);
             elements.extend(drawn.into_iter().map(GlideRenderElements::Memory));
-            if let Some(buffer) = surface.wallpaper_blur_buf.as_ref() {
-                elements.extend(backdrop_element(gles_renderer, buffer, 1.0, output_mode, logical_size));
-            }
+            let (sharp_old, sharp) = if greeter.is_lock() {
+                let sharp = !self.session.config.general.blur_lock_background;
+                (sharp, sharp)
+            } else {
+                (surface.wallpaper_old.as_ref().is_some_and(|old| old.sharp_login), surface.sharp_login())
+            };
+            elements.extend(surface.leaving_cover(gles_renderer, sharp_old, output_mode, logical_size));
+            elements.extend(surface.cover(gles_renderer, sharp, 1.0, output_mode, logical_size));
         } else if let Some(lock) = self.session_lock.as_ref() {
             if let Some(surface) = lock.surfaces.get(&output) {
                 elements.extend(
@@ -2628,15 +2711,9 @@ impl GlideState {
             let area = Rectangle::new(output_geometry.loc, logical_size.into());
             let drawn = greeter.render(gles_renderer, &painter, area, scale, integer_scale, primary);
             let mut cover: Vec<GlideRenderElements> = drawn.into_iter().map(GlideRenderElements::Memory).collect();
-            if let Some(buffer) = surface.wallpaper_blur_buf.as_ref() {
-                cover.extend(backdrop_element(
-                    gles_renderer,
-                    buffer,
-                    greeter.cover_alpha() as f32,
-                    output_mode,
-                    logical_size,
-                ));
-            }
+            let sharp = !self.session.config.general.blur_lock_background;
+            let alpha = greeter.cover_alpha() as f32;
+            cover.extend(surface.cover(gles_renderer, sharp, alpha, output_mode, logical_size));
             elements.splice(cursor_count..cursor_count, cover);
         }
 

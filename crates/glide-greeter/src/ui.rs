@@ -45,6 +45,10 @@ const BLOCK_W: i32 = 600;
 const FIELD_W: i32 = 320;
 const FIELD_H: i32 = 46;
 const GO: i32 = 36;
+const FIELD_RADIUS: f32 = shape::R3;
+const CONTROL_RADIUS: f32 = shape::R2;
+const FIELD_HALO: i32 = 4;
+const BUBBLE_RING: i32 = 2;
 const HINT_H: i32 = 18;
 const CHIP_H: i32 = 34;
 const CHIP_AVATAR: i32 = 26;
@@ -1937,8 +1941,8 @@ impl GreeterUi {
             return;
         };
         let pill = layout.toast.local_to(frame);
-        canvas.fill(pill, shape::R_ROUND, Color::from_rgb8(30, 29, 35, 0.8));
-        canvas.stroke(pill, 1.0, shape::R_ROUND, p.white.with_alpha(0.1));
+        canvas.fill(pill, FIELD_RADIUS, Color::from_rgb8(30, 29, 35, 0.8));
+        canvas.stroke(pill, 1.0, FIELD_RADIUS, p.white.with_alpha(0.1));
         let text = Rect::new(pill.x + 16 + TOAST_SPINNER + 8, pill.y, pill.w - 16 - TOAST_SPINNER - 8 - 12, TOAST_H);
         canvas.text(text, label, p.text, &MENU_STYLE, TextAlign::Left);
     }
@@ -1953,9 +1957,9 @@ impl GreeterUi {
     fn nav_button(&self, canvas: &mut Canvas<'_>, rect: Rect, hit: GreeterHit, open: bool) {
         let p = &self.palette;
         if open {
-            canvas.fill(rect, shape::R_ROUND, p.open);
+            canvas.fill(rect, CONTROL_RADIUS, p.open);
         } else {
-            self.layered(canvas, rect, shape::R_ROUND, p.hover, hit);
+            self.layered(canvas, rect, CONTROL_RADIUS, p.hover, hit);
         }
     }
 
@@ -2062,8 +2066,8 @@ impl GreeterUi {
             let count_w = text_w(canvas.painter, &count, &PILL_COUNT_STYLE);
             let width = 18 + 17 + 10 + label_w + 10 + count_w + 18;
             let pill = Rect::new(field.x + (field.w - width) / 2, field.y, width, FIELD_H);
-            canvas.fill(pill, shape::R_ROUND, p.danger_soft);
-            canvas.stroke(pill, 1.0, shape::R_ROUND, p.danger_line);
+            canvas.fill(pill, FIELD_RADIUS, p.danger_soft);
+            canvas.stroke(pill, 1.0, FIELD_RADIUS, p.danger_line);
             canvas.icon(&svg(2.0, icon::CLOCK), pill.x + 18, pill.y + (FIELD_H - 17) / 2, 17, p.danger);
             let text_x = pill.x + 18 + 17 + 10;
             canvas.text(Rect::new(text_x, pill.y, label_w + 2, FIELD_H), label, p.text, &PILL_STYLE, TextAlign::Left);
@@ -2073,11 +2077,11 @@ impl GreeterUi {
         }
         let wrong = self.auth == AuthState::Error;
         if wrong {
-            canvas.fill(field.inflate(4), shape::R_ROUND, p.danger.with_alpha(0.18));
+            canvas.fill(field.inflate(FIELD_HALO), FIELD_RADIUS + FIELD_HALO as f32, p.danger.with_alpha(0.18));
         }
-        canvas.fill(field, shape::R_ROUND, p.glass);
-        canvas.stroke(field, 1.0, shape::R_ROUND, if wrong { p.wrong_line } else { p.glass_line });
-        canvas.fill(Rect::new(field.x + 20, field.y + 1, field.w - 40, 1), 0.0, p.highlight);
+        canvas.fill(field, FIELD_RADIUS, p.glass);
+        canvas.stroke(field, 1.0, FIELD_RADIUS, if wrong { p.wrong_line } else { p.glass_line });
+        canvas.fill(Rect::new(field.x + 12, field.y + 1, field.w - 24, 1), 0.0, p.highlight);
         let submit = layout.submit.local_to(frame);
         let (text, placeholder) = self.field_text();
         let text_x = field.x + 20;
@@ -2093,9 +2097,9 @@ impl GreeterUi {
             canvas.fill(Rect::new(caret_x, field.y + (field.h - 18) / 2, 1, 18), 0.0, p.white.with_alpha(0.9));
         }
         let ready = !self.password.is_empty() && self.editable();
-        canvas.fill(submit, shape::R_ROUND, if busy || ready { p.acc_bg } else { p.go_idle });
+        canvas.fill(submit, CONTROL_RADIUS, if busy || ready { p.acc_bg } else { p.go_idle });
         if ready {
-            self.layered(canvas, submit, shape::R_ROUND, p.acc_bg_hover, GreeterHit::Submit);
+            self.layered(canvas, submit, CONTROL_RADIUS, p.acc_bg_hover, GreeterHit::Submit);
         }
         if !busy {
             let (x, y) = submit.centre_square(SUBMIT_SPINNER);
@@ -2138,8 +2142,8 @@ impl GreeterUi {
         let p = &self.palette;
         for (index, rect) in &layout.users {
             let chip = rect.local_to(frame);
-            canvas.fill(chip, shape::R_ROUND, p.white.with_alpha(0.06));
-            self.layered(canvas, chip, shape::R_ROUND, p.white.with_alpha(0.05), GreeterHit::User(*index));
+            canvas.fill(chip, CONTROL_RADIUS, p.white.with_alpha(0.06));
+            self.layered(canvas, chip, CONTROL_RADIUS, p.white.with_alpha(0.05), GreeterHit::User(*index));
             let user = &self.users[*index];
             let avatar = Rect::new(chip.x + 4, chip.y + (CHIP_H - CHIP_AVATAR) / 2, CHIP_AVATAR, CHIP_AVATAR);
             let (from, to) = user_colors(user.uid);
@@ -2174,12 +2178,12 @@ impl GreeterUi {
         for (rect, button, glyph) in
             [(previous, MediaButton::Previous, icon::PREVIOUS), (next, MediaButton::Next, icon::NEXT)]
         {
-            self.layered(canvas, rect, shape::R_ROUND, p.hover, GreeterHit::Media(button));
+            self.layered(canvas, rect, CONTROL_RADIUS, p.hover, GreeterHit::Media(button));
             let (x, y) = rect.centre_square(14);
             canvas.icon(&filled(glyph), x, y, 14, p.text);
         }
-        canvas.fill(play, shape::R_ROUND, p.acc_bg);
-        self.layered(canvas, play, shape::R_ROUND, p.acc_bg_hover, GreeterHit::Media(MediaButton::PlayPause));
+        canvas.fill(play, CONTROL_RADIUS, p.acc_bg);
+        self.layered(canvas, play, CONTROL_RADIUS, p.acc_bg_hover, GreeterHit::Media(MediaButton::PlayPause));
         let (x, y) = play.centre_square(14);
         canvas.icon(&filled(if media.playing { icon::PAUSE } else { icon::PLAY }), x, y, 14, p.white);
     }
@@ -2194,8 +2198,12 @@ impl GreeterUi {
         let shown = self.notices.apps.iter().take(3).count();
         for (index, app) in self.notices.apps.iter().take(3).enumerate() {
             let bubble = Rect::new(x, y, 24, 24);
-            canvas.fill(bubble.inflate(2), shape::R_ROUND, Color::from_rgb8(36, 35, 42, 1.0));
-            canvas.fill(bubble, shape::R_ROUND, bubble_colour(app));
+            canvas.fill(
+                bubble.inflate(BUBBLE_RING),
+                CONTROL_RADIUS + BUBBLE_RING as f32,
+                Color::from_rgb8(36, 35, 42, 1.0),
+            );
+            canvas.fill(bubble, CONTROL_RADIUS, bubble_colour(app));
             let initial = app.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default();
             canvas.text(bubble, &initial, p.white, &BUBBLE_STYLE, TextAlign::Center);
             if index + 1 < shown {
@@ -3062,12 +3070,17 @@ mod tests {
         assert_eq!(alpha_at(side / 2, side * 5 / 8), 0, "no stem below the centre");
     }
 
-    fn compose(ui: &mut GreeterUi, painter: &Painter, (w, h): (i32, i32), scale: i32) -> Vec<u8> {
+    fn compose(
+        ui: &mut GreeterUi, painter: &Painter, (w, h): (i32, i32), scale: i32, ground: Option<&[u8]>,
+    ) -> Vec<u8> {
         let layout = ui.compute_layout(painter, Rectangle::from_size((w, h).into()));
         ui.layout = Some(layout.clone());
         let mut image = glide_shell::raster::Canvas::new(w, h, scale).expect("canvas");
         let full = image.full();
         image.gradient(full, 0.0, Color::from_rgb8(31, 42, 70, 1.0), Color::from_rgb8(40, 30, 64, 1.0));
+        if let Some(ground) = ground {
+            image.buf.copy_from_slice(ground);
+        }
         for row in 0..h {
             let alpha = 0.1 + 0.35 * f64::from(row) / f64::from(h);
             image.fill(glide_shell::raster::rect(0, row, w, 1), Color::from_rgb8(10, 10, 14, alpha as f32), 0.0);
@@ -3322,8 +3335,20 @@ mod tests {
         caps.set_caps_lock(true);
         cases.push(("lock-caps", caps));
         cases.extend(face_cases(lock));
+        let ground = std::env::var_os("GLIDE_GREETER_WALLPAPER").map(|path| {
+            let bytes = std::fs::read(path).expect("the wallpaper");
+            let picture = glide_paint::decode_wallpaper(&bytes).expect("a picture");
+            let mut pixels = vec![0; 1280 * 800 * 4];
+            glide_paint::compose_wallpaper(&mut pixels, size.0, size.1, &picture, glide_theme::WallpaperFit::Cover);
+            if std::env::var_os("GLIDE_GREETER_SHARP").is_none() {
+                let radius = glide_paint::css_blur_box_radius(44.0);
+                glide_paint::box_blur_rgba(&mut pixels, size.0, size.1, radius);
+                glide_paint::saturate_in_place(&mut pixels, 1.6);
+            }
+            pixels
+        });
         for (name, mut ui) in cases {
-            let pixels = compose(&mut ui, &painter, size, 1);
+            let pixels = compose(&mut ui, &painter, size, 1, ground.as_deref());
             let image = glide_shell::image::Image::from_bgra(1280, 800, pixels).expect("image");
             let png = image.png().expect("png");
             std::fs::write(std::path::Path::new(&dir).join(format!("greeter-{name}.png")), png).expect("write");
