@@ -1,0 +1,3 @@
+post_install() {
+    glide-dm-setup || echo ">>> glide-dm-setup failed; run it again: sudo glide-dm-setup"
+}

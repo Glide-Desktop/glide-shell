@@ -98,6 +98,7 @@ package_glide-shell() {
     sed 's|command = "glide --greeter"|command = "/usr/bin/glide --greeter"|' data/greetd-glide.toml \
         > greetd-config.toml
     install -Dm644 greetd-config.toml "$pkgdir/usr/share/glide-shell/greetd-config.toml"
+    install -Dm755 scripts/glide-dm-setup "$pkgdir/usr/bin/glide-dm-setup"
     install -Dm755 scripts/migrate-from-local.sh "$pkgdir/usr/share/glide-shell/migrate-from-local.sh"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
@@ -154,6 +155,7 @@ package_glide-boot() {
 package_glide-desktop() {
     pkgdesc="The Glide desktop: shell, settings service, portal, keychain and every Glide app"
     arch=(any)
+    install=glide-desktop.install
     depends=(
         glide-shell glide-configd xdg-desktop-portal-glide glide-boot
         glide-keychain glide-facekey

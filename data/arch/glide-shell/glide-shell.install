@@ -12,9 +12,8 @@ _greeter() {
         echo ">>> /etc/greetd/config.toml still starts /usr/local/bin/glide; the migration script"
         echo ">>> points it at /usr/bin/glide."
     elif ! [ -f /etc/greetd/config.toml ] || ! grep -q 'glide --greeter' /etc/greetd/config.toml; then
-        echo ">>> To log in through Glide's own greeter, copy"
-        echo ">>> /usr/share/glide-shell/greetd-config.toml to /etc/greetd/config.toml"
-        echo ">>> and enable greetd.service."
+        echo ">>> To log in through Glide's own login screen: sudo glide-dm-setup"
+        echo ">>> (installing glide-desktop does it for you)."
     fi
 }
 
@@ -25,4 +24,8 @@ post_install() {
 
 post_upgrade() {
     _local_build
+}
+
+pre_remove() {
+    glide-dm-setup --undo || echo ">>> glide-dm-setup --undo failed; check /etc/greetd/config.toml"
 }

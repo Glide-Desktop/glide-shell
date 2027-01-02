@@ -1,0 +1,97 @@
+#!/bin/sh
+# Make glide-dm, the Glide login screen, the one this computer starts with:
+# point greetd at it and enable greetd.service for the next boot.
+#
+# Usage: sudo glide-dm-setup [--undo]
+#
+#   (none)   switch to glide-dm, replacing the login screen that is enabled now
+#            (installing glide-desktop runs this)
+#   --undo   go back to the login screen and greetd configuration from before
+#            (removing glide-shell runs this)
+set -eu
+
+UNDO=0
+case "${1:-}" in
+    "") ;;
+    --undo) UNDO=1 ;;
+    *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+[ "$(id -u)" -eq 0 ] || { echo "run as root: sudo glide-dm-setup" >&2; exit 1; }
+
+CONF=/etc/greetd/config.toml
+ORIG="$CONF.orig"
+GLIDE_CONF=/usr/share/glide-shell/greetd-config.toml
+STATE=/var/lib/glide-shell/previous-dm # what was enabled before, empty for nothing
+UNITS=/etc/systemd/system
+
+# The unit of the login screen that is enabled, if any. Most of them are
+# display-manager.service; ly is an instance of a template on its own terminal.
+current_dm() {
+    if [ -e "$UNITS/display-manager.service" ]; then
+        basename "$(readlink "$UNITS/display-manager.service")"
+        return
+    fi
+    for unit in "$UNITS"/*.target.wants/ly@*.service "$UNITS"/*.target.wants/ly-kmsconvt@*.service; do
+        if [ -e "$unit" ]; then
+            basename "$unit"
+            return
+        fi
+    done
+}
+
+starts_glide() {
+    grep -qs '^[[:space:]]*command[[:space:]]*=.*glide --greeter' "$CONF"
+}
+
+dm="$(current_dm)"
+
+if [ "$UNDO" -eq 1 ]; then
+    starts_glide || { rm -f "$STATE"; exit 0; }
+    previous=""
+    [ ! -f "$STATE" ] || previous="$(cat "$STATE")"
+    if [ -f "$ORIG" ]; then
+        mv -f "$ORIG" "$CONF"
+    else
+        rm -f "$CONF"
+        previous="${previous#greetd.service}" # nothing left for it to start
+    fi
+    rm -f "$STATE"
+    if [ "$dm" = greetd.service ] && [ "$previous" != greetd.service ]; then
+        systemctl disable greetd.service
+        if [ -z "$previous" ]; then
+            echo ">>> glide-dm is off; the next boot ends at the text login."
+        elif systemctl enable "$previous"; then
+            echo ">>> glide-dm is off; $previous is the login screen again."
+        else
+            echo ">>> glide-dm is off, but $previous could not be enabled: the next boot ends"
+            echo ">>> at the text login. Enable a login screen with: sudo systemctl enable NAME"
+        fi
+    fi
+    exit 0
+fi
+
+if ! starts_glide; then
+    install -d /etc/greetd
+    [ ! -f "$CONF" ] || cp -p --backup=numbered "$CONF" "$ORIG"
+    install -m644 "$GLIDE_CONF" "$CONF"
+fi
+
+if [ "$dm" != greetd.service ]; then
+    install -d "$(dirname "$STATE")"
+    echo "$dm" > "$STATE"
+    # Disabled by name: ly has no display-manager.service for --force to replace.
+    [ -z "$dm" ] || systemctl disable "$dm"
+    systemctl enable --force greetd.service
+elif [ ! -f "$STATE" ]; then
+    install -d "$(dirname "$STATE")"
+    echo "$dm" > "$STATE"
+fi
+
+replaced=""
+[ -z "$dm" ] || [ "$dm" = greetd.service ] || replaced=" instead of $dm"
+echo ">>> glide-dm is the login screen from the next boot$replaced."
+echo ">>> Undo: sudo glide-dm-setup --undo"
+if [ "$(systemctl get-default 2>/dev/null)" = multi-user.target ]; then
+    echo ">>> This computer boots to text mode; for a login screen also run:"
+    echo ">>> sudo systemctl set-default graphical.target"
+fi
